@@ -452,6 +452,7 @@ final class FloatingIslandTests: XCTestCase {
         )
     }
 
+    @MainActor
     func testPausedAndOutputUnavailableDisableUnmuteButKeepMuteEnabled() {
         // 1. Paused + muted -> Unmute disabled with true general text; Mute while paused + unmuted stays enabled.
         let pausedMutedCtrl = RemoteMuteControlState.defaultFor(

@@ -54,7 +54,7 @@ final class AudioSessionController: AudioSessionControlling {
             .allowBluetoothA2DP,
         ]
         if settings.bluetoothMic {
-            options.insert(.allowBluetoothHFP)
+            options.insert(.bluetoothHandsFree)
         }
         return options
     }
@@ -318,7 +318,7 @@ final class AudioSessionController: AudioSessionControlling {
         var result: [String] = []
         if options.contains(.mixWithOthers) { result.append("mixWithOthers") }
         if options.contains(.duckOthers) { result.append("duckOthers") }
-        if options.contains(.allowBluetoothHFP) { result.append("allowBluetoothHFP") }
+        if options.contains(.bluetoothHandsFree) { result.append("allowBluetoothHFP") }
         if options.contains(.defaultToSpeaker) { result.append("defaultToSpeaker") }
         if options.contains(.interruptSpokenAudioAndMixWithOthers) { result.append("interruptSpokenAudioAndMixWithOthers") }
         if options.contains(.allowBluetoothA2DP) { result.append("allowBluetoothA2DP") }
@@ -453,5 +453,16 @@ final class AudioSessionController: AudioSessionControlling {
             return "\(error.localizedDescription) (OSStatus \(code))"
         }
         return error.localizedDescription
+    }
+}
+
+extension AVAudioSession.CategoryOptions {
+    /// Hands-free Bluetooth microphone. Xcode 26 renamed `.allowBluetooth` to `.allowBluetoothHFP`; the value is the same.
+    static var bluetoothHandsFree: AVAudioSession.CategoryOptions {
+        #if compiler(>=6.2)
+        return .allowBluetoothHFP
+        #else
+        return .allowBluetooth
+        #endif
     }
 }

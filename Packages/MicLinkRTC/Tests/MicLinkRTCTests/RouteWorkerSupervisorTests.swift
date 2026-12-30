@@ -286,7 +286,9 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         XCTAssertEqual(clock.currentTick, t0, "Idle ProcessRunClock must not wake or tick")
 
         clock.acquire()
-        usleep(110_000)
+        // A busy machine may deliver 20 ms steps late, so wait for the ticks instead of a fixed time.
+        let deadline = cmic_monotonic_now_ns() + 5_000_000_000
+        while clock.currentTick < t0 + 3, cmic_monotonic_now_ns() < deadline { usleep(5_000) }
         let t1 = clock.currentTick
         clock.release()
         XCTAssertGreaterThanOrEqual(t1 - t0, 3)
