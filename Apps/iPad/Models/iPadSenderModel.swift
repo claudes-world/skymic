@@ -445,7 +445,7 @@ public enum HaltReason: Equatable, Sendable {
                 title: "Open SkyMic to Start",
                 message: "iOS only allows starting the microphone while SkyMic is open on screen. Bring SkyMic to the front and tap Start.",
                 tone: .warning,
-                symbolName: "ipad"
+                symbolName: "ipad.and.iphone"
             )
         case .pairingRequired:
             return GuidanceBanner(
@@ -459,6 +459,53 @@ public enum HaltReason: Equatable, Sendable {
     }
 }
 
+/// Visual tone for the floating Picture-in-Picture window status indicator.
+public enum FloatingControlStatusTone: Equatable, Sendable {
+    case open
+    case suspended
+    case unavailable
+    case neutral
+}
+
+/// Plain UI presentation state for the optional floating Picture-in-Picture control section.
+public struct FloatingControlSectionModel: Equatable, Sendable {
+    public let isEnabled: Bool
+    public let isSupported: Bool
+    public let isPictureInPicturePossible: Bool
+    public let isWindowOpen: Bool
+    public let statusText: String
+    public let statusTone: FloatingControlStatusTone
+    public let footerText: String
+
+    public init(
+        isEnabled: Bool,
+        isSupported: Bool,
+        isPictureInPicturePossible: Bool,
+        isWindowOpen: Bool,
+        statusText: String,
+        statusTone: FloatingControlStatusTone,
+        footerText: String
+    ) {
+        self.isEnabled = isEnabled
+        self.isSupported = isSupported
+        self.isPictureInPicturePossible = isPictureInPicturePossible
+        self.isWindowOpen = isWindowOpen
+        self.statusText = statusText
+        self.statusTone = statusTone
+        self.footerText = footerText
+    }
+
+    public static let disabled = FloatingControlSectionModel(
+        isEnabled: false,
+        isSupported: true,
+        isPictureInPicturePossible: false,
+        isWindowOpen: false,
+        statusText: "Off",
+        statusTone: .neutral,
+        footerText: "Show a floating window to mute over other apps. Closing the window mutes the microphone."
+    )
+}
+
 /// Plain immutable model read by the linked iPad/iPhone sender screen.
 /// Contains no networking, audio, or secret key material.
 public struct iPadSenderModel: Equatable, Sendable {
@@ -470,6 +517,8 @@ public struct iPadSenderModel: Equatable, Sendable {
     public let wanted: Bool
     public let foreground: Bool
     public let muted: Bool
+    public let captureEpoch: UInt64
+    public let muteOrder: UInt64
     public let everConnected: Bool
     public let capture: CaptureState
     public let inputLevelDBFS: Double?
@@ -481,12 +530,15 @@ public struct iPadSenderModel: Equatable, Sendable {
     public let credentialMetadataUnavailable: Bool
     public let networkQuality: NetworkQualityMetrics
     public let settings: CaptureSettings
+    public let floatingControl: FloatingControlSectionModel
 
     public init(
         pairedMac: PairedMacSummary? = nil,
         wanted: Bool = false,
         foreground: Bool = true,
         muted: Bool = false,
+        captureEpoch: UInt64 = 0,
+        muteOrder: UInt64 = 0,
         everConnected: Bool = false,
         capture: CaptureState = .off,
         inputLevelDBFS: Double? = nil,
@@ -497,12 +549,15 @@ public struct iPadSenderModel: Equatable, Sendable {
         storeErrorMessage: String? = nil,
         credentialMetadataUnavailable: Bool = false,
         networkQuality: NetworkQualityMetrics = .empty,
-        settings: CaptureSettings = CaptureSettings()
+        settings: CaptureSettings = CaptureSettings(),
+        floatingControl: FloatingControlSectionModel = .disabled
     ) {
         self.pairedMac = pairedMac
         self.wanted = wanted
         self.foreground = foreground
         self.muted = muted
+        self.captureEpoch = captureEpoch
+        self.muteOrder = muteOrder
         self.everConnected = everConnected
         self.capture = capture
         self.inputLevelDBFS = inputLevelDBFS
@@ -514,6 +569,30 @@ public struct iPadSenderModel: Equatable, Sendable {
         self.credentialMetadataUnavailable = credentialMetadataUnavailable
         self.networkQuality = networkQuality
         self.settings = settings
+        self.floatingControl = floatingControl
+    }
+
+    public func withFloatingControl(_ floatingControl: FloatingControlSectionModel) -> iPadSenderModel {
+        iPadSenderModel(
+            pairedMac: pairedMac,
+            wanted: wanted,
+            foreground: foreground,
+            muted: muted,
+            captureEpoch: captureEpoch,
+            muteOrder: muteOrder,
+            everConnected: everConnected,
+            capture: capture,
+            inputLevelDBFS: inputLevelDBFS,
+            connectionPhase: connectionPhase,
+            activeLink: activeLink,
+            recoveryReason: recoveryReason,
+            haltReason: haltReason,
+            storeErrorMessage: storeErrorMessage,
+            credentialMetadataUnavailable: credentialMetadataUnavailable,
+            networkQuality: networkQuality,
+            settings: settings,
+            floatingControl: floatingControl
+        )
     }
 
     /// Maps a `MicLinkCore.MachineState` snapshot into the view model without keeping any secret keys.
@@ -524,6 +603,7 @@ public struct iPadSenderModel: Equatable, Sendable {
         networkQuality: NetworkQualityMetrics,
         settings: CaptureSettings,
         nowMs: UInt64,
+        muteOrder: UInt64 = 0,
         recoveryReason: RecoveryReason? = nil,
         haltReason: HaltReason? = nil,
         storeErrorMessage: String? = nil,
@@ -586,6 +666,8 @@ public struct iPadSenderModel: Equatable, Sendable {
             wanted: machineState.wanted,
             foreground: machineState.foreground,
             muted: machineState.muted,
+            captureEpoch: machineState.epoch,
+            muteOrder: muteOrder,
             everConnected: machineState.everConnected,
             capture: machineState.capture,
             inputLevelDBFS: effectiveLevel,
@@ -602,14 +684,12 @@ public struct iPadSenderModel: Equatable, Sendable {
 
     // MARK: - Core SenderMachine Rules
 
-    /// `SenderMachine`'s exact `isSending` rule:
-    /// true only when wanted, capture is running, not muted, link is healthy,
-    /// boundary verified, selected by the Mac, Mac output is available,
-    /// and the Mac reported new audio packets within 1.5 seconds.
-    public var isSending: Bool {
+    /// True when the full verified audio link to the Mac is up and delivering fresh audio packets
+    /// (identical to `isSending` except allowing `muted == true`, since muted capture keeps
+    /// sending silence over the live verified link).
+    public var isAudioPathActiveToMac: Bool {
         guard wanted,
               capture == .running,
-              !muted,
               let link = activeLink,
               link.healthy,
               link.isBoundaryVerified,
@@ -620,6 +700,28 @@ public struct iPadSenderModel: Equatable, Sendable {
             return false
         }
         return true
+    }
+
+    /// `SenderMachine`'s exact `isSending` rule:
+    /// true only when wanted, capture is running, not muted, link is healthy,
+    /// boundary verified, selected by the Mac, Mac output is available,
+    /// and the Mac reported new audio packets within 1.5 seconds.
+    public var isSending: Bool {
+        isAudioPathActiveToMac && !muted
+    }
+
+    /// True while starting up capture or opening/verifying the initial link before audio flows.
+    public var isStartingOrConnectingForFloating: Bool {
+        guard wanted, !isAudioPathActiveToMac else { return false }
+        if capture == .starting || capture == .recovering {
+            return true
+        }
+        switch connectionPhase {
+        case .waitingForPermission, .waitingForActivation, .waitingForMicrophone, .connecting, .verifying:
+            return true
+        case .unpaired, .stopped, .connected, .recheckingBoundary, .recovering:
+            return false
+        }
     }
 
     public var isCaptureKnownPause: Bool {
@@ -698,7 +800,7 @@ public struct iPadSenderModel: Equatable, Sendable {
         case .microphoneCoveredOrMuted:
             return IndicatorReading(label: "Microphone", value: "Covered or Muted", tone: .warning, symbolName: "mic.slash.fill")
         case .needsForeground:
-            return IndicatorReading(label: "Microphone", value: "Open SkyMic", tone: .warning, symbolName: "ipad")
+            return IndicatorReading(label: "Microphone", value: "Open SkyMic", tone: .warning, symbolName: "ipad.and.iphone")
         case .permissionDenied:
             return IndicatorReading(label: "Microphone", value: "Permission Denied", tone: .critical, symbolName: "hand.raised.fill")
         case .needsUserStart:
@@ -718,7 +820,7 @@ public struct iPadSenderModel: Equatable, Sendable {
         case .waitingForPermission:
             return IndicatorReading(label: "Connection", value: "Waiting for Permission", tone: .active, symbolName: "hand.raised")
         case .waitingForActivation:
-            return IndicatorReading(label: "Connection", value: "Open SkyMic", tone: .warning, symbolName: "ipad")
+            return IndicatorReading(label: "Connection", value: "Open SkyMic", tone: .warning, symbolName: "ipad.and.iphone")
         case .waitingForMicrophone:
             return IndicatorReading(label: "Connection", value: "Waiting for Mic", tone: .active, symbolName: "clock")
         case .connecting:
@@ -1110,7 +1212,7 @@ public struct iPadSenderModel: Equatable, Sendable {
                 title: "Open SkyMic to Resume",
                 message: "iOS paused background recording. Open SkyMic on screen and sending will resume automatically.",
                 tone: .warning,
-                symbolName: "ipad"
+                symbolName: "ipad.and.iphone"
             )
         case .off, .starting, .running, .permissionDenied, .needsUserStart, .hardwareFailure:
             return nil

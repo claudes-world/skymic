@@ -353,6 +353,7 @@ async def run_all(args: argparse.Namespace) -> int:
     failures = 0
     connect_ms_list: list[float] = []
     measured_rtt_ms_list: list[float] = []
+    step_records: list[dict[str, Any]] = []
     foreign_details: list[str] = []
     failure_details: list[str] = []
     all_local_ports: set[int] = set()
@@ -361,7 +362,7 @@ async def run_all(args: argparse.Namespace) -> int:
     run_t0 = time.monotonic()
 
     for idx in range(1, args.count + 1):
-        conn_id = f"conn-{idx}"
+        conn_id = f"{args.id_prefix}-{idx}"
         t0 = time.monotonic()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         track = SineToneAudioTrack()
@@ -403,6 +404,7 @@ async def run_all(args: argparse.Namespace) -> int:
         try:
             offer = await pc.createOffer()
             await pc.setLocalDescription(offer)
+            t_offer_gathered = time.monotonic()
             translated_offer = translate_aiortc_offer_sdp(pc.localDescription.sdp, args.linux_ip)
 
             offer_audio_port: int | None = None
@@ -423,11 +425,13 @@ async def run_all(args: argparse.Namespace) -> int:
                         except ValueError:
                             pass
 
+            t_offer_rpc_start = time.monotonic()
             resp = await rpc_call(args.mac_ip, args.mac_port, {
                 "cmd": "offer",
                 "id": conn_id,
                 "sdp": translated_offer,
             })
+            t_offer_rpc_end = time.monotonic()
             mac_opened = True
             if not resp.get("ok"):
                 if resp.get("violationCount", 0) > 0 or resp.get("error") == "boundaryViolation":
@@ -442,17 +446,26 @@ async def run_all(args: argparse.Namespace) -> int:
                 continue
 
             await pc.setRemoteDescription(RTCSessionDescription(sdp=resp["sdp"], type="answer"))
+            t_linux_answer_applied = time.monotonic()
 
             # Poll macOS status until verified+ctlOpen or closed!
             deadline = time.monotonic() + (16.0 if is_impaired else 8.0)
             status: dict[str, Any] = {}
+            status_poll_count = 0
+            status_poll_rpc_ms = 0.0
+            status_poll_sleep_ms = 0.0
             while time.monotonic() < deadline:
+                t_p0 = time.monotonic()
                 status = await rpc_call(args.mac_ip, args.mac_port, {"cmd": "status", "id": conn_id})
+                status_poll_rpc_ms += (time.monotonic() - t_p0) * 1000.0
+                status_poll_count += 1
                 if status.get("closed"):
                     break
                 if status.get("verified") and status.get("ctlOpen"):
                     break
+                t_s0 = time.monotonic()
                 await asyncio.sleep(0.025)
+                status_poll_sleep_ms += (time.monotonic() - t_s0) * 1000.0
 
             if status.get("closed"):
                 if status.get("violationCount", 0) > 0 or "boundaryViolation" in status.get("closedReasons", []):
@@ -467,6 +480,34 @@ async def run_all(args: argparse.Namespace) -> int:
                 connect_ms = (time.monotonic() - t0) * 1000.0
                 connect_ms_list.append(connect_ms)
                 verified += 1
+                mac_t = status.get("timings") or {}
+                step_records.append({
+                    "conn_id": conn_id,
+                    "connect_ms": round(connect_ms, 2),
+                    "linux_offer_gather_ms": round((t_offer_gathered - t0) * 1000.0, 2),
+                    "linux_offer_rpc_ms": round((t_offer_rpc_end - t_offer_rpc_start) * 1000.0, 2),
+                    "linux_answer_applied_ms": round((t_linux_answer_applied - t0) * 1000.0, 2),
+                    "linux_set_remote_ms": round((t_linux_answer_applied - t_offer_rpc_end) * 1000.0, 2),
+                    "status_poll_count": status_poll_count,
+                    "status_poll_rpc_ms": round(status_poll_rpc_ms, 2),
+                    "status_poll_sleep_ms": round(status_poll_sleep_ms, 2),
+                    "mac_gather_ms": round(float(resp.get("gatherMs", -1.0)), 2),
+                    "mac_answer_applied_ms": mac_t.get("answerAppliedMs", -1.0),
+                    "mac_pair_selected_ms": mac_t.get("pairSelectedMs", -1.0),
+                    "mac_dtls_connected_ms": mac_t.get("dtlsConnectedMs", -1.0),
+                    "mac_first_stats_dispatched_ms": mac_t.get("firstStatsDispatchedMs", -1.0),
+                    "mac_first_stats_completed_ms": mac_t.get("firstStatsCompletedMs", -1.0),
+                    "mac_verifying_stats_dispatched_ms": mac_t.get("verifyingStatsDispatchedMs", -1.0),
+                    "mac_verifying_stats_completed_ms": mac_t.get("verifyingStatsCompletedMs", -1.0),
+                    "mac_boundary_verified_ms": mac_t.get("boundaryVerifiedMs", -1.0),
+                    "mac_ctl_open_ms": mac_t.get("ctlOpenMs", -1.0),
+                    "mac_first_stats_duration_ms": mac_t.get("firstStatsDurationMs", -1.0),
+                    "mac_max_stats_duration_ms": mac_t.get("maxStatsDurationMs", -1.0),
+                    "mac_stats_dispatch_count": mac_t.get("statsDispatchCount", -1),
+                    "mac_stats_complete_count": mac_t.get("statsCompleteCount", -1),
+                    "mac_stale_cache_reject_count": mac_t.get("staleCacheRejectCount", -1),
+                    "mac_stale_epoch_discard_count": mac_t.get("staleEpochDiscardCount", -1),
+                })
 
                 # Wait for real decoded 440 Hz tone on macOS AND ctl health back to Linux!
                 tone_deadline = time.monotonic() + (10.0 if is_impaired else 4.0)
@@ -588,11 +629,63 @@ async def run_all(args: argparse.Namespace) -> int:
                 failure_details.append(f"cross-tailnet-stun failed: {cross_stun_result}")
             print(f"CROSS_TAILNET_STUN_CHECK unchanged={ok_stun} {cross_stun_result}", flush=True)
 
-    # Ask macOS listener to shut down cleanly.
-    try:
-        await rpc_call(args.mac_ip, args.mac_port, {"cmd": "shutdown"})
-    except Exception:
-        pass
+    # Ask macOS listener to shut down cleanly (unless --no-shutdown is set for interleaved runs).
+    if not args.no_shutdown:
+        try:
+            await rpc_call(args.mac_ip, args.mac_port, {"cmd": "shutdown"})
+        except Exception:
+            pass
+
+    def summarize(vals: list[float]) -> dict[str, Any]:
+        clean = sorted(v for v in vals if isinstance(v, (int, float)) and v >= 0)
+        if not clean:
+            return {"n": 0, "min": -1, "median": -1, "mean": -1, "p95": -1, "max": -1}
+        return {
+            "n": len(clean),
+            "min": round(clean[0], 2),
+            "median": round(clean[len(clean) // 2], 2),
+            "mean": round(sum(clean) / len(clean), 2),
+            "p95": round(clean[min(len(clean) - 1, int(len(clean) * 0.95))], 2),
+            "max": round(clean[-1], 2),
+        }
+
+    def delta_list(k_end: str, k_start: str) -> list[float]:
+        out: list[float] = []
+        for r in step_records:
+            a, b = r.get(k_start, -1), r.get(k_end, -1)
+            if isinstance(a, (int, float)) and isinstance(b, (int, float)) and a >= 0 and b >= 0:
+                out.append(float(b) - float(a))
+        return out
+
+    step_summary = {
+        "connect_ms": summarize([r["connect_ms"] for r in step_records]),
+        "linux_offer_gather_ms": summarize([r["linux_offer_gather_ms"] for r in step_records]),
+        "linux_offer_rpc_ms": summarize([r["linux_offer_rpc_ms"] for r in step_records]),
+        "linux_answer_applied_ms": summarize([r["linux_answer_applied_ms"] for r in step_records]),
+        "status_poll_count": summarize([float(r["status_poll_count"]) for r in step_records]),
+        "status_poll_rpc_ms": summarize([r["status_poll_rpc_ms"] for r in step_records]),
+        "status_poll_sleep_ms": summarize([r["status_poll_sleep_ms"] for r in step_records]),
+        "mac_answer_applied_ms": summarize([r["mac_answer_applied_ms"] for r in step_records]),
+        "mac_pair_selected_ms": summarize([r["mac_pair_selected_ms"] for r in step_records]),
+        "mac_dtls_connected_ms": summarize([r["mac_dtls_connected_ms"] for r in step_records]),
+        "mac_first_stats_dispatched_ms": summarize([r["mac_first_stats_dispatched_ms"] for r in step_records]),
+        "mac_first_stats_completed_ms": summarize([r["mac_first_stats_completed_ms"] for r in step_records]),
+        "mac_verifying_stats_dispatched_ms": summarize([r["mac_verifying_stats_dispatched_ms"] for r in step_records]),
+        "mac_verifying_stats_completed_ms": summarize([r["mac_verifying_stats_completed_ms"] for r in step_records]),
+        "mac_boundary_verified_ms": summarize([r["mac_boundary_verified_ms"] for r in step_records]),
+        "mac_ctl_open_ms": summarize([r["mac_ctl_open_ms"] for r in step_records]),
+        "mac_first_stats_duration_ms": summarize([r["mac_first_stats_duration_ms"] for r in step_records]),
+        "mac_max_stats_duration_ms": summarize([r["mac_max_stats_duration_ms"] for r in step_records]),
+        "mac_stats_dispatch_count": summarize([float(r["mac_stats_dispatch_count"]) for r in step_records]),
+        "mac_stale_cache_reject_count": summarize([float(r["mac_stale_cache_reject_count"]) for r in step_records]),
+        "delta_answer_to_pair_ms": summarize(delta_list("mac_pair_selected_ms", "mac_answer_applied_ms")),
+        "delta_pair_to_dtls_ms": summarize(delta_list("mac_dtls_connected_ms", "mac_pair_selected_ms")),
+        "delta_dtls_to_first_stats_disp_ms": summarize(delta_list("mac_first_stats_dispatched_ms", "mac_dtls_connected_ms")),
+        "delta_dtls_to_verify_stats_disp_ms": summarize(delta_list("mac_verifying_stats_dispatched_ms", "mac_dtls_connected_ms")),
+        "delta_verify_stats_dur_ms": summarize(delta_list("mac_verifying_stats_completed_ms", "mac_verifying_stats_dispatched_ms")),
+        "delta_answer_to_verified_ms": summarize(delta_list("mac_boundary_verified_ms", "mac_answer_applied_ms")),
+        "delta_answer_to_ctl_open_ms": summarize(delta_list("mac_ctl_open_ms", "mac_answer_applied_ms")),
+    }
 
     elapsed_s = time.monotonic() - run_t0
     s_ms = sorted(connect_ms_list)
@@ -619,6 +712,8 @@ async def run_all(args: argparse.Namespace) -> int:
             "p95": round(r_ms[min(len(r_ms) - 1, int(len(r_ms) * 0.95))], 1) if r_ms else -1,
             "max": round(r_ms[-1], 1) if r_ms else -1,
         },
+        "step_summary": step_summary,
+        "step_records": step_records,
         "impairment": impairment.summary(),
         "elapsed_s": round(elapsed_s, 2),
         "all_local_ports_count": len(all_local_ports),
@@ -662,6 +757,8 @@ def main() -> None:
     parser.add_argument("--rtt-ms", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=20261229)
     parser.add_argument("--check-cross-tailnet-stun", action="store_true")
+    parser.add_argument("--no-shutdown", action="store_true")
+    parser.add_argument("--id-prefix", default="conn")
     parser.add_argument("--out", default="")
     args = parser.parse_args()
     sys.exit(asyncio.run(run_all(args)))

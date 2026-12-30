@@ -63,7 +63,7 @@ public struct PairingSheetView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Pair iPad or iPhone")
                         .font(.system(size: 15, weight: .semibold))
-                    Text("Type the code below or paste the full line into SkyMic on your iPad over Tailscale.")
+                    Text("Type the code below or paste the full line into SkyMic on your iPhone or iPad over Tailscale.")
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

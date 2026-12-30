@@ -39,7 +39,7 @@ public struct SenderDiagnosticsSnapshot: Equatable, Sendable {
 
     public func exportText() -> String {
         var lines: [String] = []
-        lines.append("SkyMic iPad Diagnostics (in-memory)")
+        lines.append("SkyMic Diagnostics (in-memory)")
         lines.append("monotonic_ms: \(monotonicMs)")
         lines.append("simulator_tone: \(simulatorToneEnabled)")
         lines.append("status: \(DiagnosticsSanitizer.senderStatusName(connectionStatus)) wanted=\(wanted) sending=\(isSending) muted=\(muted)")

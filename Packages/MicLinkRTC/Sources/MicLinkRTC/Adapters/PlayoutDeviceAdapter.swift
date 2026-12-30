@@ -10,22 +10,19 @@ import os
 /// Dedicated single-OS-thread 10 ms drain runner that pulls and discards playout frames
 /// while a receiver link is unrouted or while `LoopbackOutput` is not running.
 ///
-/// Honors all Mac output and `RTCAudioDevice.h` invariants:
-/// - Always runs on ONE consistent OS thread per start/stop cycle (satisfies WebRTC's single-IO-thread requirement).
+/// Honors R1–R4 & `RTCAudioDevice.h` invariants:
+/// - Always runs on ONE consistent OS thread per start/stop cycle.
 /// - Preallocates one fixed discard buffer at init (zero allocations per tick).
-/// - Uses a per-run context with single stopping ownership, per-run wake semaphore, and per-run
-///   `DispatchGroup` so concurrent `stopAndWait()` callers all release cleanly without deadlocking.
-/// - Serializes `start()` against complete exit of any previous stopping run.
-/// - Skips missed periods rather than bursting catch-up pulls.
+/// - `requestStop()` is strictly nonblocking; `start()` never waits on a stopping run.
+/// - Invokes `onRunExited` after clearing run state so `PlayoutRouter.reconcile` retries pending transitions.
+/// - Only the background reclaimer calls `waitUntilStopped()`.
 final class PlayoutDrainRunner: @unchecked Sendable {
     private final class Run: @unchecked Sendable {
-        let token: Int64
         let stopRequested = RTAtomicInt32(0)
         let wakeSemaphore = DispatchSemaphore(value: 0)
         let exitGroup = DispatchGroup()
 
-        init(token: Int64) {
-            self.token = token
+        init() {
             self.exitGroup.enter()
         }
     }
@@ -33,13 +30,7 @@ final class PlayoutDrainRunner: @unchecked Sendable {
     private struct RunnerState {
         var activeRun: Run?
         var stoppingRun: Run?
-        var nextToken: Int64 = 0
-    }
-
-    private enum StartAction {
-        case alreadyRunning
-        case waitForStopping(Run)
-        case spawn(Run)
+        var onRunExited: (@Sendable () -> Void)?
     }
 
     private let format: PCMFormat
@@ -67,9 +58,14 @@ final class PlayoutDrainRunner: @unchecked Sendable {
     }
 
     deinit {
-        stopAndWait()
+        // `runLoop`'s Thread retains `self`, so `deinit` only runs once no drain thread is executing.
         discardBuffer.deinitialize(count: discardBufferSampleCount)
         discardBuffer.deallocate()
+    }
+
+    var onRunExited: (@Sendable () -> Void)? {
+        get { lock.withLock { $0.onRunExited } }
+        set { lock.withLock { $0.onRunExited = newValue } }
     }
 
     var tickCount: Int64 { ticksCounter.load() }
@@ -78,68 +74,54 @@ final class PlayoutDrainRunner: @unchecked Sendable {
         lock.withLock { $0.activeRun != nil }
     }
 
-    /// Starts the drain thread if not already running, waiting for any prior stopping run to exit first.
-    func start() {
-        while true {
-            let action: StartAction = lock.withLock { state in
-                if state.activeRun != nil {
-                    return .alreadyRunning
-                }
-                if let stopping = state.stoppingRun {
-                    return .waitForStopping(stopping)
-                }
-                state.nextToken &+= 1
-                let run = Run(token: state.nextToken)
-                state.activeRun = run
-                return .spawn(run)
-            }
-
-            switch action {
-            case .alreadyRunning:
-                return
-            case .waitForStopping(let stopping):
-                stopping.exitGroup.wait()
-                lock.withLock { state in
-                    if state.stoppingRun === stopping {
-                        state.stoppingRun = nil
-                    }
-                }
-            case .spawn(let run):
-                let thread = Thread { [self] in
-                    self.runLoop(run: run)
-                }
-                thread.name = "MicLinkRTC.PlayoutDrain"
-                thread.qualityOfService = .userInteractive
-                thread.start()
-                return
-            }
-        }
+    /// True if a drain thread is either actively running or still exiting its last callback.
+    var isAlive: Bool {
+        lock.withLock { $0.activeRun != nil || $0.stoppingRun != nil }
     }
 
-    /// Cancels the active drain loop (assigning a single stopping owner) and waits on the run's
-    /// `DispatchGroup` until the drain thread has completely exited. Safe for concurrent callers.
-    func stopAndWait() {
-        let target: (run: Run, isStoppingOwner: Bool)? = lock.withLock { state in
-            if let active = state.activeRun {
-                state.activeRun = nil
-                state.stoppingRun = active
-                active.stopRequested.store(1)
-                return (active, true)
-            }
-            if let stopping = state.stoppingRun {
-                return (stopping, false)
-            }
-            return nil
+    /// Starts the drain thread if idle. Never blocks waiting for a stopping run; returns `false`
+    /// if a previous run is still exiting (reconcile retries automatically via `onRunExited`).
+    @discardableResult
+    func start() -> Bool {
+        let runToSpawn: Run? = lock.withLock { state in
+            if state.activeRun != nil { return nil }
+            if state.stoppingRun != nil { return nil }
+            let run = Run()
+            state.activeRun = run
+            return run
         }
-        guard let target else { return }
-        if target.isStoppingOwner {
-            target.run.wakeSemaphore.signal()
+        guard let run = runToSpawn else {
+            return isRunning
         }
-        target.run.exitGroup.wait()
-        lock.withLock { state in
-            if state.stoppingRun === target.run {
-                state.stoppingRun = nil
-            }
+        let thread = Thread { [self] in
+            self.runLoop(run: run)
+        }
+        thread.name = "MicLinkRTC.PlayoutDrain"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        return true
+    }
+
+    /// Requests stop without waiting (safe from any thread including ADM and `controlQueue`).
+    func requestStop() {
+        let runToWake: Run? = lock.withLock { state in
+            guard let active = state.activeRun else { return nil }
+            state.activeRun = nil
+            state.stoppingRun = active
+            active.stopRequested.store(1)
+            return active
+        }
+        runToWake?.wakeSemaphore.signal()
+    }
+
+    /// Waits without deadline until any active or stopping drain thread exits.
+    /// Called ONLY on `PlayoutRouter.reclaimQueue` (or standalone unit tests).
+    func waitUntilStopped() {
+        while true {
+            requestStop()
+            let pending: Run? = lock.withLock { $0.stoppingRun ?? $0.activeRun }
+            guard let pending else { return }
+            pending.exitGroup.wait()
         }
     }
 
@@ -148,14 +130,16 @@ final class PlayoutDrainRunner: @unchecked Sendable {
         PlayoutResourceAccounting.shared.drainThreadStarted()
         #endif
         defer {
+            let exitCallback: (@Sendable () -> Void)? = lock.withLock { state in
+                if state.activeRun === run { state.activeRun = nil }
+                if state.stoppingRun === run { state.stoppingRun = nil }
+                return state.onRunExited
+            }
+            run.exitGroup.leave()
             #if DEBUG
             PlayoutResourceAccounting.shared.drainThreadExited()
             #endif
-            lock.withLock { state in
-                if state.activeRun === run { state.activeRun = nil }
-                if state.stoppingRun === run { state.stoppingRun = nil }
-            }
-            run.exitGroup.leave()
+            exitCallback?()
         }
 
         let periodNs: UInt64 = 10_000_000 // 10 ms
@@ -166,37 +150,28 @@ final class PlayoutDrainRunner: @unchecked Sendable {
             if nowNs < nextDeadlineNs {
                 let waitResult = run.wakeSemaphore.wait(timeout: DispatchTime(uptimeNanoseconds: nextDeadlineNs))
                 if waitResult == .success || run.stopRequested.load() != 0 {
-                    // Woken explicitly to stop.
                     break
                 }
             }
-
-            // Re-verify stop flag after wakeup (ignore stale ticks).
             guard run.stopRequested.load() == 0 else { break }
 
-            // Pull one 10 ms block into preallocated discard buffer (zero allocation).
             pull(discardBuffer, framesPerTick, format)
             ticksCounter.addAndFetch(1)
 
-            // Advance deadline; skip missed periods rather than catching up in a burst.
             let afterNs = DispatchTime.now().uptimeNanoseconds
             let candidate = nextDeadlineNs &+ periodNs
-            if candidate <= afterNs {
-                nextDeadlineNs = afterNs &+ periodNs
-            } else {
-                nextDeadlineNs = candidate
-            }
+            nextDeadlineNs = (candidate <= afterNs) ? (afterNs &+ periodNs) : candidate
         }
     }
 }
 
 /// Lock-free, allocation-free playout pull core captured by `PlayoutPull` and `PlayoutDrainRunner`.
-/// Separated from `PlayoutDeviceAdapter` to avoid any retain cycle or `unowned` lifetime hazard.
 final class PlayoutPullCore: @unchecked Sendable {
     private static let timestampFlags = AudioTimeStampFlags(
         rawValue: AudioTimeStampFlags.hostTimeValid.rawValue | AudioTimeStampFlags.sampleTimeValid.rawValue
     )
 
+    let lifecycleState = RTAtomicInt32(AdapterLifecycleState.installed.rawValue)
     let lease = RTQuiescableLease()
     let sampleTimeCounter = RTAtomicInt64(0)
     let pulledCallbacksCounter = RTAtomicInt64(0)
@@ -204,37 +179,99 @@ final class PlayoutPullCore: @unchecked Sendable {
     let nonSilentCallbacksCounter = RTAtomicInt64(0)
     let formatMismatchCallbacksCounter = RTAtomicInt64(0)
 
-    // Mutated strictly while `lease` is inactive & quiescent (`inFlightCount == 0`).
+    // Mutated strictly while `lease` is inactive and `lease.inFlightCount == 0`.
+    /// Short leaf lock serializing non-RT control/reclaim mutations ONLY while `lease.inFlightCount == 0`.
+    /// NEVER acquired on `pullOnAudioThread` (audio RT path remains 100% lock-free).
+    private let configLock = OSAllocatedUnfairLock<Void>(initialState: ())
+
     var getPlayoutBlock: LKRTCAudioDeviceGetPlayoutDataBlock?
     var linkAuthWordPointer: UnsafeMutablePointer<Int64>?
+    var retainedAuthBoxes: [AnyObject] = []
     var expectedSampleRate: Double = 48_000
     var expectedChannels: Int = 2
 
-    func configureQuiescent(
+    var isRetired: Bool {
+        lifecycleState.load() != AdapterLifecycleState.installed.rawValue
+    }
+
+    var lifecycle: AdapterLifecycleState {
+        AdapterLifecycleState(rawValue: lifecycleState.load()) ?? .retired
+    }
+
+    /// R1: One atomic retirement step (no lock, no queue, no wait).
+    /// Every subsequent callback entry outputs silence immediately.
+    @discardableResult
+    func retireAtomically() -> Bool {
+        lease.deactivate()
+        return lifecycleState.compareExchange(
+            expected: AdapterLifecycleState.installed.rawValue,
+            desired: AdapterLifecycleState.retired.rawValue
+        )
+    }
+
+    /// Nonblocking configure: succeeds only if not retired and zero callbacks are currently in flight.
+    @discardableResult
+    func configureIfQuiescent(
         getPlayoutBlock: LKRTCAudioDeviceGetPlayoutDataBlock?,
         format: PCMFormat
-    ) {
-        lease.deactivateAndQuiesce()
-        self.getPlayoutBlock = getPlayoutBlock
-        self.expectedSampleRate = format.sampleRate
-        self.expectedChannels = format.channels
+    ) -> Bool {
+        configLock.withLockUnchecked {
+            guard !isRetired else { return false }
+            lease.deactivate()
+            guard lease.inFlightCount == 0 else { return false }
+            self.getPlayoutBlock = getPlayoutBlock
+            self.expectedSampleRate = format.sampleRate
+            self.expectedChannels = format.channels
+            return true
+        }
     }
 
-    func setLinkAuthWordPointerQuiescent(_ pointer: UnsafeMutablePointer<Int64>?) {
-        lease.deactivateAndQuiesce()
-        self.linkAuthWordPointer = pointer
+    /// Nonblocking authorization pointer bind (called at link init before playout starts).
+    @discardableResult
+    func setLinkAuthWordPointerIfQuiescent(
+        _ pointer: UnsafeMutablePointer<Int64>?,
+        retainedBoxes: [AnyObject] = []
+    ) -> Bool {
+        configLock.withLockUnchecked {
+            guard !isRetired else { return false }
+            let wasActive = lease.isActive
+            lease.deactivate()
+            guard lease.inFlightCount == 0 else { return false }
+            self.linkAuthWordPointer = pointer
+            self.retainedAuthBoxes = retainedBoxes
+            if wasActive && !isRetired {
+                lease.activate()
+            }
+            return true
+        }
     }
 
-    func clearQuiescent() {
-        lease.deactivateAndQuiesce()
-        self.getPlayoutBlock = nil
+    /// Nonblocking check-and-reclaim for `PlayoutRouter.reclaimQueue` (avoids head-of-line blocking
+    /// if another retired adapter has a permanently stalled callback).
+    @discardableResult
+    func tryReclaimIfDrained() -> Bool {
+        configLock.withLockUnchecked {
+            if lifecycleState.load() == AdapterLifecycleState.reclaimed.rawValue {
+                return true
+            }
+            lease.deactivate()
+            guard lease.inFlightCount == 0 else { return false }
+            self.getPlayoutBlock = nil
+            self.linkAuthWordPointer = nil
+            self.retainedAuthBoxes = []
+            lifecycleState.store(AdapterLifecycleState.reclaimed.rawValue)
+            return true
+        }
+    }
+
+    /// R2: Called ONLY on the serial background reclaimer (holding NO lock and NO other queue).
+    /// Waits without deadline until all in-flight pulls exit, clears pointers, and marks `.reclaimed`.
+    func reclaimAfterDrain() {
+        _ = lease.deactivateAndQuiesce(timeoutNs: nil, isInterrupted: nil)
+        _ = tryReclaimIfDrained()
     }
 
     /// Direct lock-free, allocation-free audio pull entry point (callable from IO thread or drain thread).
-    /// When `enforceAuthorization` is `true` (device-output callback), reads the link's atomic
-    /// authorization word BEFORE and AFTER calling `getPlayoutData`, and zeroes the entire buffer
-    /// whenever authorization was closed or changed during the pull.
-    /// When `enforceAuthorization` is `false` (discard timer), keeps pulling into the discard buffer.
     @inline(__always)
     func pullOnAudioThread(
         buffer: UnsafeMutablePointer<Int16>,
@@ -246,7 +283,8 @@ final class PlayoutPullCore: @unchecked Sendable {
         let sampleCount = frames &* format.channels
         let byteCount = sampleCount &* MemoryLayout<Int16>.size
 
-        guard lease.tryEnter() else {
+        guard lifecycleState.load() == AdapterLifecycleState.installed.rawValue,
+              lease.tryEnter() else {
             memset(buffer, 0, byteCount)
             return
         }
@@ -328,16 +366,7 @@ final class PlayoutPullCore: @unchecked Sendable {
     }
 }
 
-/// Isolated per-link receive-only `LKRTCAudioDevice` for the Mac receiver.
-///
-/// Guarantees:
-/// - Receive-only (`initializeRecording` / `startRecording` always return `false`).
-/// - Lock-free, allocation-free `PlayoutPull` closure safe on CoreAudio IO threads and drain timer thread.
-/// - Never drives `getPlayoutData` from two threads simultaneously.
-/// - Completes `notifyAudioOutputInterrupted` then `notifyAudioOutputParametersChange` on WebRTC's ADM
-///   thread before enabling callbacks on every timer/device handoff or route switch.
-/// - Synchronously quiesces all callbacks before returning from `stopPlayout()`, `terminateDevice()`,
-///   or `detach()`.
+/// Isolated per-link receive-only `LKRTCAudioDevice` for the Mac receiver (R1–R4).
 public final class PlayoutDeviceAdapter: NSObject, LKRTCAudioDevice, @unchecked Sendable {
     public static let defaultTimerTiming = StreamTiming(
         PCMFormat(sampleRate: 48_000, channels: 2),
@@ -345,227 +374,256 @@ public final class PlayoutDeviceAdapter: NSObject, LKRTCAudioDevice, @unchecked 
         latency: 0
     )
 
+    private static let standaloneReclaimQueue = DispatchQueue(
+        label: "MicLinkRTC.PlayoutDeviceAdapter.standaloneReclaim",
+        qos: .utility
+    )
+
     private struct State: @unchecked Sendable {
         var timing: StreamTiming
         var initialized: Bool = false
         var playoutInitialized: Bool = false
         var playing: Bool = false
-        var detached: Bool = false
         var delegate: (any LKRTCAudioDeviceDelegate)?
         var getPlayoutBlock: LKRTCAudioDeviceGetPlayoutDataBlock?
         var boundAuthorization: LinkAudioAuthorization?
         var interruptionNotificationCount: Int = 0
         var parameterNotificationCount: Int = 0
+        var manualDeviceModeForTesting: Bool = false
+        weak var router: PlayoutRouter?
     }
 
-    private weak var router: PlayoutRouter?
+    /// Leaf short lock (Level 4 in PlayoutRouter lock order): NEVER held across router, output, ADM, or waits.
     private let stateLock: OSAllocatedUnfairLock<State>
-    private let driverQueue = DispatchQueue(label: "MicLinkRTC.PlayoutDeviceAdapter.driver")
-    private let lifecycleGeneration = RTAtomicInt64(1)
     private let core = PlayoutPullCore()
     private let drainRunner: PlayoutDrainRunner
     private let cachedPull: PlayoutPull
-    #if DEBUG
-    private let deviceLeaseHeldLock = OSAllocatedUnfairLock<Bool>(initialState: false)
-
-    private func markDeviceLeaseActive(_ active: Bool) {
-        let changed = deviceLeaseHeldLock.withLock { held -> Bool in
-            guard held != active else { return false }
-            held = active
-            return true
-        }
-        guard changed else { return }
-        if active {
-            PlayoutResourceAccounting.shared.deviceLeaseActivated()
-        } else {
-            PlayoutResourceAccounting.shared.deviceLeaseDeactivated()
-        }
-    }
-    #endif
+    private let deviceLeaseActiveAtomic = RTAtomicInt32(0)
 
     public init(
         router: PlayoutRouter? = nil,
         initialTiming: StreamTiming = PlayoutDeviceAdapter.defaultTimerTiming
     ) {
-        self.router = router
-        self.stateLock = OSAllocatedUnfairLock(initialState: State(timing: initialTiming))
+        self.stateLock = OSAllocatedUnfairLock(initialState: State(timing: initialTiming, router: router))
         self.core.expectedSampleRate = initialTiming.format.sampleRate
         self.core.expectedChannels = initialTiming.format.channels
 
         let pullCore = self.core
-        let devicePullBlock: PlayoutPull = { buffer, frames, format in
+        self.cachedPull = { buffer, frames, format in
             pullCore.pullOnAudioThread(buffer: buffer, frames: frames, format: format, enforceAuthorization: true)
         }
-        let discardPullBlock: PlayoutPull = { buffer, frames, format in
-            pullCore.pullOnAudioThread(buffer: buffer, frames: frames, format: format, enforceAuthorization: false)
-        }
-        self.cachedPull = devicePullBlock
         self.drainRunner = PlayoutDrainRunner(
             format: Self.defaultTimerTiming.format,
             framesPerTick: 480,
-            pull: discardPullBlock
+            pull: { buffer, frames, format in
+                pullCore.pullOnAudioThread(buffer: buffer, frames: frames, format: format, enforceAuthorization: false)
+            }
         )
         super.init()
+        self.drainRunner.onRunExited = { [weak self] in
+            guard let self else { return }
+            let owner = self.stateLock.withLock { $0.router }
+            owner?.scheduleReconcileAsync()
+        }
     }
 
     deinit {
-        drainRunner.stopAndWait()
-        core.clearQuiescent()
-        #if DEBUG
-        markDeviceLeaseActive(false)
-        #endif
+        retireAtomically()
+        if core.lifecycle != .reclaimed {
+            let coreRef = core
+            let runnerRef = drainRunner
+            Self.standaloneReclaimQueue.async {
+                runnerRef.waitUntilStopped()
+                coreRef.reclaimAfterDrain()
+            }
+        }
     }
+
+    internal var lifecycle: AdapterLifecycleState { core.lifecycle }
+    internal var isRetired: Bool { core.isRetired }
+    internal var isDrainAlive: Bool { drainRunner.isAlive }
+    internal var hasInFlightPulls: Bool { core.lease.inFlightCount > 0 }
+    internal var isInManualDeviceModeForTesting: Bool { stateLock.withLock { $0.manualDeviceModeForTesting } }
 
     internal func bindRouter(_ router: PlayoutRouter) {
-        self.router = router
+        stateLock.withLock { $0.router = router }
     }
 
-    /// Binds a receiver link's `LinkAudioAuthorization` onto the device-output pull callback.
-    /// Retains `authorization` for the lifetime of this adapter so its atomic word stays valid.
     internal func bindLinkAuthorization(_ authorization: LinkAudioAuthorization) {
         stateLock.withLock { $0.boundAuthorization = authorization }
-        driverQueue.sync {
-            let wasActive = core.lease.isActive
-            core.setLinkAuthWordPointerQuiescent(authorization.rawWordPointer)
-            if wasActive {
-                core.lease.activate()
+        _ = core.setLinkAuthWordPointerIfQuiescent(
+            authorization.rawWordPointer,
+            retainedBoxes: authorization.retainedAtomicBoxes
+        )
+    }
+
+    private func markDeviceLeaseActive(_ active: Bool) {
+        if active {
+            if deviceLeaseActiveAtomic.compareExchange(expected: 0, desired: 1) {
+                #if DEBUG
+                PlayoutResourceAccounting.shared.deviceLeaseActivated()
+                #endif
+            }
+        } else {
+            if deviceLeaseActiveAtomic.compareExchange(expected: 1, desired: 0) {
+                #if DEBUG
+                PlayoutResourceAccounting.shared.deviceLeaseDeactivated()
+                #endif
             }
         }
     }
 
-    /// Preallocated lock-free `PlayoutPull` closure installed on `LoopbackOutput` when this adapter is routed.
-    public var playoutPull: PlayoutPull {
-        cachedPull
-    }
-
-    public var pulledCallbacks: Int64 { core.pulledCallbacksCounter.load() }
-    public var pulledFrames: Int64 { core.pulledFramesCounter.load() }
-    public var nonSilentCallbacks: Int64 { core.nonSilentCallbacksCounter.load() }
-    public var drainTickCount: Int64 { drainRunner.tickCount }
-    public var isDrainRunning: Bool { drainRunner.isRunning }
-
-    public var notificationCounts: (interrupted: Int, parametersChanged: Int) {
-        stateLock.withLock { ($0.interruptionNotificationCount, $0.parameterNotificationCount) }
-    }
-
-    /// Direct lock-free, allocation-free audio pull entry point (callable from IO thread or drain thread).
-    @inline(__always)
-    public func pullOnAudioThread(
-        buffer: UnsafeMutablePointer<Int16>,
-        frames: Int,
-        format: PCMFormat
-    ) {
-        core.pullOnAudioThread(buffer: buffer, frames: frames, format: format)
-    }
-
-    // MARK: - Router-coordinated driver transitions (non-RT)
-
-    /// Stops any active drain timer and quiesces the pull lease so zero callbacks are in flight.
-    internal func stopAndQuiesceCallbacks() {
-        _ = lifecycleGeneration.addAndFetch(1)
-        drainRunner.stopAndWait()
-        core.lease.deactivateAndQuiesce()
-        #if DEBUG
+    /// R1: One atomic step (no lock, no queue, no wait).
+    @discardableResult
+    internal func retireAtomically() -> Bool {
+        let first = core.retireAtomically()
+        drainRunner.requestStop()
         markDeviceLeaseActive(false)
-        #endif
-        driverQueue.sync {
-            drainRunner.stopAndWait()
-            core.lease.deactivateAndQuiesce()
-            #if DEBUG
-            markDeviceLeaseActive(false)
-            #endif
-        }
+        return first
     }
 
-    /// Transitions this adapter into `.device` mode (caller installs `playoutPull` on `LoopbackOutput` right after).
-    /// Returns `true` if this adapter is initialized and playing and ready for device callbacks.
-    internal func prepareForDeviceCallbacks(timing: StreamTiming) -> Bool {
-        // 1. Stop drain thread and quiesce old source first.
-        stopAndQuiesceCallbacks()
-        let transitionGen = lifecycleGeneration.load()
+    internal func deactivateDeviceMode() {
+        core.lease.deactivate()
+        markDeviceLeaseActive(false)
+    }
 
-        let snapshot = stateLock.withLockUnchecked { state -> (playing: Bool, delegate: (any LKRTCAudioDeviceDelegate)?, block: LKRTCAudioDeviceGetPlayoutDataBlock?) in
-            state.timing = timing
-            guard !state.detached, state.initialized, state.playing else {
-                return (false, nil, nil)
-            }
-            return (true, state.delegate, state.getPlayoutBlock)
-        }
+    internal func requestStopDrain() {
+        drainRunner.requestStop()
+    }
 
-        driverQueue.sync {
-            core.configureQuiescent(getPlayoutBlock: snapshot.block, format: timing.format)
-        }
-
-        guard snapshot.playing, let delegate = snapshot.delegate else {
+    /// Called strictly on `PlayoutRouter.transitionQueue` (holding NO lock and NO `controlQueue`)
+    /// when `!isDrainAlive && !hasInFlightPulls`. Configures `timing` and runs ADM notifications.
+    private func prepareModeOnTransitionQueue(timing: StreamTiming) -> Bool {
+        guard !isRetired, !drainRunner.isAlive, core.lease.inFlightCount == 0 else {
+            drainRunner.requestStop()
             return false
         }
-
-        // 2. Complete interruption then parameter change on WebRTC's ADM thread BEFORE enabling callbacks.
-        notifyOutputTransitionSynchronously(delegate: delegate)
-
-        // 3. Serialize activation on `driverQueue` against any concurrent stop/terminate/detach.
-        return driverQueue.sync {
-            guard lifecycleGeneration.load() == transitionGen else { return false }
-            let stillPlaying = stateLock.withLock { !$0.detached && $0.initialized && $0.playing }
-            guard stillPlaying else { return false }
-            core.lease.activate()
-            #if DEBUG
-            markDeviceLeaseActive(true)
-            #endif
-            return true
-        }
-    }
-
-    /// Transitions this adapter into `.drainTimer` mode so NetEq continues advancing at real-time rate.
-    internal func transitionToDrainTimerIfPlaying() {
-        stopAndQuiesceCallbacks()
-        let transitionGen = lifecycleGeneration.load()
-
-        let timing = Self.defaultTimerTiming
-        let snapshot = stateLock.withLockUnchecked { state -> (playing: Bool, delegate: (any LKRTCAudioDeviceDelegate)?, block: LKRTCAudioDeviceGetPlayoutDataBlock?) in
+        let snapshot = stateLock.withLockUnchecked { state -> (
+            ok: Bool,
+            delegate: (any LKRTCAudioDeviceDelegate)?,
+            block: LKRTCAudioDeviceGetPlayoutDataBlock?
+        ) in
+            guard state.initialized, state.playing, !core.isRetired else { return (false, nil, nil) }
             state.timing = timing
-            guard !state.detached, state.initialized, state.playing else {
-                return (false, nil, nil)
-            }
             return (true, state.delegate, state.getPlayoutBlock)
         }
-
-        driverQueue.sync {
-            core.configureQuiescent(getPlayoutBlock: snapshot.block, format: timing.format)
+        guard snapshot.ok,
+              let delegate = snapshot.delegate,
+              core.configureIfQuiescent(getPlayoutBlock: snapshot.block, format: timing.format) else {
+            return false
         }
-
-        guard snapshot.playing, let delegate = snapshot.delegate else { return }
-
         notifyOutputTransitionSynchronously(delegate: delegate)
+        return !isRetired && isPlaying && !drainRunner.isAlive && core.lease.inFlightCount == 0
+    }
 
-        driverQueue.sync {
-            guard lifecycleGeneration.load() == transitionGen else { return }
-            let stillPlaying = stateLock.withLock { !$0.detached && $0.initialized && $0.playing }
-            guard stillPlaying else { return }
-            core.lease.activate()
-            drainRunner.start()
+    internal func configureAndNotifyForDeviceOnTransitionQueue(timing: StreamTiming) -> Bool {
+        prepareModeOnTransitionQueue(timing: timing)
+    }
+
+    internal func activateDeviceLeaseOnTransitionQueue() -> Bool {
+        guard !isRetired, isPlaying, !drainRunner.isAlive else { return false }
+        core.lease.activate()
+        markDeviceLeaseActive(true)
+        if isRetired {
+            deactivateDeviceMode()
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    internal func startDrainModeOnTransitionQueue() -> Bool {
+        guard prepareModeOnTransitionQueue(timing: Self.defaultTimerTiming) else { return false }
+        core.lease.activate()
+        if !drainRunner.start() {
+            core.lease.deactivate()
+            return false
+        }
+        return true
+    }
+
+    /// Standalone test helper preparing an unrouted adapter directly for single-pull unit tests.
+    /// Never called by `PlayoutRouter`.
+    internal func prepareForDeviceCallbacks(timing: StreamTiming) -> Bool {
+        stateLock.withLock { $0.manualDeviceModeForTesting = true }
+        let owner = stateLock.withLock { $0.router }
+        owner?.waitForReconcileForTesting()
+        drainRunner.waitUntilStopped()
+        guard configureAndNotifyForDeviceOnTransitionQueue(timing: timing) else { return false }
+        return activateDeviceLeaseOnTransitionQueue()
+    }
+
+    /// R2: Nonblocking check-and-reclaim returning retained references to release outside all locks/queues.
+    /// Returns `nil` if the drain thread is still alive or any pull callback is in flight.
+    internal func tryReclaimIfDrainedReturningReleased() -> [AnyObject]? {
+        guard !drainRunner.isAlive else {
+            drainRunner.requestStop()
+            return nil
+        }
+        guard core.tryReclaimIfDrained() else { return nil }
+        return detachControlReferences()
+    }
+
+    /// R2: Nonblocking check-and-reclaim used by `PlayoutRouter.reclaimQueue` so a permanently
+    /// stalled adapter cannot head-of-line block reclamation of other retired adapters.
+    @discardableResult
+    internal func tryReclaimIfDrained(retainUntilReclaimed: AnyObject? = nil) -> Bool {
+        guard let released = tryReclaimIfDrainedReturningReleased() else { return false }
+        withExtendedLifetime(released) {}
+        withExtendedLifetime(retainUntilReclaimed) {}
+        return true
+    }
+
+    /// R2: Called ONLY on standalone fallback reclaim queue holding NO lock and NO other queue.
+    /// Waits without deadline for drain thread and pull lease to finish, then clears pointers.
+    internal func reclaimAfterDrain(retainUntilReclaimed: AnyObject? = nil) {
+        drainRunner.waitUntilStopped()
+        core.reclaimAfterDrain()
+        let released = detachControlReferences()
+        withExtendedLifetime(released) {}
+        withExtendedLifetime(retainUntilReclaimed) {}
+    }
+
+    private func detachControlReferences() -> [AnyObject] {
+        stateLock.withLockUnchecked { state in
+            var objs: [AnyObject] = []
+            if let d = state.delegate { objs.append(d) }
+            if let b = state.getPlayoutBlock { objs.append(b as AnyObject) }
+            if let a = state.boundAuthorization { objs.append(a) }
+            state.delegate = nil
+            state.getPlayoutBlock = nil
+            state.boundAuthorization = nil
+            state.initialized = false
+            state.playoutInitialized = false
+            state.playing = false
+            return objs
         }
     }
 
-    /// Detaches from router and quiesces all callbacks before closing/releasing `LKRTCPeerConnection`.
-    public func detach() {
-        _ = lifecycleGeneration.addAndFetch(1)
+    /// R1/R2/R3: Nonblocking retirement + handoff to router's single reclaimer queue.
+    internal func retireAndDetach(retainUntilReclaimed: AnyObject? = nil) {
+        retireAtomically()
         let owner = stateLock.withLock { state -> PlayoutRouter? in
-            state.detached = true
-            return router
+            state.playing = false
+            state.playoutInitialized = false
+            state.initialized = false
+            return state.router
         }
-        owner?.unregister(self)
-        stopAndQuiesceCallbacks()
-        driverQueue.sync {
-            core.clearQuiescent()
+        if let owner {
+            owner.retireAdapter(self, retainUntilReclaimed: retainUntilReclaimed)
+        } else {
+            let extraBox = RTUncheckedSendable(retainUntilReclaimed)
+            Self.standaloneReclaimQueue.async { [self] in
+                self.reclaimAfterDrain(retainUntilReclaimed: extraBox.value)
+            }
         }
     }
 
     private func notifyOutputTransitionSynchronously(delegate: any LKRTCAudioDeviceDelegate) {
         let delegateBox = RTUncheckedSendable(delegate)
         delegate.dispatchSync { [weak self] in
-            guard let self else { return }
-            let ok = self.stateLock.withLock { $0.initialized && !$0.detached }
+            guard let self, !self.isRetired else { return }
+            let ok = self.stateLock.withLock { $0.initialized && !self.core.isRetired }
             guard ok else { return }
             delegateBox.value.notifyAudioOutputInterrupted()
             delegateBox.value.notifyAudioOutputParametersChange()
@@ -576,63 +634,75 @@ public final class PlayoutDeviceAdapter: NSObject, LKRTCAudioDevice, @unchecked 
         }
     }
 
-    // MARK: - LKRTCAudioDevice conformance
+    // MARK: - Public observable API (unchanged)
+
+    public var playoutPull: PlayoutPull { cachedPull }
+    public var pulledCallbacks: Int64 { core.pulledCallbacksCounter.load() }
+    public var pulledFrames: Int64 { core.pulledFramesCounter.load() }
+    public var nonSilentCallbacks: Int64 { core.nonSilentCallbacksCounter.load() }
+    public var drainTickCount: Int64 { drainRunner.tickCount }
+    public var isDrainRunning: Bool { drainRunner.isRunning }
+
+    public var notificationCounts: (interrupted: Int, parametersChanged: Int) {
+        stateLock.withLock { ($0.interruptionNotificationCount, $0.parameterNotificationCount) }
+    }
+
+    @inline(__always)
+    public func pullOnAudioThread(
+        buffer: UnsafeMutablePointer<Int16>,
+        frames: Int,
+        format: PCMFormat
+    ) {
+        core.pullOnAudioThread(buffer: buffer, frames: frames, format: format)
+    }
+
+    public func detach() {
+        retireAndDetach(retainUntilReclaimed: nil)
+    }
+
+    // MARK: - LKRTCAudioDevice conformance (ADM thread — R3: NEVER calls router synchronously)
 
     public var deviceInputSampleRate: Double { 48_000 }
     public var inputIOBufferDuration: TimeInterval { 0.01 }
     public var inputNumberOfChannels: Int { 1 }
     public var inputLatency: TimeInterval { 0 }
 
-    public var deviceOutputSampleRate: Double {
-        stateLock.withLock { $0.timing.format.sampleRate }
-    }
+    public var deviceOutputSampleRate: Double { stateLock.withLock { $0.timing.format.sampleRate } }
+    public var outputIOBufferDuration: TimeInterval { stateLock.withLock { $0.timing.ioBufferSeconds } }
+    public var outputNumberOfChannels: Int { stateLock.withLock { $0.timing.format.channels } }
+    public var outputLatency: TimeInterval { stateLock.withLock { $0.timing.latencySeconds } }
 
-    public var outputIOBufferDuration: TimeInterval {
-        stateLock.withLock { $0.timing.ioBufferSeconds }
-    }
-
-    public var outputNumberOfChannels: Int {
-        stateLock.withLock { $0.timing.format.channels }
-    }
-
-    public var outputLatency: TimeInterval {
-        stateLock.withLock { $0.timing.latencySeconds }
-    }
-
-    public var isInitialized: Bool {
-        stateLock.withLock { $0.initialized }
-    }
+    public var isInitialized: Bool { stateLock.withLock { $0.initialized } }
 
     public func initialize(with delegate: any LKRTCAudioDeviceDelegate) -> Bool {
-        stopAndQuiesceCallbacks()
+        guard !isRetired else { return false }
+        drainRunner.requestStop()
         let timing = stateLock.withLockUnchecked { state -> StreamTiming in
             state.delegate = delegate
             state.getPlayoutBlock = delegate.getPlayoutData
             state.initialized = true
             return state.timing
         }
-        driverQueue.sync {
-            core.configureQuiescent(getPlayoutBlock: delegate.getPlayoutData, format: timing.format)
-        }
+        _ = core.configureIfQuiescent(getPlayoutBlock: delegate.getPlayoutData, format: timing.format)
         return true
     }
 
     public func terminateDevice() -> Bool {
-        _ = lifecycleGeneration.addAndFetch(1)
-        let owner: PlayoutRouter? = stateLock.withLock { state in
+        // R1 + R3: Atomic retire + async handoff to router; NEVER enters router synchronously from ADM thread.
+        retireAtomically()
+        let owner = stateLock.withLock { state -> PlayoutRouter? in
             state.playing = false
             state.playoutInitialized = false
             state.initialized = false
-            state.delegate = nil
-            state.getPlayoutBlock = nil
-            return router
+            return state.router
         }
-        // Synchronously quiesce both drain thread and device IO callbacks before releasing WebRTC's block.
-        stopAndQuiesceCallbacks()
-        driverQueue.sync {
-            core.clearQuiescent()
+        if let owner {
+            owner.retireAdapterAsync(self)
+        } else {
+            Self.standaloneReclaimQueue.async { [self] in
+                self.reclaimAfterDrain(retainUntilReclaimed: nil)
+            }
         }
-        owner?.adapterDidStopPlayoutAsync(self)
         return true
     }
 
@@ -643,68 +713,80 @@ public final class PlayoutDeviceAdapter: NSObject, LKRTCAudioDevice, @unchecked 
     public func startRecording() -> Bool { false }
     public func stopRecording() -> Bool { true }
 
-    public var isPlayoutInitialized: Bool {
-        stateLock.withLock { $0.playoutInitialized }
-    }
+    public var isPlayoutInitialized: Bool { stateLock.withLock { $0.playoutInitialized } }
 
     public func initializePlayout() -> Bool {
         stateLock.withLock { state in
-            guard state.initialized else { return false }
+            guard state.initialized, !core.isRetired else { return false }
             state.playoutInitialized = true
             return true
         }
     }
 
-    public var isPlaying: Bool {
-        stateLock.withLock { $0.playing }
-    }
+    public var isPlaying: Bool { stateLock.withLock { $0.playing } }
 
     public func startPlayout() -> Bool {
-        let info = stateLock.withLockUnchecked { state -> (ok: Bool, delegate: (any LKRTCAudioDeviceDelegate)?, block: LKRTCAudioDeviceGetPlayoutDataBlock?, owner: PlayoutRouter?) in
-            guard state.initialized, !state.detached, let delegate = state.delegate, let block = state.getPlayoutBlock else {
+        guard !isRetired else { return false }
+        let info = stateLock.withLockUnchecked { state -> (
+            ok: Bool,
+            delegate: (any LKRTCAudioDeviceDelegate)?,
+            block: LKRTCAudioDeviceGetPlayoutDataBlock?,
+            owner: PlayoutRouter?
+        ) in
+            guard state.initialized, !core.isRetired,
+                  let delegate = state.delegate,
+                  let block = state.getPlayoutBlock else {
                 return (false, nil, nil, nil)
             }
-            state.playing = true
-            return (true, delegate, block, router)
+            state.timing = Self.defaultTimerTiming
+            return (true, delegate, block, state.router)
         }
         guard info.ok, let delegate = info.delegate else { return false }
 
-        // Start in safe drain-timer mode immediately on ADM thread; if routed to a running LoopbackOutput,
-        // the router asynchronously promotes this adapter to `.device` mode cleanly without lock inversion.
-        stopAndQuiesceCallbacks()
-        let startGen = lifecycleGeneration.load()
-        let timerTiming = Self.defaultTimerTiming
-        stateLock.withLock { $0.timing = timerTiming }
-        driverQueue.sync {
-            core.configureQuiescent(getPlayoutBlock: info.block, format: timerTiming.format)
+        // Configure local drain BEFORE publishing `state.playing = true` so `transitionQueue`
+        // cannot concurrently mutate `core` while `startPlayout()` initializes it.
+        // If a prior drain tick is still exiting, `reconcile` retries via `onRunExited` (R4).
+        let startedDrain: Bool
+        if !drainRunner.isAlive && core.configureIfQuiescent(getPlayoutBlock: info.block, format: Self.defaultTimerTiming.format) {
+            notifyOutputTransitionSynchronously(delegate: delegate)
+            if !isRetired && !drainRunner.isAlive {
+                core.lease.activate()
+                if drainRunner.start() {
+                    startedDrain = true
+                } else {
+                    core.lease.deactivate()
+                    startedDrain = false
+                }
+            } else {
+                startedDrain = false
+            }
+        } else {
+            startedDrain = false
         }
 
-        notifyOutputTransitionSynchronously(delegate: delegate)
-
-        let started: Bool = driverQueue.sync {
-            guard lifecycleGeneration.load() == startGen else { return false }
-            let stillPlaying = stateLock.withLock { !$0.detached && $0.initialized && $0.playing }
-            guard stillPlaying else { return false }
-            core.lease.activate()
-            drainRunner.start()
+        let publishedPlaying: Bool = stateLock.withLock { state in
+            guard state.initialized, !core.isRetired else { return false }
+            state.playing = true
             return true
         }
-        if started {
-            info.owner?.adapterDidStartPlayoutAsync(self)
+        if !publishedPlaying {
+            drainRunner.requestStop()
+            core.lease.deactivate()
+            return false
         }
-        return true
+        info.owner?.scheduleReconcileAsync()
+        return startedDrain || (!isRetired && isPlaying)
     }
 
     public func stopPlayout() -> Bool {
-        _ = lifecycleGeneration.addAndFetch(1)
-        let owner: PlayoutRouter? = stateLock.withLock { state in
+        let owner = stateLock.withLock { state -> PlayoutRouter? in
             state.playing = false
             state.playoutInitialized = false
-            return router
+            return state.router
         }
-        // Synchronously quiesce before returning to WebRTC.
-        stopAndQuiesceCallbacks()
-        owner?.adapterDidStopPlayoutAsync(self)
+        deactivateDeviceMode()
+        drainRunner.requestStop()
+        owner?.scheduleReconcileAsync()
         return true
     }
 }

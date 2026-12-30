@@ -213,7 +213,7 @@ public struct MenuBarPopoverView: View {
                     .font(.system(size: 12, weight: .semibold))
             }
 
-            Text("SkyMic only plays your iPad's audio into BlackHole 2ch and never listens to your Mac's microphone. Because BlackHole 2ch also has an input, macOS asks for microphone permission before SkyMic can open it.")
+            Text("SkyMic only plays your iPhone or iPad's audio into BlackHole 2ch and never listens to your Mac's microphone. Because BlackHole 2ch also has an input, macOS asks for microphone permission before SkyMic can open it.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -394,7 +394,7 @@ public struct MenuBarPopoverView: View {
         }
         switch model.connection {
         case .receiving(senderMuted: true):
-            return "Muted on iPad"
+            return "Muted on Device"
         case .paused:
             return "Silent"
         case .stalled:
@@ -442,7 +442,7 @@ public struct MenuBarPopoverView: View {
 
             if let device = model.pairedDevice {
                 HStack(spacing: 9) {
-                    Image(systemName: "ipad")
+                    Image(systemName: device.name.localizedCaseInsensitiveContains("iPhone") ? "iphone" : (device.name.localizedCaseInsensitiveContains("iPad") ? "ipad" : "ipad.and.iphone"))
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(.secondary)
                         .frame(width: 22)
@@ -482,7 +482,7 @@ public struct MenuBarPopoverView: View {
                 )
             } else {
                 HStack(spacing: 10) {
-                    Image(systemName: "ipad")
+                    Image(systemName: "ipad.and.iphone")
                         .font(.system(size: 16))
                         .foregroundStyle(.secondary)
                         .frame(width: 22)

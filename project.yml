@@ -28,6 +28,7 @@ targets:
     sources:
       - path: Apps/Shared
       - path: Apps/iPad/App
+      - path: Apps/iPad/FloatingControl
       - path: Apps/iPad/Models
       - path: Apps/iPad/Views
       - path: Apps/iPad/Assets.xcassets
@@ -64,19 +65,13 @@ targets:
       properties:
         CFBundleDisplayName: SkyMic
         CFBundleName: SkyMic
-        CFBundleShortVersionString: "0.1.0"
+        CFBundleShortVersionString: "0.3.0"
         CFBundleVersion: "1"
-        ITSAppUsesNonExemptEncryption: false
-        NSMicrophoneUsageDescription: "SkyMic captures your microphone so it can keep running while you use other apps."
-        NSCameraUsageDescription: "SkyMic uses the camera to scan a pairing QR code from your Mac."
-        NSLocalNetworkUsageDescription: "SkyMic connects to your paired Mac over your network."
+        NSCameraUsageDescription: "SkyMic does not use the camera. A sound library inside the app also contains camera code, so Apple requires this text."
+        NSMicrophoneUsageDescription: "SkyMic captures your iPhone or iPad microphone to stream it to your paired Mac over Tailscale, including while you use other apps."
         UIBackgroundModes:
           - audio
         UILaunchScreen: {}
-        CFBundleURLTypes:
-          - CFBundleURLName: $(BUNDLE_ID_PREFIX).skymic
-            CFBundleURLSchemes:
-              - skymic
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationPortraitUpsideDown

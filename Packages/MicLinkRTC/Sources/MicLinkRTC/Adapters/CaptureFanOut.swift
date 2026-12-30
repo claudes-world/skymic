@@ -7,9 +7,10 @@ import LiveKitWebRTC
 import MicLinkCore
 import os
 
-/// Preallocated real-time consumer slot inside `CaptureFanOut`.
-/// All mutations to `deliverBlock`, `expectedSampleRate`, and `expectedChannels`
-/// happen strictly on control threads while `lease` is inactive and quiescent.
+/// Preallocated real-time consumer slot inside `CaptureFanOut` (R1–R3).
+///
+/// Lifecycle: `.free` (reclaimed) -> `.installed` -> `.retired` (one atomic step, no lock/queue)
+/// -> `.free` (cleared by `CaptureFanOut.reclaimQueue` strictly after `lease.inFlightCount == 0`).
 final class CaptureFanOutSlot: @unchecked Sendable {
     private static let timestampFlags = AudioTimeStampFlags(
         rawValue: AudioTimeStampFlags.hostTimeValid.rawValue | AudioTimeStampFlags.sampleTimeValid.rawValue
@@ -20,10 +21,13 @@ final class CaptureFanOutSlot: @unchecked Sendable {
     let deliveredFrames = RTAtomicInt64(0)
     let formatMismatchCallbacks = RTAtomicInt64(0)
     private let sampleTimeCounter = RTAtomicInt64(0)
+    /// Atomic retired generation token (0 = not retired). Set without any lock or queue (R1).
+    private let retiredGeneration = RTAtomicInt64(0)
     #if DEBUG
     private let debugDeliveryAccounting: CaptureDebugDeliveryAccounting
     #endif
-    /// Serializes control-thread slot ownership & mutation; NEVER acquired on the audio thread.
+    /// Short leaf lock protecting non-RT slot field mutations ONLY while `lease.inFlightCount == 0`.
+    /// NEVER held across any wait.
     private let ownershipLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
     #if DEBUG
@@ -34,7 +38,7 @@ final class CaptureFanOutSlot: @unchecked Sendable {
     init() {}
     #endif
 
-    // Mutated ONLY on control threads holding `ownershipLock` while `lease` is inactive & quiescent.
+    // Mutated strictly under `ownershipLock` when `lease` is inactive and `lease.inFlightCount == 0`.
     var deliverBlock: LKRTCAudioDeviceDeliverRecordedDataBlock?
     var gateWordPointer: UnsafeMutablePointer<Int64>?
     var gateAdmittedPointer: UnsafeMutablePointer<Int32>?
@@ -43,36 +47,58 @@ final class CaptureFanOutSlot: @unchecked Sendable {
     var ownerDeliveredCallbacksPointer: UnsafeMutablePointer<Int64>?
     var ownerDeliveredFramesPointer: UnsafeMutablePointer<Int64>?
     var ownerFormatMismatchPointer: UnsafeMutablePointer<Int64>?
+    var retainedGateAtomics: [AnyObject] = []
+    var retainedLinkAuthAtomics: [AnyObject] = []
     var expectedSampleRate: Double = 48_000
     var expectedChannels: Int = 1
-    /// Optional deterministic test hook run between buffer build and pre-delivery full-word recheck.
-    /// Mutated strictly while quiescent under `ownershipLock`; nil in production (zero allocation).
     var testingHookBeforeDeliveryRecheck: (@Sendable () -> Void)?
+    var testingHookAfterFinalAuthReadBeforeDeliver: (@Sendable () -> Void)?
 
-    var currentOwnershipGeneration: UInt64 {
-        ownershipLock.withLock { $0 }
+    var hasInFlightCallbacks: Bool { lease.inFlightCount > 0 }
+
+    /// R1: One atomic retirement step (no lock, no queue, no wait).
+    /// Immediately stops all future audio-thread entries into this slot.
+    func retireAtomically(ownerGeneration: UInt64) {
+        lease.deactivate()
+        if ownerGeneration != 0 {
+            retiredGeneration.store(Int64(bitPattern: ownerGeneration))
+        }
     }
 
-    /// Claims ownership of a quiescent slot and returns the fresh ownership generation token.
+    func isRetired(ownerGeneration: UInt64) -> Bool {
+        ownerGeneration != 0 && UInt64(bitPattern: retiredGeneration.load()) == ownerGeneration
+    }
+
+    private func resetFieldsLocked() {
+        self.deliverBlock = nil
+        self.gateWordPointer = nil
+        self.gateAdmittedPointer = nil
+        self.linkAuthWordPointer = nil
+        self.linkAuthAdmittedPointer = nil
+        self.ownerDeliveredCallbacksPointer = nil
+        self.ownerDeliveredFramesPointer = nil
+        self.ownerFormatMismatchPointer = nil
+        self.retainedGateAtomics = []
+        self.retainedLinkAuthAtomics = []
+        self.testingHookBeforeDeliveryRecheck = nil
+        self.testingHookAfterFinalAuthReadBeforeDeliver = nil
+        retiredGeneration.store(0)
+    }
+
+    /// Claims ownership of a free, already-drained slot and returns a fresh generation token.
+    /// Simplification 2: no unbounded wait during ownership claim; asserts the free-slot invariant.
     func claimOwnership() -> UInt64 {
         ownershipLock.withLock { gen in
-            lease.deactivateAndQuiesce()
-            self.deliverBlock = nil
-            self.gateWordPointer = nil
-            self.gateAdmittedPointer = nil
-            self.linkAuthWordPointer = nil
-            self.linkAuthAdmittedPointer = nil
-            self.ownerDeliveredCallbacksPointer = nil
-            self.ownerDeliveredFramesPointer = nil
-            self.ownerFormatMismatchPointer = nil
-            self.testingHookBeforeDeliveryRecheck = nil
+            lease.deactivate()
+            assert(lease.inFlightCount == 0, "Free CaptureFanOutSlot must be quiescent before claim")
+            resetFieldsLocked()
             gen &+= 1
             return gen
         }
     }
 
     @discardableResult
-    func configureQuiescent(
+    func configureIfQuiescent(
         ownerGeneration: UInt64,
         deliverBlock: LKRTCAudioDeviceDeliverRecordedDataBlock?,
         gateWordPointer: UnsafeMutablePointer<Int64>?,
@@ -82,11 +108,14 @@ final class CaptureFanOutSlot: @unchecked Sendable {
         deliveredCallbacksPointer: UnsafeMutablePointer<Int64>? = nil,
         deliveredFramesPointer: UnsafeMutablePointer<Int64>? = nil,
         formatMismatchPointer: UnsafeMutablePointer<Int64>? = nil,
+        retainedGateAtomics: [AnyObject] = [],
+        retainedLinkAuthAtomics: [AnyObject] = [],
         format: PCMFormat
     ) -> Bool {
         ownershipLock.withLockUnchecked { gen in
-            guard gen == ownerGeneration else { return false }
-            lease.deactivateAndQuiesce()
+            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
+            lease.deactivate()
+            guard lease.inFlightCount == 0 else { return false }
             self.deliverBlock = deliverBlock
             self.gateWordPointer = gateWordPointer
             self.gateAdmittedPointer = gateAdmittedPointer
@@ -95,6 +124,8 @@ final class CaptureFanOutSlot: @unchecked Sendable {
             self.ownerDeliveredCallbacksPointer = deliveredCallbacksPointer
             self.ownerDeliveredFramesPointer = deliveredFramesPointer
             self.ownerFormatMismatchPointer = formatMismatchPointer
+            self.retainedGateAtomics = retainedGateAtomics
+            self.retainedLinkAuthAtomics = retainedLinkAuthAtomics
             self.expectedSampleRate = format.sampleRate
             self.expectedChannels = format.channels
             return true
@@ -102,31 +133,21 @@ final class CaptureFanOutSlot: @unchecked Sendable {
     }
 
     @discardableResult
-    func setLinkAuthPointersQuiescent(
+    func setLinkAuthPointersIfQuiescent(
         ownerGeneration: UInt64,
         linkAuthWordPointer: UnsafeMutablePointer<Int64>?,
-        linkAuthAdmittedPointer: UnsafeMutablePointer<Int32>?
+        linkAuthAdmittedPointer: UnsafeMutablePointer<Int32>?,
+        retainedLinkAuthAtomics: [AnyObject] = []
     ) -> Bool {
         ownershipLock.withLockUnchecked { gen in
-            guard gen == ownerGeneration else { return false }
-            lease.deactivateAndQuiesce()
+            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
+            let wasActive = lease.isActive
+            lease.deactivate()
+            guard lease.inFlightCount == 0 else { return false }
             self.linkAuthWordPointer = linkAuthWordPointer
             self.linkAuthAdmittedPointer = linkAuthAdmittedPointer
-            return true
-        }
-    }
-
-    @discardableResult
-    func setTestingHookBeforeDeliveryRecheckQuiescent(
-        ownerGeneration: UInt64,
-        hook: (@Sendable () -> Void)?
-    ) -> Bool {
-        ownershipLock.withLockUnchecked { gen in
-            guard gen == ownerGeneration else { return false }
-            let wasActive = lease.isActive
-            lease.deactivateAndQuiesce()
-            self.testingHookBeforeDeliveryRecheck = hook
-            if wasActive {
+            self.retainedLinkAuthAtomics = retainedLinkAuthAtomics
+            if wasActive && !isRetired(ownerGeneration: ownerGeneration) {
                 lease.activate()
             }
             return true
@@ -134,13 +155,34 @@ final class CaptureFanOutSlot: @unchecked Sendable {
     }
 
     @discardableResult
-    func updateFormatQuiescent(
+    func setTestingHookIfQuiescent(
         ownerGeneration: UInt64,
-        format: PCMFormat
+        beforeRecheck: Bool,
+        hook: (@Sendable () -> Void)?
     ) -> Bool {
+        ownershipLock.withLockUnchecked { gen in
+            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
+            let wasActive = lease.isActive
+            lease.deactivate()
+            guard lease.inFlightCount == 0 else { return false }
+            if beforeRecheck {
+                self.testingHookBeforeDeliveryRecheck = hook
+            } else {
+                self.testingHookAfterFinalAuthReadBeforeDeliver = hook
+            }
+            if wasActive && !isRetired(ownerGeneration: ownerGeneration) {
+                lease.activate()
+            }
+            return true
+        }
+    }
+
+    @discardableResult
+    func updateFormatIfQuiescent(ownerGeneration: UInt64, format: PCMFormat) -> Bool {
         ownershipLock.withLock { gen in
-            guard gen == ownerGeneration else { return false }
-            lease.deactivateAndQuiesce()
+            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
+            lease.deactivate()
+            guard lease.inFlightCount == 0 else { return false }
             self.expectedSampleRate = format.sampleRate
             self.expectedChannels = format.channels
             return true
@@ -150,79 +192,35 @@ final class CaptureFanOutSlot: @unchecked Sendable {
     @discardableResult
     func activateLease(ownerGeneration: UInt64) -> Bool {
         ownershipLock.withLock { gen in
-            guard gen == ownerGeneration else { return false }
+            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
             lease.activate()
             return true
         }
     }
 
-    func deactivateAndQuiesceLease(ownerGeneration: UInt64) {
+    func deactivateLease(ownerGeneration: UInt64) {
         ownershipLock.withLock { gen in
             guard gen == ownerGeneration else { return }
-            lease.deactivateAndQuiesce()
+            lease.deactivate()
         }
     }
 
-    /// Waits for any in-flight real-time callback to exit without permanently deactivating the lease
-    /// (used when `LinkAudioAuthorization` has already closed its atomic bit so capture can resume
-    /// immediately once authorization reopens).
-    func drainInFlightCallbacks(ownerGeneration: UInt64) {
-        ownershipLock.withLock { gen in
-            guard gen == ownerGeneration else { return }
-            let wasActive = lease.isActive
-            lease.deactivateAndQuiesce()
-            if wasActive {
-                lease.activate()
-            }
-        }
-    }
-
-    /// Quiesces in-flight callbacks, clears the delivery callback, and advances the ownership
-    /// generation atomically so no further stale mutations using `ownerGeneration` can succeed.
+    /// Single generation-checked, already-drained slot reset.
+    /// MUST be called ONLY after `lease.inFlightCount == 0` (waiting happens OUTSIDE `ownershipLock`
+    /// on `CaptureFanOut.reclaimQueue`).
     @discardableResult
-    func releaseAndClearQuiescent(ownerGeneration: UInt64) -> Bool {
+    func clearAlreadyDrained(ownerGeneration: UInt64) -> Bool {
         ownershipLock.withLock { gen in
-            guard gen == ownerGeneration else { return false }
-            lease.deactivateAndQuiesce()
-            self.deliverBlock = nil
-            self.gateWordPointer = nil
-            self.gateAdmittedPointer = nil
-            self.linkAuthWordPointer = nil
-            self.linkAuthAdmittedPointer = nil
-            self.ownerDeliveredCallbacksPointer = nil
-            self.ownerDeliveredFramesPointer = nil
-            self.ownerFormatMismatchPointer = nil
-            self.testingHookBeforeDeliveryRecheck = nil
+            guard gen == ownerGeneration, lease.inFlightCount == 0 else { return false }
+            lease.deactivate()
+            resetFieldsLocked()
             gen &+= 1
             return true
         }
     }
 
-    /// Unconditional teardown used strictly by `CaptureFanOut.deinit`.
-    func clearUnconditionallyQuiescent() {
-        ownershipLock.withLock { gen in
-            lease.deactivateAndQuiesce()
-            self.deliverBlock = nil
-            self.gateWordPointer = nil
-            self.gateAdmittedPointer = nil
-            self.linkAuthWordPointer = nil
-            self.linkAuthAdmittedPointer = nil
-            self.ownerDeliveredCallbacksPointer = nil
-            self.ownerDeliveredFramesPointer = nil
-            self.ownerFormatMismatchPointer = nil
-            self.testingHookBeforeDeliveryRecheck = nil
-            gen &+= 1
-        }
-    }
-
     /// Real-time audio IO thread entry point.
     /// Zero locks, zero heap allocations, zero logging, zero waiting, zero actor hops.
-    ///
-    /// Reads both full 64-bit gate words (generation/epoch + open bit) BEFORE building the buffer,
-    /// publishes active delivery via lock-free Dekker barriers, and re-reads BOTH full 64-bit words
-    /// DIRECTLY BEFORE delivery so any concurrent revocation or ABA epoch change aborts delivery
-    /// and any delivery already admitted is waited for (bounded) on the control side before revocation
-    /// is declared complete.
     @inline(__always)
     func tryDeliverOnAudioThread(
         samples: UnsafePointer<Int16>,
@@ -233,7 +231,6 @@ final class CaptureFanOutSlot: @unchecked Sendable {
         guard lease.tryEnter() else { return }
         defer { lease.exit() }
 
-        // 1. Read FULL 64-bit gate words before building the buffer.
         guard let gatePtr = gateWordPointer else { return }
         let gateWordBefore = OSAtomicAdd64Barrier(0, gatePtr)
         guard (gateWordBefore & 1) != 0 else { return }
@@ -280,8 +277,7 @@ final class CaptureFanOutSlot: @unchecked Sendable {
             hook()
         }
 
-        // 2. Publish active delivery section BEFORE re-reading the full gate words (Dekker ordering
-        //    with control-side revocation: word store -> read admittedDeliveries).
+        // Dekker ordering with control-side revocation: increment admitted counter before final word reads.
         let gateAdmPtr = gateAdmittedPointer
         let authAdmPtr = linkAuthAdmittedPointer
         if let gateAdmPtr { OSAtomicAdd32Barrier(1, gateAdmPtr) }
@@ -291,12 +287,15 @@ final class CaptureFanOutSlot: @unchecked Sendable {
             if let gateAdmPtr { OSAtomicAdd32Barrier(-1, gateAdmPtr) }
         }
 
-        // 3. Re-read BOTH full 64-bit gate words DIRECTLY BEFORE delivery.
         let gateWordAfter = OSAtomicAdd64Barrier(0, gatePtr)
         guard gateWordAfter == gateWordBefore else { return }
         if let authPtr {
             let authWordAfter = OSAtomicAdd64Barrier(0, authPtr)
             guard authWordAfter == authWordBefore else { return }
+        }
+
+        if let postAuthHook = testingHookAfterFinalAuthReadBeforeDeliver {
+            postAuthHook()
         }
 
         let samplePosition = sampleTimeCounter.addAndFetch(Int64(frames)) - Int64(frames)
@@ -318,11 +317,13 @@ final class CaptureFanOutSlot: @unchecked Sendable {
 }
 
 /// Preallocated 2-consumer real-time fan-out from one `AudioCaptureStream` to up to
-/// two isolated `CaptureDeviceAdapter` instances (incumbent A and candidate B).
+/// two isolated `CaptureDeviceAdapter` instances (R1–R3).
 ///
-/// The app owns the capture unit; `CaptureFanOut` never starts or stops `stream`.
-/// It installs/detaches one preallocated `CaptureSink` closure and forwards `StreamEvent`
-/// notifications to each adapter on WebRTC's ADM thread before enabling callbacks.
+/// - R1: Each slot transitions `.free` -> `.reserving` -> `.installed` -> `.retired` -> `.free`.
+///   Retiring is one atomic step (no lock, no queue).
+/// - R2: ONE serial background `reclaimQueue` per fan-out waits for retired callbacks without a
+///   deadline and WITHOUT holding any lock or other queue, clears pointers, and frees the slot.
+/// - R3: Audio callbacks and WebRTC's ADM thread never enter fan-out queues synchronously.
 public final class CaptureFanOut: @unchecked Sendable {
     public static let maxConsumers = 2
 
@@ -335,19 +336,34 @@ public final class CaptureFanOut: @unchecked Sendable {
     private let totalInputCallbacksCounter = RTAtomicInt64(0)
     private let totalInputFramesCounter = RTAtomicInt64(0)
 
-    /// Serializes `stream.replaceSink(...)` transitions off WebRTC's ADM thread to avoid lock inversion.
+    /// Serializes `stream.replaceSink(...)` transitions off WebRTC's ADM thread.
     private let sinkControlQueue = DispatchQueue(label: "MicLinkRTC.CaptureFanOut.sink")
+    /// R2: ONE serial background reclaimer per fan-out (never holds locks while waiting for callbacks).
+    private let reclaimQueue = DispatchQueue(label: "MicLinkRTC.CaptureFanOut.reclaim", qos: .utility)
 
     private enum SlotOccupancy {
         case free
         case reserving(UInt64)
-        case occupied(CaptureDeviceAdapter, UInt64)
-        case retiring(CaptureDeviceAdapter, UInt64)
+        case installed(CaptureDeviceAdapter, UInt64)
+        case retired(UInt64)
 
         var activeAdapter: CaptureDeviceAdapter? {
-            if case .occupied(let adapter, _) = self { return adapter }
+            if case .installed(let adapter, _) = self { return adapter }
             return nil
         }
+
+        var isRetired: Bool {
+            if case .retired = self { return true }
+            return false
+        }
+    }
+
+    private struct PendingReclaim: @unchecked Sendable {
+        let slotIndex: Int
+        let slot: CaptureFanOutSlot
+        let ownerGeneration: UInt64
+        let adapter: CaptureDeviceAdapter
+        var retainedObjects: [AnyObject]
     }
 
     private struct State {
@@ -357,19 +373,18 @@ public final class CaptureFanOut: @unchecked Sendable {
         var slot0Occupancy: SlotOccupancy = .free
         var slot1Occupancy: SlotOccupancy = .free
         var sinkInstalled: Bool = false
+        var pendingReclaims: [PendingReclaim] = []
+        var reclaimLoopRunning: Bool = false
     }
 
     private let stateLock: OSAllocatedUnfairLock<State>
     private var preallocatedSink: CaptureSink?
 
-    /// Optional testing suspension hook run inside `attach` AFTER `bindToFanOutSlot` and BEFORE
-    /// publishing `.occupied`.
     internal var testingHookAfterBindBeforePublish: (@Sendable () -> Void)?
-    /// Optional testing suspension hook run inside `handleStreamEvent(.willStart)` between Phase 1 and Phase 3.
     internal var testingHookMidStreamRestart: (@Sendable () -> Void)?
+    /// Invoked on `reclaimQueue` right before waiting on `slot.lease`.
+    internal var testingHookOnReclaimWaitStart: (@Sendable () -> Void)?
 
-    /// Creates a fan-out attached to an `AudioCaptureStream`.
-    /// When `assumeStreamInitiallyActive` is nil, defaults to `stream.state == .running`.
     public init(
         stream: any AudioCaptureStream,
         assumeStreamInitiallyActive: Bool? = nil
@@ -396,7 +411,6 @@ public final class CaptureFanOut: @unchecked Sendable {
         }
     }
 
-    /// Creates a standalone fan-out for direct synthetic audio injection (without an `AudioCaptureStream`).
     public init(
         initialTiming: StreamTiming = StreamTiming(PCMFormat(sampleRate: 48_000, channels: 1), buffer: 0.01, latency: 0),
         initiallyActive: Bool = true
@@ -419,11 +433,17 @@ public final class CaptureFanOut: @unchecked Sendable {
     }
 
     deinit {
-        slot0.clearUnconditionallyQuiescent()
-        slot1.clearUnconditionallyQuiescent()
+        slot0.lease.deactivate()
+        slot1.lease.deactivate()
         if let stream {
             stream.onStreamEvent = nil
             stream.replaceSink(nil)
+        }
+        let s0 = slot0
+        let s1 = slot1
+        reclaimQueue.async {
+            _ = s0.lease.deactivateAndQuiesce(timeoutNs: nil, isInterrupted: nil)
+            _ = s1.lease.deactivateAndQuiesce(timeoutNs: nil, isInterrupted: nil)
         }
     }
 
@@ -441,7 +461,6 @@ public final class CaptureFanOut: @unchecked Sendable {
         }
     }
 
-    /// Direct real-time delivery hook (same lock-free, allocation-free path as the installed `CaptureSink`).
     @inline(__always)
     public func deliver(
         samples: UnsafePointer<Int16>,
@@ -458,14 +477,8 @@ public final class CaptureFanOut: @unchecked Sendable {
 
     public var totalInputCallbacks: Int64 { totalInputCallbacksCounter.load() }
     public var totalInputFrames: Int64 { totalInputFramesCounter.load() }
-
-    public var currentTiming: StreamTiming {
-        stateLock.withLock { $0.timing }
-    }
-
-    public var isStreamActive: Bool {
-        stateLock.withLock { $0.streamActive }
-    }
+    public var currentTiming: StreamTiming { stateLock.withLock { $0.timing } }
+    public var isStreamActive: Bool { stateLock.withLock { $0.streamActive } }
 
     public var attachedConsumerCount: Int {
         stateLock.withLock {
@@ -474,8 +487,19 @@ public final class CaptureFanOut: @unchecked Sendable {
         }
     }
 
-    /// Creates and attaches a new isolated `CaptureDeviceAdapter` (up to `maxConsumers == 2`).
-    /// Returns nil if both slots are already occupied or retiring.
+    internal var retiredSlotCountForTesting: Int {
+        stateLock.withLock {
+            ($0.slot0Occupancy.isRetired ? 1 : 0)
+                + ($0.slot1Occupancy.isRetired ? 1 : 0)
+        }
+    }
+
+    internal var abandonedSlotCountForTesting: Int { retiredSlotCountForTesting }
+
+    internal func waitForReclaimForTesting() {
+        reclaimQueue.sync {}
+    }
+
     public func makeAdapter() -> CaptureDeviceAdapter? {
         let adapter = CaptureDeviceAdapter(fanOut: self)
         guard attach(adapter) != nil else { return nil }
@@ -483,20 +507,20 @@ public final class CaptureFanOut: @unchecked Sendable {
     }
 
     /// Attaches an adapter into a free preallocated slot (0 or 1), binding the slot BEFORE
-    /// publishing occupancy and reconciling against a versioned stream snapshot.
+    /// publishing `.installed` and reconciling against a versioned stream snapshot.
     internal func attach(_ adapter: CaptureDeviceAdapter) -> (slotIndex: Int, slot: CaptureFanOutSlot, ownershipGeneration: UInt64, timing: StreamTiming, streamActive: Bool)? {
         enum ReserveResult {
-            case alreadyOccupied(Int, CaptureFanOutSlot, UInt64, StreamTiming, Bool)
+            case alreadyInstalled(Int, CaptureFanOutSlot, UInt64, StreamTiming, Bool)
             case reserved(Int, CaptureFanOutSlot, UInt64, UInt64, StreamTiming, Bool)
             case full
         }
 
         let reserve: ReserveResult = stateLock.withLock { state in
-            if case .occupied(let existing, let gen) = state.slot0Occupancy, existing === adapter {
-                return .alreadyOccupied(0, slot0, gen, state.timing, state.streamActive)
+            if case .installed(let existing, let gen) = state.slot0Occupancy, existing === adapter {
+                return .alreadyInstalled(0, slot0, gen, state.timing, state.streamActive)
             }
-            if case .occupied(let existing, let gen) = state.slot1Occupancy, existing === adapter {
-                return .alreadyOccupied(1, slot1, gen, state.timing, state.streamActive)
+            if case .installed(let existing, let gen) = state.slot1Occupancy, existing === adapter {
+                return .alreadyInstalled(1, slot1, gen, state.timing, state.streamActive)
             }
             if case .free = state.slot0Occupancy {
                 let gen = slot0.claimOwnership()
@@ -514,10 +538,9 @@ public final class CaptureFanOut: @unchecked Sendable {
         switch reserve {
         case .full:
             return nil
-        case .alreadyOccupied(let index, let slot, let gen, let timing, let active):
+        case .alreadyInstalled(let index, let slot, let gen, let timing, let active):
             return (index, slot, gen, timing, active)
         case .reserved(let index, let slot, let gen, let initialVersion, let initialTiming, let initialActive):
-            // 1. Bind the slot BEFORE publishing occupancy so no stream event can race ahead of bindSlot.
             adapter.bindToFanOutSlot(
                 index: index,
                 slot: slot,
@@ -526,71 +549,111 @@ public final class CaptureFanOut: @unchecked Sendable {
                 streamActive: initialActive,
                 streamVersion: initialVersion
             )
+            // route standalone revocation timeout through this fan-out's single retire operation.
+            adapter.gate.setOnStandaloneRevocationTimeout { [weak self, weak adapter] in
+                guard let self, let adapter else { return }
+                self.retire(adapter, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
+            }
 
-            // Optional test suspension point while slot is bound but not yet published as `.occupied`.
             testingHookAfterBindBeforePublish?()
 
-            // 2. Publish `.occupied` and capture the current versioned stream snapshot.
             let postSnapshot: (version: UInt64, timing: StreamTiming, active: Bool) = stateLock.withLock { state in
                 if index == 0, case .reserving(let rGen) = state.slot0Occupancy, rGen == gen {
-                    state.slot0Occupancy = .occupied(adapter, gen)
+                    state.slot0Occupancy = .installed(adapter, gen)
                 } else if index == 1, case .reserving(let rGen) = state.slot1Occupancy, rGen == gen {
-                    state.slot1Occupancy = .occupied(adapter, gen)
+                    state.slot1Occupancy = .installed(adapter, gen)
                 }
                 return (state.streamVersion, state.timing, state.streamActive)
             }
 
-            // 3. Reconcile if any stream event advanced `streamVersion` while we were binding!
-            //    Because every adapter stream mutation checks `streamVersion >= appliedStreamVersion`,
-            //    this reconcile can NEVER overwrite a newer event that arrived after publication.
             if postSnapshot.version != initialVersion {
-                adapter.reconcileStreamSnapshot(
+                if !adapter.reconcileStreamSnapshot(
                     timing: postSnapshot.timing,
                     streamActive: postSnapshot.active,
                     streamVersion: postSnapshot.version
-                )
+                ) {
+                    retire(adapter, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
+                }
             }
             return (index, slot, gen, postSnapshot.timing, postSnapshot.active)
         }
     }
 
-    /// Detaches an adapter: transitions its slot to `.retiring`, atomically invalidates the adapter's
-    /// slot reference, quiesces and clears the slot (advancing ownership generation), and ONLY THEN
-    /// publishes the slot as `.free`.
-    internal func detach(_ adapter: CaptureDeviceAdapter, synchronouslyReconcileSink: Bool = true) {
-        let retiring: (slotIndex: Int, slot: CaptureFanOutSlot, gen: UInt64)? = stateLock.withLock { state in
-            if case .occupied(let existing, let gen) = state.slot0Occupancy, existing === adapter {
-                state.slot0Occupancy = .retiring(adapter, gen)
-                return (0, slot0, gen)
-            }
-            if case .occupied(let existing, let gen) = state.slot1Occupancy, existing === adapter {
-                state.slot1Occupancy = .retiring(adapter, gen)
-                return (1, slot1, gen)
-            }
-            return nil
+    /// Single retirement and background reclamation operation for all capture consumers (R1, R2,
+    /// Simplifications 1 & 2).
+    /// Never waits for callbacks on the caller's thread.
+    internal func retire(
+        _ adapter: CaptureDeviceAdapter,
+        synchronouslyReconcileSink: Bool = true,
+        retainUntilReclaimed: AnyObject? = nil
+    ) {
+        // R1: One atomic retirement step before touching any lock or queue.
+        adapter.gate.retireSynchronously()
+
+        enum RetireOutcome {
+            case claimed(slotIndex: Int, slot: CaptureFanOutSlot, gen: UInt64)
+            case alreadyRetired
         }
 
-        // Invalidate the adapter's own reference atomically regardless of whether we won the transition.
-        let stolen = adapter.invalidateSlotReferenceAtomically()
-
-        if let retiring {
-            // Quiesce and clear BEFORE publishing the slot as free!
-            _ = retiring.slot.releaseAndClearQuiescent(ownerGeneration: retiring.gen)
-            stateLock.withLock { state in
-                if retiring.slotIndex == 0,
-                   case .retiring(let existing, let gen) = state.slot0Occupancy,
-                   existing === adapter, gen == retiring.gen {
-                    state.slot0Occupancy = .free
-                } else if retiring.slotIndex == 1,
-                          case .retiring(let existing, let gen) = state.slot1Occupancy,
-                          existing === adapter, gen == retiring.gen {
-                    state.slot1Occupancy = .free
+        let outcome: RetireOutcome = stateLock.withLockUnchecked { state in
+            if case .installed(let existing, let gen) = state.slot0Occupancy, existing === adapter {
+                slot0.retireAtomically(ownerGeneration: gen)
+                state.slot0Occupancy = .retired(gen)
+                return .claimed(slotIndex: 0, slot: slot0, gen: gen)
+            }
+            if case .installed(let existing, let gen) = state.slot1Occupancy, existing === adapter {
+                slot1.retireAtomically(ownerGeneration: gen)
+                state.slot1Occupancy = .retired(gen)
+                return .claimed(slotIndex: 1, slot: slot1, gen: gen)
+            }
+            if let retainUntilReclaimed {
+                // Already retired by another caller: keep `retainUntilReclaimed` alive with that
+                // slot's pending reclaim entry (if still draining) without blocking any other slot.
+                if let idx = state.pendingReclaims.firstIndex(where: { $0.adapter === adapter }) {
+                    state.pendingReclaims[idx].retainedObjects.append(retainUntilReclaimed)
                 }
             }
-        } else if let stolen {
-            // Another thread already initiated retirement; calling releaseAndClearQuiescent with the
-            // same generation waits on `ownershipLock` until retirement has fully quiesced and cleared.
-            _ = stolen.slot.releaseAndClearQuiescent(ownerGeneration: stolen.generation)
+            return .alreadyRetired
+        }
+
+        if case .claimed(let slotIndex, let slot, let gen) = outcome {
+            // Fast non-waiting path: if zero callbacks are in flight right now, clear immediately
+            // without waiting and return the slot to `.free` so rapid reconnects never starve.
+            if slot.clearAlreadyDrained(ownerGeneration: gen) {
+                adapter.gate.finishReclamationAfterDrain()
+                withExtendedLifetime(retainUntilReclaimed) {}
+                stateLock.withLock { state in
+                    if slotIndex == 0, case .retired(let g) = state.slot0Occupancy, g == gen {
+                        state.slot0Occupancy = .free
+                    } else if slotIndex == 1, case .retired(let g) = state.slot1Occupancy, g == gen {
+                        state.slot1Occupancy = .free
+                    }
+                }
+            } else {
+                // R2 & at least one callback is in flight. Hand off to ONE serial
+                // background `reclaimQueue` that polls all pending retired slots WITHOUT holding
+                // any lock and WITHOUT head-of-line blocking healthy slots.
+                let entry = PendingReclaim(
+                    slotIndex: slotIndex,
+                    slot: slot,
+                    ownerGeneration: gen,
+                    adapter: adapter,
+                    retainedObjects: retainUntilReclaimed.map { [$0] } ?? []
+                )
+                let startLoop: Bool = stateLock.withLockUnchecked { state in
+                    state.pendingReclaims.append(entry)
+                    if state.reclaimLoopRunning {
+                        return false
+                    }
+                    state.reclaimLoopRunning = true
+                    return true
+                }
+                if startLoop {
+                    reclaimQueue.async { [weak self] in
+                        self?.runReclaimLoopOnReclaimQueue()
+                    }
+                }
+            }
         }
 
         if synchronouslyReconcileSink {
@@ -600,9 +663,73 @@ public final class CaptureFanOut: @unchecked Sendable {
         }
     }
 
-    /// Called by an adapter when its WebRTC recording state changes (`startRecording` / `stopRecording`).
-    /// Dispatches sink attachment/detachment onto `sinkControlQueue` so WebRTC's ADM thread never blocks
-    /// on `AudioCaptureStream.replaceSink`.
+    /// R2 & ONE serial background reclaimer loop. Holds NO lock and NO other queue
+    /// while waiting for callbacks to end, and reclaims every drained slot independently so a
+    /// permanently stuck callback on slot 0 can NEVER block reclamation of slot 1.
+    private func runReclaimLoopOnReclaimQueue() {
+        var hookFired = false
+        while true {
+            let snapshot: [PendingReclaim] = stateLock.withLockUnchecked { state in
+                if state.pendingReclaims.isEmpty {
+                    state.reclaimLoopRunning = false
+                    return []
+                }
+                return state.pendingReclaims
+            }
+            if snapshot.isEmpty { return }
+
+            if !hookFired {
+                hookFired = true
+                testingHookOnReclaimWaitStart?()
+            }
+
+            var reclaimedKeys: [(slotIndex: Int, gen: UInt64)] = []
+            for entry in snapshot {
+                if entry.slot.clearAlreadyDrained(ownerGeneration: entry.ownerGeneration) {
+                    entry.adapter.gate.finishReclamationAfterDrain()
+                    reclaimedKeys.append((entry.slotIndex, entry.ownerGeneration))
+                }
+            }
+
+            if !reclaimedKeys.isEmpty {
+                var released: [AnyObject] = []
+                let keepGoing: Bool = stateLock.withLockUnchecked { state in
+                    for key in reclaimedKeys {
+                        if let idx = state.pendingReclaims.firstIndex(where: {
+                            $0.slotIndex == key.slotIndex && $0.ownerGeneration == key.gen
+                        }) {
+                            released.append(contentsOf: state.pendingReclaims[idx].retainedObjects)
+                            state.pendingReclaims.remove(at: idx)
+                        }
+                        if key.slotIndex == 0, case .retired(let g) = state.slot0Occupancy, g == key.gen {
+                            state.slot0Occupancy = .free
+                        } else if key.slotIndex == 1, case .retired(let g) = state.slot1Occupancy, g == key.gen {
+                            state.slot1Occupancy = .free
+                        }
+                    }
+                    if state.pendingReclaims.isEmpty {
+                        state.reclaimLoopRunning = false
+                        return false
+                    }
+                    return true
+                }
+                withExtendedLifetime(released) {}
+                reconcileSinkAsync()
+                if !keepGoing { return }
+            }
+
+            // Sleep briefly outside all locks and outside all other queues.
+            usleep(500)
+        }
+    }
+
+    /// Async-only retirement used by WebRTC ADM thread (`terminateDevice()`) to uphold R3.
+    /// Never enters `sinkControlQueue` or `reclaimQueue` synchronously; frees immediately only if
+    /// already drained (zero wait), otherwise hands off to `reclaimQueue` asynchronously.
+    internal func retireAsync(_ adapter: CaptureDeviceAdapter) {
+        retire(adapter, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
+    }
+
     internal func reconcileSinkAsync() {
         guard stream != nil else { return }
         sinkControlQueue.async { [weak self] in
@@ -610,7 +737,6 @@ public final class CaptureFanOut: @unchecked Sendable {
         }
     }
 
-    /// Synchronously reconciles the capture sink from non-ADM control threads (e.g. `detach` / `deinit`).
     public func reconcileSinkSynchronously() {
         guard stream != nil else { return }
         sinkControlQueue.sync {
@@ -634,11 +760,8 @@ public final class CaptureFanOut: @unchecked Sendable {
         }
     }
 
-    /// Handles `AudioCaptureStream.onStreamEvent` lifecycle and timing notifications.
-    /// - `.willStop`: disables and quiesces all consumers before returning.
-    /// - `.willStart(timing, onDevice:)`: quiesces old callbacks, updates timing, completes
-    ///   `notifyAudioInputInterrupted` then `notifyAudioInputParametersChange` on WebRTC's ADM
-    ///   thread for every initialized consumer, and only then re-enables eligible consumers.
+    /// Handles `AudioCaptureStream.onStreamEvent` per R1–R3 & –5.
+    /// Excludes retired slots completely and NEVER waits for callbacks.
     public func handleStreamEvent(_ event: StreamEvent) {
         switch event {
         case .willStop:
@@ -653,11 +776,9 @@ public final class CaptureFanOut: @unchecked Sendable {
             for consumer in consumers {
                 consumer.handleStreamWillStop(streamVersion: stopVersion)
             }
-            slot0.lease.deactivateAndQuiesce()
-            slot1.lease.deactivateAndQuiesce()
 
         case .willStart(let timing, onDevice: _):
-            // 1. Synchronously close gates & ensure old callbacks are quiescent before touching timing or notifying WebRTC.
+            // 1. Snapshot ONLY `.installed` consumers.
             let (beginVersion, consumers): (UInt64, [CaptureDeviceAdapter]) = stateLock.withLock { state in
                 state.streamVersion &+= 1
                 state.streamActive = false
@@ -667,24 +788,27 @@ public final class CaptureFanOut: @unchecked Sendable {
                     [state.slot0Occupancy.activeAdapter, state.slot1Occupancy.activeAdapter].compactMap { $0 }
                 )
             }
-            for consumer in consumers {
-                _ = consumer.gate.closeAndAdvanceGenerationSynchronously()
-            }
-            slot0.lease.deactivateAndQuiesce()
-            slot1.lease.deactivateAndQuiesce()
 
-            // 2. Update timing and synchronously notify each consumer on WebRTC's ADM thread
-            //    (holding NO locks or control queues during `dispatchSync` to guarantee deadlock freedom).
+            // 2. Prepare each active consumer without waiting for callbacks (R2) and record explicit
+            //    preparation status. Stalled preparation retires the stalled adapter rather
+            //    than reopening with a stale format; stale versions are safely skipped.
             var prepared: [(CaptureDeviceAdapter, UInt64)] = []
             prepared.reserveCapacity(consumers.count)
             for consumer in consumers {
-                let gen = consumer.prepareForStreamWillStart(timing: timing, streamVersion: beginVersion)
-                prepared.append((consumer, gen))
+                let res = consumer.prepareForStreamWillStart(timing: timing, streamVersion: beginVersion)
+                switch res.status {
+                case .prepared:
+                    prepared.append((consumer, res.restartGeneration))
+                case .stalled:
+                    retire(consumer, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
+                case .staleOrRetired:
+                    break
+                }
             }
 
             testingHookMidStreamRestart?()
 
-            // 3. Re-enable stream delivery only AFTER every ADM notification has completed.
+            // 3. Commit ONLY successfully prepared consumers after ADM notifications finish.
             let (endVersion, postConsumers): (UInt64, [CaptureDeviceAdapter]) = stateLock.withLock { state in
                 state.streamVersion &+= 1
                 state.streamActive = true
@@ -701,13 +825,19 @@ public final class CaptureFanOut: @unchecked Sendable {
                         streamVersion: endVersion
                     )
                 } else {
-                    // Consumer published mid-restart: prepare ADM notification and complete with `endVersion`.
-                    let gen = consumer.prepareForStreamWillStart(timing: timing, streamVersion: endVersion)
-                    consumer.completeStreamDidStart(
-                        timing: timing,
-                        restartGeneration: gen,
-                        streamVersion: endVersion
-                    )
+                    let res = consumer.prepareForStreamWillStart(timing: timing, streamVersion: endVersion)
+                    switch res.status {
+                    case .prepared:
+                        consumer.completeStreamDidStart(
+                            timing: timing,
+                            restartGeneration: res.restartGeneration,
+                            streamVersion: endVersion
+                        )
+                    case .stalled:
+                        retire(consumer, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
+                    case .staleOrRetired:
+                        break
+                    }
                 }
             }
         }

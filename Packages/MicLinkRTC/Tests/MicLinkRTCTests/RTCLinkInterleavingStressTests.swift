@@ -39,6 +39,93 @@ private struct StressBoundaryChecker: BoundaryInterfaceChecking {
     func verify(localAddress: String, interfaceIndex: UInt32) -> Bool { valid }
 }
 
+/// Lightweight coalescing native stats double for the 20,000-interleaving stress test.
+/// Models WebRTC's `RTCStatsCollector::GetStatsReport` coalescing into an outstanding collection.
+private final class StressCoalescingNativeStats: @unchecked Sendable {
+    private struct State {
+        var currentSnapshot: RTCStatisticsSnapshot?
+        var holdRemaining: Int = 0
+        var totalNativeRequests: Int = 0
+        var coalescedOverlapCount: Int = 0
+        var activeNativeCount: Int = 0
+        var maxConcurrentNative: Int = 0
+        var activeCollectionSnapshot: RTCStatisticsSnapshot?
+        var activeCallbacks: [@Sendable (RTCStatisticsSnapshot?) -> Void] = []
+        var startedCount: Int = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let startedSemaphore = DispatchSemaphore(value: 0)
+
+    func setSnapshot(_ snap: RTCStatisticsSnapshot?) {
+        lock.withLock { $0.currentSnapshot = snap }
+    }
+
+    func holdNextCollections(_ count: Int) {
+        lock.withLock { $0.holdRemaining = count }
+    }
+
+    var totalNativeRequests: Int { lock.withLock { $0.totalNativeRequests } }
+    var coalescedOverlapCount: Int { lock.withLock { $0.coalescedOverlapCount } }
+    var maxConcurrentNative: Int { lock.withLock { $0.maxConcurrentNative } }
+
+    func waitForCollectionStart(timeoutSeconds: Double = 2.0) -> Bool {
+        startedSemaphore.wait(timeout: .now() + timeoutSeconds) == .success
+    }
+
+    func request(
+        _ requestID: UInt64,
+        completion: @escaping @Sendable (RTCStatisticsSnapshot?) -> Void
+    ) {
+        let immediate: (RTCStatisticsSnapshot?, [@Sendable (RTCStatisticsSnapshot?) -> Void])? = lock.withLock { state in
+            state.totalNativeRequests += 1
+            state.activeNativeCount += 1
+            if state.activeNativeCount > state.maxConcurrentNative {
+                state.maxConcurrentNative = state.activeNativeCount
+            }
+            if !state.activeCallbacks.isEmpty {
+                state.coalescedOverlapCount += 1
+                state.activeCallbacks.append(completion)
+                return nil
+            }
+            let captured = state.currentSnapshot
+            state.startedCount += 1
+            if state.holdRemaining > 0 {
+                state.holdRemaining -= 1
+                state.activeCollectionSnapshot = captured
+                state.activeCallbacks = [completion]
+                startedSemaphore.signal()
+                return nil
+            }
+            state.activeNativeCount = max(0, state.activeNativeCount - 1)
+            return (captured, [completion])
+        }
+        if let immediate {
+            DispatchQueue.global(qos: .default).async {
+                for cb in immediate.1 {
+                    cb(immediate.0)
+                }
+            }
+        }
+    }
+
+    func releaseHeldCollection() {
+        let batch: (RTCStatisticsSnapshot?, [@Sendable (RTCStatisticsSnapshot?) -> Void]) = lock.withLock { state in
+            let snap = state.activeCollectionSnapshot
+            let cbs = state.activeCallbacks
+            state.activeCollectionSnapshot = nil
+            state.activeCallbacks = []
+            state.activeNativeCount = max(0, state.activeNativeCount - cbs.count)
+            return (snap, cbs)
+        }
+        DispatchQueue.global(qos: .default).async {
+            for cb in batch.1 {
+                cb(batch.0)
+            }
+        }
+    }
+}
+
 /// 20,000 random interleavings across `RTCLink`, `LinkAudioAuthorization`, `CaptureFanOut`,
 /// `CaptureDeviceAdapter`, `CaptureAudioGate`, `PlayoutRouter`, and `PlayoutDeviceAdapter`
 /// with deterministic test-controlled suspension points.
@@ -131,9 +218,11 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
         clockNs: OSAllocatedUnfairLock<UInt64>,
         requireExplicitGate: Bool = false,
         quiesceTimeoutNs: UInt64 = LinkAudioAuthorization.defaultRevocationQuiesceTimeoutNs,
+        statsRequestTimeoutNs: UInt64 = RTCLink.defaultStatsRequestTimeoutNs,
         onQuiesceTimeout: (@Sendable (RevocationQuiesceResult) -> Void)? = nil,
         onRecordedDataEntered: (@Sendable () -> Void)? = nil,
-        statsProvider: (@Sendable () -> RTCStatisticsSnapshot?)? = nil
+        statsProvider: (@Sendable () -> RTCStatisticsSnapshot?)? = nil,
+        nativeStatsRequester: (@Sendable (UInt64, @escaping @Sendable (RTCStatisticsSnapshot?) -> Void) -> Void)? = nil
     ) throws -> (link: RTCLink, adm: FakeADMDelegate) {
         var cfg = RTCLinkConfiguration(
             requireExplicitGate: requireExplicitGate,
@@ -142,9 +231,11 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
         )
         cfg.monotonicClockNs = { clockNs.withLock { $0 } }
         cfg.revocationQuiesceTimeoutNs = quiesceTimeoutNs
+        cfg.statsRequestTimeoutNs = statsRequestTimeoutNs
         cfg.onRevocationQuiesceTimeout = onQuiesceTimeout
         cfg.testingFreshnessRetryDelayMs = 2
         cfg.testingStatsProvider = statsProvider
+        cfg.testingNativeStatsRequester = nativeStatsRequester
 
         let link = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
             boundary: sampleBoundary,
@@ -174,16 +265,22 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
     private func makeReceiverLink(
         router: PlayoutRouter,
         clockNs: OSAllocatedUnfairLock<UInt64>,
+        quiesceTimeoutNs: UInt64 = LinkAudioAuthorization.defaultRevocationQuiesceTimeoutNs,
+        statsRequestTimeoutNs: UInt64 = RTCLink.defaultStatsRequestTimeoutNs,
         onPlayoutPullFilled: (@Sendable () -> Void)? = nil,
-        statsProvider: (@Sendable () -> RTCStatisticsSnapshot?)? = nil
+        statsProvider: (@Sendable () -> RTCStatisticsSnapshot?)? = nil,
+        nativeStatsRequester: (@Sendable (UInt64, @escaping @Sendable (RTCStatisticsSnapshot?) -> Void) -> Void)? = nil
     ) throws -> (link: RTCLink, adm: FakeADMDelegate) {
         var cfg = RTCLinkConfiguration(
             statsPollIntervalMs: 0,
             interfaceChecker: StressBoundaryChecker(valid: true)
         )
         cfg.monotonicClockNs = { clockNs.withLock { $0 } }
+        cfg.revocationQuiesceTimeoutNs = quiesceTimeoutNs
+        cfg.statsRequestTimeoutNs = statsRequestTimeoutNs
         cfg.testingFreshnessRetryDelayMs = 2
         cfg.testingStatsProvider = statsProvider
+        cfg.testingNativeStatsRequester = nativeStatsRequester
 
         let link = try RTCLink.makeReceiverWithoutPeerConnectionForTesting(
             boundary: sampleBoundary,
@@ -231,11 +328,18 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
         let goodRxPair = makeGoodReceiverPrflxPair()
         let foreignPair = makeForeignPair()
 
-        var countsByTemplate = [Int](repeating: 0, count: 8)
+        var countsByTemplate = [Int](repeating: 0, count: 15)
         var totalCaptureVerifiedDeliveries: Int64 = 0
         var totalPlayoutVerifiedPulls: Int64 = 0
         var totalClosedProbesChecked: Int64 = 0
         var totalCaptureQuiesceTimeoutsVerified: Int64 = 0
+        var totalStalledCollectionsVerified: Int64 = 0
+        var totalRecheckVsPollingVerified: Int64 = 0
+        var totalConsentPingAndOpenStatsVerified: Int64 = 0
+        var totalBoundaryViolationStalledVerified: Int64 = 0
+        var totalWillStopAbandonmentVerified: Int64 = 0
+        var totalStatsWatchdogExpiryVerified: Int64 = 0
+        var totalDeadlineReloadSavedVerified: Int64 = 0
         var totalWeakRefsVerifiedNil = 0
         let boundaryCopy = sampleBoundary
         let fmtIn48Local = fmtIn48
@@ -257,6 +361,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
         }
 
         @inline(__always)
+        @Sendable
         func deliverCapture(_ fanOut: CaptureFanOut, format: PCMFormat, frames: Int) {
             inSamples.withUnsafeBufferPointer { buf in
                 fanOut.deliver(samples: buf.baseAddress!, frames: frames, format: format, hostTime: 1)
@@ -264,7 +369,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
         }
 
         for i in 0..<totalIterations {
-            let template = rng.nextInt(upperBound: 8)
+            let template = rng.nextInt(upperBound: 15)
             countsByTemplate[template] += 1
             let frames = frameSizes[rng.nextInt(upperBound: frameSizes.count)]
             let clockNs = OSAllocatedUnfairLock<UInt64>(initialState: UInt64(100_000_000_000 + i * 1_000_000_000))
@@ -752,7 +857,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         }
                     }
                     // Yield briefly to let workerB threads enter close() and block on shared completionGroup.
-                    for _ in 0..<32 { sched_yield() }
+                    for _ in 0..<2 { sched_yield() }
                     XCTAssertEqual(otherReturned.load(), 0, "iter \(i): concurrent close() returned before teardown finished!")
 
                     releaseClosing.signal()
@@ -788,7 +893,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             rxCloseGroup.leave()
                         }
                     }
-                    for _ in 0..<32 { sched_yield() }
+                    for _ in 0..<2 { sched_yield() }
                     XCTAssertEqual(rxOtherReturned.load(), 0, "iter \(i): concurrent rx close() returned before teardown finished!")
                     rxReleaseClosing.signal()
                     XCTAssertEqual(rxC1.wait(timeout: .now() + .seconds(10)), .success)
@@ -868,10 +973,12 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     totalCaptureVerifiedDeliveries += 1
 
                 case 6:
-                    // Template 6: Capture path double full-word read & bounded control-side quiescence!
+                    // Template 6: Capture path double full-word read,
+                    // `.closedDraining` blocking reopen, and callback stalled AFTER final auth read beyond
+                    // quiesce bound -> fails closed for good with adapter detached on late wakeup!
                     let captureAction = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
                     let timeoutObserved = RTAtomicInt32(0)
-                    let testBoundExceeded = (rng.nextInt(upperBound: 128) == 0)
+                    let testBoundExceeded = (rng.nextInt(upperBound: 20) == 0)
                     let qTimeoutNs: UInt64 = testBoundExceeded ? 2_000_000 : 10_000_000_000
                     let (tx, admTx) = try makeSenderLink(
                         fanOut: fanOut,
@@ -929,13 +1036,22 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         XCTAssertEqual(admTx.deliveredCallbacks.load(), 0, "iter \(i): capture callback delivered after pre-delivery revoke/ABA (variant \(variant))!")
                         totalClosedProbesChecked += 1
                     } else if variant == 2 {
-                        // Variant 2: already-admitted delivery executing -> control-side revocation MUST wait until it ends!
+                        // Variant 2: admitted callback executing -> `.closedDraining` blocks reopen AND transition
+                        // waits until admitted callback ends before reporting complete!
                         let inDeliver = DispatchSemaphore(value: 0)
                         let releaseDeliver = DispatchSemaphore(value: 0)
-                        captureAction.withLock {
-                            $0 = {
+                        let pauseAfterRead = rng.nextBool()
+                        if pauseAfterRead {
+                            tx.captureAdapter!.setTestingHookAfterFinalAuthReadBeforeDeliver {
                                 inDeliver.signal()
                                 _ = releaseDeliver.wait(timeout: .now() + .seconds(10))
+                            }
+                        } else {
+                            captureAction.withLock {
+                                $0 = {
+                                    inDeliver.signal()
+                                    _ = releaseDeliver.wait(timeout: .now() + .seconds(10))
+                                }
                             }
                         }
 
@@ -953,6 +1069,8 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             clockNs.withLock { $0 += 10_000_000 }
                             if revCause == 0 {
                                 tx.recheckBoundary()
+                                // `recheckBoundary()` runs quiescence on workQueue; wait for workQueue transition completion.
+                                tx.flushWorkQueueSyncForTesting()
                             } else if revCause == 1 {
                                 tx.setGate(false)
                             } else {
@@ -962,24 +1080,62 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             revokeDone.signal()
                         }
 
-                        // Yield while admitted delivery is still running: revocation MUST NOT declare complete early!
-                        for _ in 0..<40 { sched_yield() }
+                        // Yield while admitted delivery is still running: must stay `.closedDraining`,
+                        // refuse reauthorization, and NOT complete revocation early!
+                        let drainWaitStart = DispatchTime.now().uptimeNanoseconds
+                        while tx.authorization.revocationState != .closedDraining
+                            && (DispatchTime.now().uptimeNanoseconds - drainWaitStart) < 500_000_000 {
+                            sched_yield()
+                        }
+                        XCTAssertEqual(tx.authorization.revocationState, .closedDraining, "iter \(i): expected .closedDraining while admitted callback active")
+                        clockNs.withLock { $0 += cacheLifetimeNs + 10_000_000 }
+                        let attemptWhileDraining = tx.authorization.tryAuthorizeOnWorkQueue(
+                            collection: tx.authorization.beginStatisticsCollection()
+                        )
+                        XCTAssertNotEqual(attemptWhileDraining, .authorized(newlyVerified: true, opened: true), "iter \(i): reopened while .closedDraining!")
+                        XCTAssertFalse(tx.authorization.isOpen, "iter \(i): auth open while .closedDraining!")
+                        for _ in 0..<2 { sched_yield() }
                         XCTAssertEqual(revokeFinished.load(), 0, "iter \(i): revocation declared complete while admitted delivery was still running!")
 
                         releaseDeliver.signal()
                         XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(10)), .success)
                         XCTAssertEqual(revokeDone.wait(timeout: .now() + .seconds(10)), .success)
-                        captureAction.withLock { $0 = nil }
+                        if pauseAfterRead {
+                            tx.captureAdapter!.setTestingHookAfterFinalAuthReadBeforeDeliver(nil)
+                        } else {
+                            captureAction.withLock { $0 = nil }
+                        }
+                        XCTAssertEqual(tx.authorization.revocationState, .closed, "iter \(i): expected .closed after admitted callback ended")
                         XCTAssertEqual(tx.revocationQuiesceTimeoutCount, 0)
                         XCTAssertEqual(admTx.deliveredCallbacks.load(), 1)
                     } else {
-                        // Variant 3: admitted delivery exceeds bounded quiesce timeout (2 ms) -> bounded return & reported!
+                        // Variant 3: callback stalled AFTER final authorization read beyond
+                        // bound (2 ms) -> link fails closed FOR GOOD, cannot reopen, late wakeup finds adapter detached!
+                        let cap = tx.captureAdapter!
+                        let closedEmitted = RTAtomicInt32(0)
+                        let nilEmitted = RTAtomicInt32(0)
+                        tx.onEvent = { ev in
+                            switch ev {
+                            case .closed(.unavailable):
+                                closedEmitted.addAndFetch(1)
+                            case .transport(_, _, let sel) where sel == nil:
+                                nilEmitted.addAndFetch(1)
+                            default:
+                                break
+                            }
+                        }
+
                         let inStuck = DispatchSemaphore(value: 0)
                         let releaseStuck = DispatchSemaphore(value: 0)
-                        captureAction.withLock {
-                            $0 = {
-                                inStuck.signal()
-                                _ = releaseStuck.wait(timeout: .now() + .seconds(10))
+                        let lateObservedDetached = RTAtomicInt32(0)
+                        cap.setTestingHookAfterFinalAuthReadBeforeDeliver { [weak cap, weak tx, weak fanOut] in
+                            inStuck.signal()
+                            _ = releaseStuck.wait(timeout: .now() + .seconds(10))
+                            if cap?.isDetachedForTesting == true
+                                && cap?.isRecording == false
+                                && tx?.isClosed == true
+                                && fanOut?.attachedConsumerCount == 0 {
+                                lateObservedDetached.store(1)
                             }
                         }
                         let audioDone = DispatchSemaphore(value: 0)
@@ -990,24 +1146,646 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         XCTAssertEqual(inStuck.wait(timeout: .now() + .seconds(10)), .success)
 
                         clockNs.withLock { $0 += 10_000_000 }
-                        let rev = tx.authorization.revoke()
-                        XCTAssertTrue(rev.quiesce.exceededTimeout, "iter \(i): exceeded quiesce bound must be reported")
-                        XCTAssertEqual(rev.quiesce.remainingAdmitted, 1)
+                        let revCause = rng.nextInt(upperBound: 5)
+                        let trigDone = DispatchSemaphore(value: 0)
+                        workerB.async {
+                            switch revCause {
+                            case 0: tx.recheckBoundary()
+                            case 1: tx.setGate(false)
+                            case 2: tx.injectIceConnectionStateForTesting(.disconnected)
+                            case 3: tx.injectPeerConnectionStateForTesting(.disconnected)
+                            default:
+                                tx.injectSelectedPairForTesting(
+                                    localSDP: "candidate:1 1 udp 2122260223 \(boundaryCopy.localAddress) 51000 typ host",
+                                    remoteSDP: "candidate:2 1 udp 2122260223 \(boundaryCopy.remoteAddress) 52000 typ host"
+                                )
+                            }
+                            trigDone.signal()
+                        }
+
+                        let closeDeadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+                        while DispatchTime.now().uptimeNanoseconds < closeDeadline && !tx.isClosed {
+                            usleep(200)
+                        }
+                        XCTAssertEqual(trigDone.wait(timeout: .now() + .seconds(10)), .success)
+                        XCTAssertTrue(tx.isClosed, "iter \(i): link must fail closed after quiesce bound (cause=\(revCause))")
+                        XCTAssertEqual(tx.closeState, .closed)
+                        XCTAssertEqual(tx.authorization.revocationState, .failedClosed)
+                        XCTAssertTrue(tx.authorization.isPermanentlyRevoked)
                         XCTAssertEqual(tx.revocationQuiesceTimeoutCount, 1)
                         XCTAssertEqual(timeoutObserved.load(), 1)
+                        XCTAssertEqual(closedEmitted.load(), 1, "iter \(i): fail-closed must report .closed(.unavailable)")
+                        XCTAssertEqual(nilEmitted.load(), 0, "iter \(i): failed quiescence must not emit recoverable selected: nil")
+                        XCTAssertEqual(fanOut.attachedConsumerCount, 0)
+                        XCTAssertTrue(cap.isDetachedForTesting)
+                        XCTAssertFalse(cap.isRecording)
+
+                        // Must NEVER reopen after failing closed!
+                        clockNs.withLock { $0 += cacheLifetimeNs + 10_000_000 }
+                        tx.setGate(true)
+                        XCTAssertEqual(
+                            tx.authorization.tryAuthorizeOnWorkQueue(collection: tx.authorization.beginStatisticsCollection()),
+                            .permanentlyClosed,
+                            "iter \(i): failed-closed link reopened!"
+                        )
                         totalCaptureQuiesceTimeoutsVerified += 1
 
+                        // Wake late callback: must find adapter already detached from anything that could send!
                         releaseStuck.signal()
                         XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(10)), .success)
-                        captureAction.withLock { $0 = nil }
+                        XCTAssertEqual(lateObservedDetached.load(), 1, "iter \(i): late callback did not find adapter detached!")
+                        let reclaimDeadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+                        while DispatchTime.now().uptimeNanoseconds < reclaimDeadline && fanOut.abandonedSlotCountForTesting > 0 {
+                            sched_yield()
+                        }
+                        XCTAssertEqual(fanOut.abandonedSlotCountForTesting, 0, "iter \(i): abandoned slot leaked")
                         XCTAssertEqual(tx.authorization.admittedDeliveriesCount, 0)
                     }
 
-                    // Legitimate recovery brings capture right back cleanly!
-                    tx.setGate(true)
+                    // Legitimate recovery brings capture right back cleanly for non-timeout variants!
+                    if variant != 3 {
+                        tx.setGate(true)
+                        clockNs.withLock { $0 += cacheLifetimeNs + 10_000_000 }
+                        tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs, pair: goodTxPair))
+                        XCTAssertTrue(tx.isAudioGateOpen, "iter \(i): capture gate did not recover")
+                        let beforeRec = admTx.deliveredCallbacks.load()
+                        deliverCapture(fanOut, format: fmtIn48, frames: frames)
+                        XCTAssertEqual(admTx.deliveredCallbacks.load(), beforeRec + 1)
+                        totalCaptureVerifiedDeliveries += 1
+                    }
+
+                case 8:
+                    // Template 8: Stalled statistics collection across revocation & > 60 ms
+                    // with WebRTC-style coalescing collector! Verification, polling, and fetchStatistics() must
+                    // all serialize through the single per-peer collector, drain and drop the dead collection,
+                    // and ONLY THEN issue the fresh native request.
+                    let coalescer = StressCoalescingNativeStats()
+                    let (rx, _) = try makeReceiverLink(
+                        router: router,
+                        clockNs: clockNs,
+                        nativeStatsRequester: { reqID, completion in
+                            coalescer.request(reqID, completion: completion)
+                        }
+                    )
+                    weakReceiver = rx; weakAuthRx = rx.authorization; weakPlay = rx.playoutAdapter
+                    defer { rx.close() }
+
+                    // Start request #1 capturing pre-revocation good evidence (packets = 10) and STALL it!
+                    coalescer.setSnapshot(makeSnapshot(timestampUs: wallTsUs, pair: goodRxPair, rxPackets: 10))
+                    coalescer.holdNextCollections(1)
+                    let startKind = rng.nextInt(upperBound: 2)
+                    let deadFetchDone = DispatchSemaphore(value: 0)
+                    let deadFetchGotNil = RTAtomicInt32(0)
+                    if startKind == 0 {
+                        rx.triggerPeriodicStatsPollForTesting()
+                    } else {
+                        Task {
+                            let res = await rx.fetchStatistics()
+                            if res == nil { deadFetchGotNil.store(1) }
+                            deadFetchDone.signal()
+                        }
+                    }
+                    XCTAssertTrue(coalescer.waitForCollectionStart(), "iter \(i): stalled native request #1 did not start")
+
+                    // Revoke while #1 is stalled, advance monotonic clock > 60 ms, and set post-revocation state!
+                    clockNs.withLock { $0 += 10_000_000 }
+                    rx.recheckBoundary()
+                    rx.flushWorkQueueSyncForTesting()
+
+                    clockNs.withLock { $0 += cacheLifetimeNs + 20_000_000 }
+                    let postIsForeign = rng.nextBool()
+                    if postIsForeign {
+                        coalescer.setSnapshot(makeSnapshot(timestampUs: wallTsUs + 90_000, pair: foreignPair, rxPackets: 99))
+                    } else {
+                        coalescer.setSnapshot(makeSnapshot(timestampUs: wallTsUs + 90_000, pair: goodRxPair, rxPackets: 42))
+                    }
+
+                    // Overlap polling + explicit fetchStatistics() while dead request #1 is STILL stalled!
+                    rx.triggerPeriodicStatsPollForTesting()
+                    let freshFetchDone = DispatchSemaphore(value: 0)
+                    let freshFetchPkts = RTAtomicInt64(-1)
+                    let fetchTaskSubmitted = DispatchSemaphore(value: 0)
+                    Task {
+                        fetchTaskSubmitted.signal()
+                        let res = await rx.fetchStatistics()
+                        freshFetchPkts.store(res.map { Int64($0.inboundAudioPacketsReceived) } ?? -2)
+                        freshFetchDone.signal()
+                    }
+                    _ = fetchTaskSubmitted.wait(timeout: .now() + .seconds(2))
+                    rx.flushWorkQueueSyncForTesting()
+
+                    // Zero overlap while dead #1 is stalled!
+                    XCTAssertEqual(coalescer.totalNativeRequests, 1, "iter \(i): issued 2nd native stats request while dead #1 still stalled!")
+                    XCTAssertEqual(coalescer.coalescedOverlapCount, 0, "iter \(i): coalesced into stalled pre-revocation collection!")
+                    XCTAssertFalse(rx.isBoundaryVerified)
+                    memset(outBuf, 0x66, outSampleCount * MemoryLayout<Int16>.size)
+                    rx.playoutAdapter!.playoutPull(outBuf, 480, fmtOut48)
+                    assertOutBufAllZero("iter \(i) while stalled stats collection draining")
+                    totalClosedProbesChecked += 1
+
+                    // Release stalled dead #1 -> drained & dropped -> fresh #2 runs after drain!
+                    coalescer.releaseHeldCollection()
+                    if startKind == 1 {
+                        XCTAssertEqual(deadFetchDone.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(deadFetchGotNil.load(), 1, "iter \(i): dead pre-revocation fetch did not return nil")
+                    }
+                    XCTAssertEqual(freshFetchDone.wait(timeout: .now() + .seconds(2)), .success)
+
+                    XCTAssertEqual(coalescer.coalescedOverlapCount, 0, "iter \(i): WebRTC stats coalescing occurred!")
+                    XCTAssertEqual(coalescer.maxConcurrentNative, 1, "iter \(i): concurrent native stats exceeded 1!")
+                    XCTAssertEqual(rx.maxConcurrentNativeStatsRequestsForTesting, 1)
+                    XCTAssertGreaterThanOrEqual(rx.discardedDeadStatsCountForTesting, 1)
+
+                    if postIsForeign {
+                        XCTAssertEqual(freshFetchPkts.load(), -2, "iter \(i): foreign post-drain fetch must return nil")
+                        XCTAssertTrue(rx.isClosed, "iter \(i): foreign post-drain collection must close link")
+                        XCTAssertEqual(rx.boundaryViolationCount, 1)
+                        XCTAssertEqual(rx.receivedAudioPackets, 0, "iter \(i): dead(10) or foreign(99) leaked packet count")
+                        memset(outBuf, 0x55, outSampleCount * MemoryLayout<Int16>.size)
+                        rx.playoutAdapter!.playoutPull(outBuf, 480, fmtOut48)
+                        assertOutBufAllZero("iter \(i) after foreign post-drain")
+                        totalClosedProbesChecked += 1
+                    } else {
+                        XCTAssertEqual(freshFetchPkts.load(), 42, "iter \(i): fresh post-drain fetch must return 42")
+                        XCTAssertTrue(rx.isBoundaryVerified)
+                        XCTAssertTrue(rx.authorization.isOpen)
+                        XCTAssertEqual(rx.receivedAudioPackets, 42)
+                        memset(outBuf, 0, outSampleCount * MemoryLayout<Int16>.size)
+                        rx.playoutAdapter!.playoutPull(outBuf, 480, fmtOut48)
+                        assertOutBufNonZero("iter \(i) after valid post-drain")
+                        totalPlayoutVerifiedPulls += 1
+                    }
+                    totalStalledCollectionsVerified += 1
+
+                case 9:
+                    // Template 9: `recheckBoundary()` against polling!
+                    // Invalidation, quiescence, and reauthorization are ordered on workQueue: invalidation
+                    // (`selected: nil`) is published strictly BEFORE later readiness (`selected: boundary`),
+                    // and superseded invalidations are dropped.
+                    let goodSnap = makeSnapshot(timestampUs: wallTsUs, pair: goodTxPair)
+                    let (tx, admTx) = try makeSenderLink(
+                        fanOut: fanOut,
+                        clockNs: clockNs,
+                        quiesceTimeoutNs: 500_000_000,
+                        statsProvider: { goodSnap }
+                    )
+                    weakSender = tx; weakAuthTx = tx.authorization; weakCap = tx.captureAdapter
+                    defer { tx.close() }
+
+                    let eventsLock = OSAllocatedUnfairLock<[LinkBoundary?]>(initialState: [])
+                    let thirdEventSem = DispatchSemaphore(value: 0)
+                    tx.onEvent = { ev in
+                        if case .transport(_, _, let sel) = ev {
+                            let count = eventsLock.withLock { list -> Int in
+                                list.append(sel)
+                                return list.count
+                            }
+                            if count == 3 {
+                                thirdEventSem.signal()
+                            }
+                        }
+                    }
+
+                    // Initial verify -> event #1 is `selected: boundary`.
+                    tx.evaluateBoundarySnapshotSyncForTesting(goodSnap)
+                    XCTAssertTrue(tx.isAudioGateOpen)
+
+                    let useDrainingCallback = rng.nextBool()
+                    if useDrainingCallback {
+                        let paused = DispatchSemaphore(value: 0)
+                        let release = DispatchSemaphore(value: 0)
+                        tx.captureAdapter!.setTestingHookAfterFinalAuthReadBeforeDeliver {
+                            paused.signal()
+                            _ = release.wait(timeout: .now() + .seconds(2))
+                        }
+                        let audioDone = DispatchSemaphore(value: 0)
+                        workerA.async {
+                            deliverCapture(fanOut, format: fmtIn48Local, frames: frames)
+                            audioDone.signal()
+                        }
+                        XCTAssertEqual(paused.wait(timeout: .now() + .seconds(2)), .success)
+
+                        clockNs.withLock { $0 += 10_000_000 }
+                        tx.recheckBoundary()
+                        // Advance clock > 60 ms and trigger polling while recheck quiescence is draining!
+                        clockNs.withLock { $0 += cacheLifetimeNs + 15_000_000 }
+                        tx.triggerPeriodicStatsPollForTesting()
+                        XCTAssertFalse(tx.isBoundaryVerified, "iter \(i): polling reverified while draining!")
+
+                        release.signal()
+                        XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+                        tx.captureAdapter!.setTestingHookAfterFinalAuthReadBeforeDeliver(nil)
+                    } else {
+                        // Pause `recheckBoundary()` after synchronous revocation and BEFORE `workQueue.async`!
+                        let pausedPreEnqueue = DispatchSemaphore(value: 0)
+                        let releaseEnqueue = DispatchSemaphore(value: 0)
+                        tx.testingHookBeforeEnqueueRecheckWork = {
+                            pausedPreEnqueue.signal()
+                            _ = releaseEnqueue.wait(timeout: .now() + .seconds(2))
+                        }
+                        let recheckDone = DispatchSemaphore(value: 0)
+                        workerA.async {
+                            clockNs.withLock { $0 += 10_000_000 }
+                            tx.recheckBoundary()
+                            recheckDone.signal()
+                        }
+                        XCTAssertEqual(pausedPreEnqueue.wait(timeout: .now() + .seconds(2)), .success)
+
+                        // Advance clock > 60 ms and fire polling BEFORE `recheckBoundary()` reaches workQueue!
+                        clockNs.withLock { $0 += cacheLifetimeNs + 15_000_000 }
+                        tx.triggerPeriodicStatsPollForTesting()
+                        tx.flushWorkQueueSyncForTesting()
+                        XCTAssertFalse(tx.isBoundaryVerified, "iter \(i): polling reverified ahead of pending workQueue invalidation!")
+
+                        releaseEnqueue.signal()
+                        XCTAssertEqual(recheckDone.wait(timeout: .now() + .seconds(2)), .success)
+                        tx.testingHookBeforeEnqueueRecheckWork = nil
+                    }
+
+                    XCTAssertEqual(thirdEventSem.wait(timeout: .now() + .seconds(2)), .success, "iter \(i): expected [boundary, nil, boundary] events")
+                    tx.flushWorkQueueSyncForTesting()
+
+                    // Also prove a superseded invalidation notice is dropped without publishing `selected: nil`!
+                    tx.injectSupersededInvalidationNoticeForTesting(epoch: tx.authorization.currentEpoch)
+                    XCTAssertGreaterThanOrEqual(tx.supersededInvalidationDropCountForTesting, 1)
+
+                    let observedEvents = eventsLock.withLock { $0 }
+                    XCTAssertEqual(
+                        observedEvents,
+                        [boundaryCopy, nil, boundaryCopy],
+                        "iter \(i): invalidation (nil) must precede readiness (boundary), got \(observedEvents)"
+                    )
+                    XCTAssertTrue(tx.isBoundaryVerified)
+                    XCTAssertTrue(tx.isAudioGateOpen)
+                    let beforeCap = admTx.deliveredCallbacks.load()
+                    deliverCapture(fanOut, format: fmtIn48, frames: frames)
+                    XCTAssertEqual(admTx.deliveredCallbacks.load(), beforeCap + 1)
+                    totalCaptureVerifiedDeliveries += 1
+                    totalRecheckVsPollingVerified += 1
+
+                case 10:
+                    // Template 10:
+                    // Steady-state consent-ping `in-progress` on same verified nominated pair while sender
+                    // is actively delivering capture audio (admitted == 1, open), plus narrow rejection cases!
+                    let inProgressTxPair = SelectedCandidatePairSnapshot(
+                        localAddress: sampleBoundary.localAddress, localPort: 51_000, localProtocol: "udp",
+                        localCandidateType: "host", localNetworkType: "vpn",
+                        remoteAddress: sampleBoundary.remoteAddress, remotePort: 52_000, remoteProtocol: "udp",
+                        remoteCandidateType: "host", state: "in-progress", nominated: true, currentRoundTripTimeMs: 2.0
+                    )
+                    let snapBox = OSAllocatedUnfairLock<RTCStatisticsSnapshot?>(initialState: nil)
+                    let inDeliver = DispatchSemaphore(value: 0)
+                    let releaseDeliver = DispatchSemaphore(value: 0)
+                    let holdDeliver = RTAtomicInt32(0)
+                    let (tx, admTx) = try makeSenderLink(
+                        fanOut: fanOut,
+                        clockNs: clockNs,
+                        onRecordedDataEntered: {
+                            if holdDeliver.compareExchange(expected: 1, desired: 2) {
+                                inDeliver.signal()
+                                _ = releaseDeliver.wait(timeout: .now() + .seconds(2))
+                            }
+                        },
+                        statsProvider: { snapBox.withLock { $0 } }
+                    )
+                    weakSender = tx; weakAuthTx = tx.authorization; weakCap = tx.captureAdapter
+                    defer { tx.close() }
+
+                    // First auth MUST reject `in-progress`!
+                    tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs, pair: inProgressTxPair))
+                    XCTAssertFalse(tx.isBoundaryVerified, "iter \(i): first auth accepted in-progress")
+                    let beforePre = admTx.deliveredCallbacks.load()
+                    deliverCapture(fanOut, format: fmtIn48, frames: frames)
+                    XCTAssertEqual(admTx.deliveredCallbacks.load(), beforePre)
+                    totalClosedProbesChecked += 1
+
+                    // Legitimate verification with `succeeded`.
                     clockNs.withLock { $0 += cacheLifetimeNs + 10_000_000 }
                     tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs, pair: goodTxPair))
-                    XCTAssertTrue(tx.isAudioGateOpen, "iter \(i): capture gate did not recover")
+                    XCTAssertTrue(tx.isAudioGateOpen)
+
+                    // Hold an ordinary capture delivery admitted while OPEN and fetch same-epoch `in-progress` stats!
+                    holdDeliver.store(1)
+                    let audioDone = DispatchSemaphore(value: 0)
+                    workerA.async {
+                        deliverCapture(fanOut, format: fmtIn48Local, frames: frames)
+                        audioDone.signal()
+                    }
+                    XCTAssertEqual(inDeliver.wait(timeout: .now() + .seconds(2)), .success)
+                    XCTAssertEqual(tx.authorization.admittedDeliveriesCount, 1)
+
+                    let inProgressSnap = makeSnapshot(timestampUs: wallTsUs + 5_000, pair: inProgressTxPair)
+                    snapBox.withLock { $0 = inProgressSnap }
+                    let fetchDone = DispatchSemaphore(value: 0)
+                    let fetchOK = RTAtomicInt32(0)
+                    Task {
+                        let res = await tx.fetchStatistics()
+                        if res != nil { fetchOK.store(1) }
+                        fetchDone.signal()
+                    }
+                    XCTAssertEqual(fetchDone.wait(timeout: .now() + .seconds(2)), .success)
+                    XCTAssertEqual(fetchOK.load(), 1, "iter \(i): same-epoch consent-ping stats rejected while open & delivering")
+                    XCTAssertTrue(tx.isBoundaryVerified)
+                    XCTAssertTrue(tx.isAudioGateOpen)
+                    XCTAssertEqual(tx.staleEpochDiscardCountForTesting, 0)
+
+                    releaseDeliver.signal()
+                    XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+                    totalCaptureVerifiedDeliveries += 1
+
+                    // Narrow rejection check (random: nominated=false OR post-revocation in-progress OR consent expiry).
+                    let sub = rng.nextInt(upperBound: 3)
+                    if sub == 0 {
+                        let unnominated = SelectedCandidatePairSnapshot(
+                            localAddress: sampleBoundary.localAddress, localPort: 51_000, localProtocol: "udp",
+                            localCandidateType: "host", localNetworkType: "vpn",
+                            remoteAddress: sampleBoundary.remoteAddress, remotePort: 52_000, remoteProtocol: "udp",
+                            remoteCandidateType: "host", state: "in-progress", nominated: false, currentRoundTripTimeMs: 2.0
+                        )
+                        tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs + 10_000, pair: unnominated))
+                        XCTAssertFalse(tx.isBoundaryVerified, "iter \(i): unnominated in-progress must drop verification")
+                    } else if sub == 1 {
+                        clockNs.withLock { $0 += 10_000_000 }
+                        tx.recheckBoundary()
+                        tx.flushWorkQueueSyncForTesting()
+                        clockNs.withLock { $0 += cacheLifetimeNs + 10_000_000 }
+                        tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs + 10_000, pair: inProgressTxPair))
+                        XCTAssertFalse(tx.isBoundaryVerified, "iter \(i): post-revocation in-progress must not verify")
+                    } else {
+                        tx.injectIceConnectionStateForTesting(.disconnected)
+                        tx.flushWorkQueueSyncForTesting()
+                        XCTAssertFalse(tx.isBoundaryVerified)
+                        tx.injectIceConnectionStateForTesting(.failed)
+                        tx.flushWorkQueueSyncForTesting()
+                        XCTAssertTrue(tx.isClosed, "iter \(i): consent expiry while in-progress must close link")
+                    }
+                    totalConsentPingAndOpenStatsVerified += 1
+
+                case 11:
+                    // Template 11: `recordBoundaryViolationAndClose()` with stalled capture callback
+                    // enters common bounded close path and preserves `.boundaryViolation`!
+                    let runFullTimeout = (rng.nextInt(upperBound: 5) == 0)
+                    let (tx, _) = try makeSenderLink(
+                        fanOut: fanOut,
+                        clockNs: clockNs,
+                        quiesceTimeoutNs: runFullTimeout ? 2_000_000 : 200_000_000
+                    )
+                    weakSender = tx; weakAuthTx = tx.authorization; weakCap = tx.captureAdapter
+                    defer { tx.close() }
+                    let cap = tx.captureAdapter!
+
+                    let closedReasons = OSAllocatedUnfairLock<[SignalFailure]>(initialState: [])
+                    tx.onEvent = { ev in
+                        if case .closed(let reason) = ev {
+                            closedReasons.withLock { $0.append(reason) }
+                        }
+                    }
+                    tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs, pair: goodTxPair))
+                    XCTAssertTrue(tx.isAudioGateOpen)
+
+                    let stalled = DispatchSemaphore(value: 0)
+                    let release = DispatchSemaphore(value: 0)
+                    cap.setTestingHookAfterFinalAuthReadBeforeDeliver {
+                        stalled.signal()
+                        _ = release.wait(timeout: .now() + .seconds(2))
+                    }
+                    let audioDone = DispatchSemaphore(value: 0)
+                    workerA.async {
+                        deliverCapture(fanOut, format: fmtIn48Local, frames: frames)
+                        audioDone.signal()
+                    }
+                    XCTAssertEqual(stalled.wait(timeout: .now() + .seconds(2)), .success)
+
+                    if !runFullTimeout {
+                        // Release shortly so non-timeout path also exercises normal violation close.
+                        workerB.async {
+                            usleep(200)
+                            release.signal()
+                        }
+                    }
+
+                    let trigKind = rng.nextInt(upperBound: 3)
+                    let violSnap = (trigKind == 0)
+                        ? makeSnapshot(timestampUs: wallTsUs + 5_000, pair: foreignPair)
+                        : makeSnapshot(timestampUs: wallTsUs + 5_000, pair: goodTxPair, remoteFP: wrongFP)
+                    let trigDone = DispatchSemaphore(value: 0)
+                    workerB.async {
+                        if trigKind == 0 || trigKind == 1 {
+                            tx.evaluateBoundarySnapshotSyncForTesting(violSnap)
+                        } else {
+                            tx.invalidateBoundary()
+                        }
+                        trigDone.signal()
+                    }
+                    XCTAssertEqual(trigDone.wait(timeout: .now() + .seconds(2)), .success, "iter \(i): violation close hung on stalled callback")
+                    XCTAssertEqual(tx.closeState, .closed)
+                    XCTAssertEqual(tx.boundaryViolationCount, 1)
+                    XCTAssertEqual(closedReasons.withLock { $0 }, [.boundaryViolation], "iter \(i): lost .boundaryViolation reason")
+                    XCTAssertEqual(fanOut.attachedConsumerCount, 0)
+
+                    if runFullTimeout {
+                        release.signal()
+                        totalBoundaryViolationStalledVerified += 1
+                    }
+                    XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+                    let reclaimDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+                    while DispatchTime.now().uptimeNanoseconds < reclaimDeadline && fanOut.abandonedSlotCountForTesting > 0 {
+                        sched_yield()
+                    }
+                    XCTAssertEqual(fanOut.abandonedSlotCountForTesting, 0)
+
+                case 12:
+                    // Template 12: `.willStop` + `.willStart`
+                    // concurrent with stalled capture revocation & active background reclamation must
+                    // never block stream events and must always reclaim cleanly once callback exits.
+                    let runFullAbandon = (rng.nextInt(upperBound: 5) == 0)
+                    let (tx, _) = try makeSenderLink(
+                        fanOut: fanOut,
+                        clockNs: clockNs,
+                        quiesceTimeoutNs: runFullAbandon ? 2_000_000 : 200_000_000
+                    )
+                    weakSender = tx; weakAuthTx = tx.authorization; weakCap = tx.captureAdapter
+                    defer { tx.close() }
+                    let cap = tx.captureAdapter!
+
+                    tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs, pair: goodTxPair))
+                    XCTAssertTrue(tx.isAudioGateOpen)
+
+                    let stalled = DispatchSemaphore(value: 0)
+                    let release = DispatchSemaphore(value: 0)
+                    cap.setTestingHookAfterFinalAuthReadBeforeDeliver {
+                        stalled.signal()
+                        _ = release.wait(timeout: .now() + .seconds(2))
+                    }
+                    let audioDone = DispatchSemaphore(value: 0)
+                    workerA.async {
+                        deliverCapture(fanOut, format: fmtIn48Local, frames: frames)
+                        audioDone.signal()
+                    }
+                    XCTAssertEqual(stalled.wait(timeout: .now() + .seconds(2)), .success)
+
+                    let willStopDone = DispatchSemaphore(value: 0)
+                    workerB.async {
+                        fanOut.handleStreamEvent(.willStop)
+                        if runFullAbandon {
+                            fanOut.handleStreamEvent(.willStart(StreamTiming(fmtIn48Local, buffer: 0.01, latency: 0), onDevice: true))
+                        }
+                        willStopDone.signal()
+                    }
+
+                    if runFullAbandon {
+                        clockNs.withLock { $0 += 10_000_000 }
+                        tx.recheckBoundary()
+                        let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+                        while DispatchTime.now().uptimeNanoseconds < deadline && !tx.isClosed {
+                            usleep(200)
+                        }
+                        XCTAssertTrue(tx.isClosed, "iter \(i): teardown blocked behind stalled callback")
+                        XCTAssertEqual(willStopDone.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(fanOut.abandonedSlotCountForTesting, 1)
+                        release.signal()
+                        totalWillStopAbandonmentVerified += 1
+                    } else {
+                        XCTAssertEqual(willStopDone.wait(timeout: .now() + .seconds(2)), .success)
+                        release.signal()
+                    }
+                    XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+                    let reclaimDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+                    while DispatchTime.now().uptimeNanoseconds < reclaimDeadline && fanOut.abandonedSlotCountForTesting > 0 {
+                        sched_yield()
+                    }
+                    XCTAssertEqual(fanOut.abandonedSlotCountForTesting, 0)
+
+                case 13:
+                    // Template 13: Missing native stats completion triggers per-request
+                    // monotonic watchdog -> closes peer with `.unavailable`, resumes all waiters with `nil`,
+                    // and never issues a second native request!
+                    let dropCompletion = (rng.nextInt(upperBound: 5) == 0)
+                    let nativeCount = RTAtomicInt32(0)
+                    let reqStarted = DispatchSemaphore(value: 0)
+                    let goodRxSnap = makeSnapshot(timestampUs: wallTsUs, pair: goodRxPair, rxPackets: 19)
+                    let (rx, _) = try makeReceiverLink(
+                        router: router,
+                        clockNs: clockNs,
+                        statsRequestTimeoutNs: dropCompletion ? 2_000_000 : 500_000_000,
+                        nativeStatsRequester: { _, completion in
+                            _ = nativeCount.addAndFetch(1)
+                            reqStarted.signal()
+                            if !dropCompletion {
+                                DispatchQueue.global(qos: .default).async {
+                                    completion(goodRxSnap)
+                                }
+                            }
+                        }
+                    )
+                    weakReceiver = rx; weakAuthRx = rx.authorization; weakPlay = rx.playoutAdapter
+                    defer { rx.close() }
+
+                    let closedReasons = OSAllocatedUnfairLock<[SignalFailure]>(initialState: [])
+                    rx.onEvent = { ev in
+                        if case .closed(let reason) = ev {
+                            closedReasons.withLock { $0.append(reason) }
+                        }
+                    }
+
+                    let fetchDone1 = DispatchSemaphore(value: 0)
+                    let gotSnap1 = RTAtomicInt32(0)
+                    Task {
+                        let r = await rx.fetchStatistics()
+                        if r != nil { gotSnap1.store(1) }
+                        fetchDone1.signal()
+                    }
+                    XCTAssertEqual(reqStarted.wait(timeout: .now() + .seconds(2)), .success)
+
+                    if dropCompletion {
+                        if rng.nextBool() {
+                            clockNs.withLock { $0 += 10_000_000 }
+                            rx.recheckBoundary()
+                        }
+                        let fetchDone2 = DispatchSemaphore(value: 0)
+                        let gotSnap2 = RTAtomicInt32(0)
+                        Task {
+                            let r = await rx.fetchStatistics()
+                            if r != nil { gotSnap2.store(1) }
+                            fetchDone2.signal()
+                        }
+                        XCTAssertEqual(fetchDone1.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(fetchDone2.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(gotSnap1.load(), 0)
+                        XCTAssertEqual(gotSnap2.load(), 0)
+                        XCTAssertTrue(rx.isClosed, "iter \(i): missing stats watchdog did not close peer")
+                        XCTAssertEqual(closedReasons.withLock { $0 }, [.unavailable])
+                        XCTAssertEqual(nativeCount.load(), 1, "iter \(i): started second native stats request on wedged peer")
+                        totalStatsWatchdogExpiryVerified += 1
+                    } else {
+                        XCTAssertEqual(fetchDone1.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(gotSnap1.load(), 1)
+                        XCTAssertFalse(rx.isClosed)
+                        XCTAssertEqual(rx.statsWatchdogTimeoutCountForTesting, 0)
+                    }
+
+                case 14:
+                    // Template 14: Revocation waiter descheduled past deadline while
+                    // admitted callback finishes normally -> reloads counter after deadline and succeeds!
+                    let simulateOverrun = (rng.nextInt(upperBound: 5) == 0)
+                    let (tx, admTx) = try makeSenderLink(
+                        fanOut: fanOut,
+                        clockNs: clockNs,
+                        quiesceTimeoutNs: simulateOverrun ? 2_000_000 : 200_000_000
+                    )
+                    weakSender = tx; weakAuthTx = tx.authorization; weakCap = tx.captureAdapter
+                    defer { tx.close() }
+                    let cap = tx.captureAdapter!
+
+                    tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs, pair: goodTxPair))
+                    XCTAssertTrue(tx.isAudioGateOpen)
+
+                    let cbEntered = DispatchSemaphore(value: 0)
+                    let cbRelease = DispatchSemaphore(value: 0)
+                    cap.setTestingHookAfterFinalAuthReadBeforeDeliver {
+                        cbEntered.signal()
+                        _ = cbRelease.wait(timeout: .now() + .seconds(2))
+                    }
+                    let audioDone = DispatchSemaphore(value: 0)
+                    workerA.async {
+                        deliverCapture(fanOut, format: fmtIn48Local, frames: frames)
+                        audioDone.signal()
+                    }
+                    XCTAssertEqual(cbEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+                    let waiterPaused = DispatchSemaphore(value: 0)
+                    let waiterRelease = DispatchSemaphore(value: 0)
+                    let firedOnce = RTAtomicInt32(0)
+                    tx.authorization.testingHookBetweenCountAndDeadline = {
+                        if firedOnce.compareExchange(expected: 0, desired: 1) {
+                            waiterPaused.signal()
+                            _ = waiterRelease.wait(timeout: .now() + .seconds(2))
+                        }
+                    }
+
+                    clockNs.withLock { $0 += 10_000_000 }
+                    tx.recheckBoundary()
+                    XCTAssertEqual(waiterPaused.wait(timeout: .now() + .seconds(2)), .success)
+
+                    // Release audio callback while waiter is descheduled, then sleep past 2 ms bound!
+                    cbRelease.signal()
+                    XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+                    if simulateOverrun {
+                        usleep(3_500) // 3.5 ms > 2 ms bound!
+                        totalDeadlineReloadSavedVerified += 1
+                    }
+                    waiterRelease.signal()
+                    tx.flushWorkQueueSyncForTesting()
+                    tx.authorization.testingHookBetweenCountAndDeadline = nil
+                    cap.setTestingHookAfterFinalAuthReadBeforeDeliver(nil)
+
+                    XCTAssertFalse(tx.isClosed, "iter \(i): healthy link falsely destroyed by waiter scheduling pause")
+                    XCTAssertEqual(tx.authorization.revocationState, .closed)
+                    XCTAssertEqual(tx.revocationQuiesceTimeoutCount, 0)
+
+                    clockNs.withLock { $0 += cacheLifetimeNs + 10_000_000 }
+                    tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs, pair: goodTxPair))
+                    XCTAssertTrue(tx.isAudioGateOpen)
                     let beforeRec = admTx.deliveredCallbacks.load()
                     deliverCapture(fanOut, format: fmtIn48, frames: frames)
                     XCTAssertEqual(admTx.deliveredCallbacks.load(), beforeRec + 1)
@@ -1115,14 +1893,16 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
             XCTAssertEqual(fanOut.attachedConsumerCount, 0, "iter \(i): CaptureFanOut consumer leaked")
             XCTAssertNil(router.routedAdapter, "iter \(i): PlayoutRouter routed adapter leaked")
 
-            // Give any async queue-release tail time to finish before asserting weak references are nil.
-            // Fast spin for the common sub-millisecond case, then bounded 10 s poll under heavy host load.
+            // Give any async reclaimer or queue-release tail time to finish before asserting zero leaks.
+            // Fast spin for the common sub-millisecond case, then wait for reclaimers and bounded 10 s poll under heavy host load.
             var spin = 0
             while (weakSender != nil || weakReceiver != nil || weakAuthTx != nil || weakAuthRx != nil || weakCap != nil || weakPlay != nil) && spin < 200 {
                 sched_yield()
                 spin += 1
             }
             if weakSender != nil || weakReceiver != nil || weakAuthTx != nil || weakAuthRx != nil || weakCap != nil || weakPlay != nil {
+                fanOut.waitForReclaimForTesting()
+                router.waitForReclaimForTesting()
                 let releaseDeadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
                 while (weakSender != nil || weakReceiver != nil || weakAuthTx != nil || weakAuthRx != nil || weakCap != nil || weakPlay != nil)
                     && DispatchTime.now().uptimeNanoseconds < releaseDeadline
@@ -1142,15 +1922,29 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
         let elapsedS = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000_000.0
         XCTAssertEqual(countsByTemplate.reduce(0, +), totalIterations)
         XCTAssertEqual(totalWeakRefsVerifiedNil, totalIterations)
-        XCTAssertGreaterThan(totalCaptureQuiesceTimeoutsVerified, 0, "Expected bounded quiesce timeout reporting to be exercised")
+        XCTAssertGreaterThan(totalCaptureQuiesceTimeoutsVerified, 0, "Expected bounded quiesce timeout fail-closed to be exercised")
+        XCTAssertGreaterThan(totalStalledCollectionsVerified, 0, "Expected stalled statistics collections to be exercised")
+        XCTAssertGreaterThan(totalRecheckVsPollingVerified, 0, "Expected recheckBoundary vs polling ordering to be exercised")
+        XCTAssertGreaterThan(totalConsentPingAndOpenStatsVerified, 0, "Expected consent-ping & open-sender stats to be exercised")
+        XCTAssertGreaterThan(totalBoundaryViolationStalledVerified, 0, "Expected stalled boundary-violation teardown to be exercised")
+        XCTAssertGreaterThan(totalWillStopAbandonmentVerified, 0, "Expected .willStop vs abandonment race to be exercised")
+        XCTAssertGreaterThan(totalStatsWatchdogExpiryVerified, 0, "Expected missing-completion stats watchdog expiry to be exercised")
+        XCTAssertGreaterThan(totalDeadlineReloadSavedVerified, 0, "Expected post-deadline counter reload to be exercised")
         print(String(
-            format: "STRESS_20000_PROOF iterations=%d templates=%@ closedProbes=%lld verifiedCapture=%lld verifiedPlayout=%lld quiesceTimeouts=%lld released=%d elapsed=%.2fs",
+            format: "STRESS_20000_PROOF iterations=%d templates=%@ closedProbes=%lld verifiedCapture=%lld verifiedPlayout=%lld stalledCollections=%lld quiesceTimeouts=%lld recheckVsPoll=%lld consentOpenStats=%lld violStalled=%lld willStopAbandon=%lld statsWatchdog=%lld deadlineReload=%lld released=%d elapsed=%.2fs",
             totalIterations,
             String(describing: countsByTemplate),
             totalClosedProbesChecked,
             totalCaptureVerifiedDeliveries,
             totalPlayoutVerifiedPulls,
+            totalStalledCollectionsVerified,
             totalCaptureQuiesceTimeoutsVerified,
+            totalRecheckVsPollingVerified,
+            totalConsentPingAndOpenStatsVerified,
+            totalBoundaryViolationStalledVerified,
+            totalWillStopAbandonmentVerified,
+            totalStatsWatchdogExpiryVerified,
+            totalDeadlineReloadSavedVerified,
             totalWeakRefsVerifiedNil,
             elapsedS
         ))

@@ -70,8 +70,70 @@ private final class RTStateBox: @unchecked Sendable {
         let oldPtr = mic_output_rt_replace_pull(raw, nil)
         if let oldPtr {
             Unmanaged<PullBox>.fromOpaque(oldPtr).release()
+            #if DEBUG
+            OutputResourceAccounting.shared.pullUninstalled()
+            #endif
         }
         mic_output_rt_state_destroy(raw)
+    }
+}
+
+/// Guarantees an internal lifecycle completion signal fires at most once (and always once by deinit).
+private final class OnceSignal: @unchecked Sendable {
+    private let callbackLock: OSAllocatedUnfairLock<(@Sendable () -> Void)?>
+
+    init(_ callback: (@Sendable () -> Void)?) {
+        self.callbackLock = OSAllocatedUnfairLock(initialState: callback)
+    }
+
+    func fire() {
+        let cb = callbackLock.withLock { current -> (@Sendable () -> Void)? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        cb?()
+    }
+
+    deinit {
+        fire()
+    }
+}
+
+/// Owned resource representing a single opened `OutputUnitHandle`.
+///
+/// Invariants (R3):
+/// - Identified by its own `attemptID` and object identity, never by `deviceID` alone.
+/// - Disposed through one idempotent path (`dispose()`), retaining `RTStateBox` until
+///   `stopAndDispose()` and `mic_output_rt_wait_render_quiescent()` finish.
+private final class UnitResource: @unchecked Sendable {
+    let unit: any OutputUnitHandle
+
+    private let rtStateBox: RTStateBox
+    private let disposed = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    init(
+        unit: any OutputUnitHandle,
+        rtStateBox: RTStateBox
+    ) {
+        self.unit = unit
+        self.rtStateBox = rtStateBox
+    }
+
+    func dispose() {
+        let shouldDispose = disposed.withLock { alreadyDisposed -> Bool in
+            guard !alreadyDisposed else { return false }
+            alreadyDisposed = true
+            return true
+        }
+        guard shouldDispose else { return }
+        mic_output_rt_set_render_enabled(rtStateBox.raw, false)
+        unit.stopAndDispose()
+        mic_output_rt_wait_render_quiescent(rtStateBox.raw)
+    }
+
+    deinit {
+        dispose()
     }
 }
 
@@ -104,12 +166,16 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         buffer: Double(drainFramesPerTick) / clientFormat.sampleRate,
         latency: 0.0
     )
+    /// Watchdog poll interval (1 s) and stall threshold (2 s) measured on `CLOCK_UPTIME_RAW`,
+    /// which does not advance during macOS system sleep.
+    public static let watchdogIntervalNs: UInt64 = 1_000_000_000
+    public static let watchdogStallThresholdNs: UInt64 = 2_000_000_000
 
-    // MARK: - Serialized State Machine Types
+    // MARK: - Testing Diagnostics Types
 
     internal enum TestingPublishedNotification: Sendable {
-        case state(token: UInt64, state: OutputState, publishedNs: UInt64)
-        case deviceReturned(enqueuedNs: UInt64)
+        case state(token: UInt64, state: OutputState, publishedNs: UInt64, machineSeq: UInt64)
+        case deviceReturned(enqueuedNs: UInt64, machineSeq: UInt64)
     }
 
     internal struct TestingStateSnapshot: Equatable, Sendable {
@@ -122,9 +188,11 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         let capturedNs: UInt64
     }
 
+    // MARK: - Shared Boundary Types (synchronized via `machineLock`)
+
     private enum Notification: Sendable {
-        case state(UInt64, OutputState, publishedNs: UInt64)
-        case deviceReturned(enqueuedNs: UInt64)
+        case state(UInt64, OutputState, publishedNs: UInt64, machineSeq: UInt64)
+        case deviceReturned(token: UInt64, serviceGeneration: UInt64, enqueuedNs: UInt64, machineSeq: UInt64)
     }
 
     private struct DeviceMetadata: Sendable {
@@ -143,66 +211,25 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     }
 
     private struct UnitToStop: @unchecked Sendable {
-        let unit: any OutputUnitHandle
-        let descriptor: AudioDeviceDescriptor
+        let resource: UnitResource
         let emitWillStop: Bool
     }
 
     private enum ControlAction: @unchecked Sendable {
         case stop(token: UInt64, unitToStop: UnitToStop?)
-        case start(token: UInt64, unitToStop: UnitToStop?)
-    }
-
-    private struct QueuedBackendEvent: Sendable {
-        let event: BackendEvent
-        let generation: UInt64
+        case start(token: UInt64)
     }
 
     private enum ControlItem: @unchecked Sendable {
         case action(ControlAction)
-        case backendEvent(QueuedBackendEvent)
-    }
-
-    private enum PendingAttempt: Sendable {
-        case command(token: UInt64)
-        case rebuild(token: UInt64)
-
-        var token: UInt64 {
-            switch self {
-            case .command(let t), .rebuild(let t):
-                return t
-            }
-        }
-
-        var isRebuild: Bool {
-            if case .rebuild = self { return true }
-            return false
-        }
-    }
-
-    private enum AttemptStage: Sendable {
-        case queued
-        case opening
-        case starting
-        case committing
-    }
-
-    private struct Attempt: @unchecked Sendable {
-        let id: UInt64
-        let token: UInt64
-        let isRebuild: Bool
-        let eventGeneration: UInt64
-        let serviceGeneration: UInt64
-        var stage: AttemptStage = .queued
-        var descriptor: AudioDeviceDescriptor? = nil
-        var willStartEmitted: Bool = false
+        case backendEvent(BackendEvent)
     }
 
     private struct ActiveDevice: @unchecked Sendable {
         let attemptID: UInt64
         var token: UInt64
         var eventGeneration: UInt64
-        let unit: any OutputUnitHandle
+        let unitResource: UnitResource
         let descriptor: AudioDeviceDescriptor
     }
 
@@ -210,54 +237,122 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         case stopped
         case starting(token: UInt64)
         case running(ActiveDevice)
+        /// A previously `.running` unit has been detached on `controlQueue` due to device loss
+        /// or daemon restart and is finishing teardown / `.willStop` before `reconcile()`
+        /// publishes `.deviceMissing` (or `.failed` on listener-reinstall error).
+        case detachingRunningLoss(token: UInt64, willStopPending: Bool)
         case deviceMissing(token: UInt64)
         case failed(token: UInt64, reason: String)
     }
 
-    private enum WorkerCompletion: @unchecked Sendable {
-        case readyToCommit(unit: any OutputUnitHandle, descriptor: AudioDeviceDescriptor)
+    // MARK: - Worker Result Types (R1: workers return pure results carrying attempt/token/gen/deviceID)
+
+    private enum OpenWorkerOutcome: @unchecked Sendable {
+        case readyToCommit(unitResource: UnitResource, descriptor: AudioDeviceDescriptor)
         case cancelled
-        case eventInterrupted
         case needsRebuild
-        case deviceMissing(descriptor: AudioDeviceDescriptor?, checkImmediateReturn: Bool)
-        case failed(reason: String, descriptor: AudioDeviceDescriptor?)
+        case postStartDeviceLost(liveDescriptor: AudioDeviceDescriptor?)
+        case unboundFailure(reason: String)
+        case backendError(Error)
+
+        func cleanupResources() {
+            if case .readyToCommit(let unitResource, _) = self {
+                unitResource.dispose()
+            }
+        }
     }
 
-    /// Single source of truth for command acceptance, attempt identity, event generation,
-    /// lifecycle phase, published state, metadata, and ordered notification delivery.
+    private enum WorkerResult: @unchecked Sendable {
+        case found(
+            attemptID: UInt64,
+            token: UInt64,
+            serviceGeneration: UInt64,
+            eventGeneration: UInt64,
+            descriptor: AudioDeviceDescriptor?,
+            completion: OnceSignal
+        )
+        case watchInstalled(
+            attemptID: UInt64,
+            token: UInt64,
+            serviceGeneration: UInt64,
+            deviceID: AudioObjectID,
+            eventGeneration: UInt64,
+            result: Result<ListenerResource, Error>,
+            completion: OnceSignal
+        )
+        case livenessRead(
+            attemptID: UInt64,
+            token: UInt64,
+            serviceGeneration: UInt64,
+            deviceID: AudioObjectID,
+            registrationID: UInt64,
+            eventGeneration: UInt64,
+            alive: Bool,
+            completion: OnceSignal
+        )
+        case openFinished(
+            attemptID: UInt64,
+            token: UInt64,
+            serviceGeneration: UInt64,
+            deviceID: AudioObjectID,
+            eventGeneration: UInt64,
+            isRebuild: Bool,
+            outcome: OpenWorkerOutcome,
+            completion: OnceSignal
+        )
+
+        func cleanupAndComplete() {
+            switch self {
+            case .found(_, _, _, _, _, let completion):
+                completion.fire()
+            case .watchInstalled(_, _, _, _, _, let result, let completion):
+                if case .success(let resource) = result {
+                    resource.remove()
+                }
+                completion.fire()
+            case .livenessRead(_, _, _, _, _, _, _, let completion):
+                completion.fire()
+            case .openFinished(_, _, _, _, _, _, let outcome, let completion):
+                outcome.cleanupResources()
+                completion.fire()
+            }
+        }
+    }
+
+    /// Thin cross-thread state shared between callers (`setRunning`/`stopAndWait`/`state`),
+    /// HAL event ingestion (`enqueueBackendEvent`), open-worker pre-start gate (`beforeHardwareStart`),
+    /// and `controlQueue`.
     /// NEVER held across backend I/O, `onStreamEvent`, `onState`, or `drainQueue.sync`.
-    private struct Machine: @unchecked Sendable {
+    private struct SharedState: @unchecked Sendable {
         var isTornDown: Bool = false
 
         var latestCommandToken: UInt64? = nil
         var wanted: Bool = false
 
         var phase: Phase = .stopped
-        /// Currently valid attempt permitted to start hardware and commit `.running`.
-        /// Cleared immediately (`nil`) on stop, newer command, device loss, service restart,
-        /// or parameter change even while its worker is still blocked on `openQueue`.
-        var activeAttempt: Attempt? = nil
-        /// Non-nil while a worker is executing on `openQueue` (until completion finishes on `controlQueue`).
-        /// Enforces strict single-worker serialization independently of `activeAttempt`.
-        var runningWorkerAttemptID: UInt64? = nil
-        var pendingAttempt: PendingAttempt? = nil
+        var pendingRunningConfirmationToken: UInt64? = nil
 
         var pendingItems: [ControlItem] = []
+        var pendingWorkerResults: [WorkerResult] = []
         var controlDrainScheduled: Bool = false
+        var processingBackendEventDepth: Int = 0
 
-        /// Monotonically incremented under `machineLock` at the instant any external
-        /// `BackendEvent` is received. Every commit compares attempt ID and this generation.
+        /// Incremented atomically under `machineLock` on every accepted `BackendEvent`.
         var eventGeneration: UInt64 = 0
+        /// Mirrored from `controlQueue` so stale-generation device events can be filtered early.
         var serviceGeneration: UInt64 = 0
-        var nextAttemptID: UInt64 = 1
-        var lastKnownDeviceDescriptor: AudioDeviceDescriptor? = nil
+
+        /// Non-nil ONLY for the single `open` attempt currently permitted to call hardware start.
+        var permittedOpenAttemptID: UInt64? = nil
+        /// Non-nil while an `open` worker is executing on `openQueue` (enforces max 1 open worker).
+        var runningOpenWorkerAttemptID: UInt64? = nil
+        /// True when `.starting` is waiting for a stale blocked `open` worker to exit `openQueue`.
+        var hasPendingOpen: Bool = false
+        /// Number of probe tasks (`find`, `installWatch`, `readAlive`) currently in flight.
+        var inFlightProbeTaskCount: Int = 0
+
         var hasStartedOnDeviceSinceStop: Bool = false
         var shouldResetStatsOnNextStart: Bool = true
-
-        /// When `setRunning(true, token:)` updates a running unit's token while an external
-        /// event is pending (`eventGeneration != active.eventGeneration`), defer publishing
-        /// `(token, .running)` until pending events finish and confirm `active` survived.
-        var pendingRunningConfirmationToken: UInt64? = nil
 
         var reportedState: OutputState = .stopped
         var timing: StreamTiming = BlackHoleOutput.drainTiming
@@ -274,18 +369,156 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
 
         // Internal deterministic test hooks (nil in production).
         var testingBeforeBeginRebuildHook: (@Sendable () -> Void)? = nil
+        var testingBeforePreOpenWatchHook: (@Sendable (AudioObjectID) -> Void)? = nil
+        var testingBeforeTerminalPublishLockHook: (@Sendable () -> Void)? = nil
+        var testingOnDeferredWatchInstallCollision: (@Sendable (AudioObjectID, UInt64) -> Void)? = nil
         var testingOnWorkerBegin: (@Sendable (UInt64) -> Void)? = nil
         var testingOnWorkerEnd: (@Sendable (UInt64) -> Void)? = nil
+        var testingOnProbeTaskBegin: (@Sendable () -> Void)? = nil
+        var testingOnProbeTaskEnd: (@Sendable () -> Void)? = nil
         var testingOnDeinitCompleted: (@Sendable () -> Void)? = nil
         var testingOnPublishedNotification: (@Sendable (TestingPublishedNotification) -> Void)? = nil
         var testingOnCommandAccepted: (@Sendable (UInt64, Bool) -> Void)? = nil
+        var testingOnBackendEventAccepted: (@Sendable (BackendEvent, UInt64, Bool) -> Void)? = nil
         var testingOnDeinitSnapshot: (@Sendable (TestingStateSnapshot) -> Void)? = nil
+        var testingMachineSeq: UInt64 = 0
     }
 
+    // MARK: - Control-Queue-Only State (R1: Single Owner)
+
+    private struct ConfirmedDiscovery: Equatable {
+        let serviceGeneration: UInt64
+        let eventGeneration: UInt64
+        let descriptor: AudioDeviceDescriptor?
+    }
+
+    private struct ConfirmedLiveness: Equatable {
+        let serviceGeneration: UInt64
+        let eventGeneration: UInt64
+        let registrationID: UInt64
+        let deviceID: AudioObjectID
+        let alive: Bool
+    }
+
+    private struct ReportedReturn: Equatable {
+        let serviceGeneration: UInt64
+        let descriptor: AudioDeviceDescriptor
+    }
+
+    private struct FailedDescriptorRecord: Equatable {
+        let serviceGeneration: UInt64
+        let deviceID: AudioObjectID
+    }
+
+    private struct DeadLivenessRecord: Equatable {
+        let serviceGeneration: UInt64
+        let eventGeneration: UInt64
+        let deviceID: AudioObjectID
+    }
+
+    private struct PendingFailureCheck {
+        let deviceID: AudioObjectID
+        let reason: String
+        let alwaysFail: Bool
+    }
+
+    private struct InFlightFind {
+        let attemptID: UInt64
+        let token: UInt64
+        let serviceGeneration: UInt64
+        let eventGeneration: UInt64
+    }
+
+    private struct InFlightAliveRead {
+        let attemptID: UInt64
+        let token: UInt64
+        let target: WatchTarget
+        let registrationID: UInt64
+        let eventGeneration: UInt64
+    }
+
+    private struct InFlightOpen {
+        let attemptID: UInt64
+        let token: UInt64
+        let serviceGeneration: UInt64
+        let descriptor: AudioDeviceDescriptor
+        let eventGeneration: UInt64
+    }
+
+    /// Exclusively owned and mutated by `controlQueue` (R1).
+    private struct ControllerState {
+        var serviceGeneration: UInt64 = 0
+        var nextAttemptID: UInt64 = 1
+        var currentAttemptID: UInt64 = 1
+
+        var confirmedDiscovery: ConfirmedDiscovery? = nil
+        var confirmedLiveness: ConfirmedLiveness? = nil
+        var reportedReturn: ReportedReturn? = nil
+        var failedDescriptor: FailedDescriptorRecord? = nil
+        var lastDeadLivenessCheck: DeadLivenessRecord? = nil
+
+        var chosenDeviceID: AudioObjectID? = nil
+        var isRebuildStarting: Bool = false
+        var needsMissingAfterServiceRestart: Bool = false
+        var detachedWatchdogFailure: (deviceID: AudioObjectID, reason: String)? = nil
+        var needsAliveCheckDeviceID: AudioObjectID? = nil
+        var pendingFailureCheck: PendingFailureCheck? = nil
+        var postStartLostDeviceID: AudioObjectID? = nil
+
+        var inFlightFind: InFlightFind? = nil
+        var inFlightAliveRead: InFlightAliveRead? = nil
+        var inFlightOpen: InFlightOpen? = nil
+
+        mutating func allocateAttemptID() -> UInt64 {
+            let id = nextAttemptID
+            nextAttemptID &+= 1
+            if nextAttemptID == 0 {
+                nextAttemptID = 1
+            }
+            currentAttemptID = id
+            return id
+        }
+
+        mutating func clearProbeObservations() {
+            confirmedDiscovery = nil
+            confirmedLiveness = nil
+            lastDeadLivenessCheck = nil
+            inFlightFind = nil
+            inFlightAliveRead = nil
+        }
+
+        mutating func clearSessionTracking() {
+            chosenDeviceID = nil
+            isRebuildStarting = false
+            reportedReturn = nil
+            failedDescriptor = nil
+        }
+
+        mutating func resetForCommandOrRestart(clearSession: Bool) {
+            clearProbeObservations()
+            reportedReturn = nil
+            failedDescriptor = nil
+            pendingFailureCheck = nil
+            postStartLostDeviceID = nil
+            needsAliveCheckDeviceID = nil
+            detachedWatchdogFailure = nil
+            if clearSession {
+                chosenDeviceID = nil
+                isRebuildStarting = false
+                needsMissingAfterServiceRestart = false
+            }
+        }
+    }
+
+    // MARK: - Queues & Dependencies
+
     private let backend: any OutputBackend
-    private let deviceWatch: DeviceWatch
     private let rtStateBox: RTStateBox
     private let drainIntervalMs: Int
+    private let watchdogIntervalNs: UInt64
+    private let watchdogStallThresholdNs: UInt64
+    private let watchdogNowNs: @Sendable () -> UInt64
+    private let watchdogCallbackCount: (@Sendable () -> UInt64)?
 
     private struct SendableWorkerAttemptKey: @unchecked Sendable {
         let key = DispatchSpecificKey<UInt64>()
@@ -294,58 +527,32 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     private static let workerAttemptKey = SendableWorkerAttemptKey()
 
     /// Non-nil strictly while executing inside a specific `openQueue` worker attempt,
-    /// allowing tests to attribute backend discovery/liveness observations to the exact
-    /// attempt that issued them (and never to `controlQueue` queries).
+    /// allowing tests to attribute open-worker observations to the exact attempt ID.
     internal static var testingCurrentWorkerAttemptID: UInt64? {
         DispatchQueue.getSpecific(key: workerAttemptKey.key)
     }
 
-    /// Instance-unique key marking `controlQueue` (stays active through closure teardown/`deinit`)
-    /// PLUS thread-ID ownership tracking (stays active across nested downstream queues like
-    /// `PlayoutRouter.controlQueue.sync` inside `onStreamEvent`).
+    /// Instance-unique key marking `controlQueue` so `deinit` and reentrant calls never trap.
     private let controlQueueKey = DispatchSpecificKey<UInt8>()
-    private let controlQueueOwnerLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
-    /// Serializes `mic_output_rt_replace_pull` swaps and `hasPull` visibility across threads
-    /// without blocking on `controlQueue` (prevents AB-BA deadlock with `PlayoutRouter.controlQueue`).
-    private let pullSwapLock = NSLock()
-    private let pullStateLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-    @inline(__always)
-    private static func currentMachThreadID() -> UInt64 {
-        UInt64(pthread_mach_thread_np(pthread_self()))
-    }
-
-    @inline(__always)
-    private func isCurrentThreadControlQueueOwner() -> Bool {
-        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
-            return true
-        }
-        let tid = Self.currentMachThreadID()
-        return controlQueueOwnerLock.withLock { $0 != 0 && $0 == tid }
-    }
-
-    private func runOnControlQueueOwned<T>(_ body: () -> T) -> T {
-        let tid = Self.currentMachThreadID()
-        let prev = controlQueueOwnerLock.withLock { owner -> UInt64 in
-            let old = owner
-            owner = tid
-            return old
-        }
-        defer {
-            controlQueueOwnerLock.withLock { $0 = prev }
-        }
-        return body()
-    }
-
-    /// Serial control queue for state-machine side effects, stream events, drain timer, and HAL events.
-    /// NEVER runs blocking Core Audio open/start calls so commands, replacePull, and deinit never hang.
+    /// Single owner queue for watch state, desired device, reported descriptor, observations,
+    /// resource retirement, drain timer, and level-triggered reconciliation (R1 + R2).
     private let controlQueue = DispatchQueue(
         label: "do.claude.skymic.micoutput.control",
         qos: .userInitiated
     )
 
-    /// Serial worker queue for potentially blocking Core Audio find/open/start/dispose calls.
-    /// Combined with `openWorkerBusy`, enforces zero overlapping open attempts.
+    /// Concurrent worker queue for pure async `find`, `installWatch`, and `readAlive` calls.
+    /// Keeps `controlQueue` responsive even if a listener install or discovery call blocks, and
+    /// allows a new-generation target to install concurrently while a stale target is blocked.
+    private let probeQueue = DispatchQueue(
+        label: "do.claude.skymic.micoutput.probe",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    /// Serial worker queue for potentially blocking Core Audio `openUnit` + `unit.start()` calls.
+    /// Combined with `inFlightOpen`, enforces zero overlapping open attempts.
     private let openQueue = DispatchQueue(
         label: "do.claude.skymic.micoutput.open",
         qos: .userInitiated
@@ -363,14 +570,23 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         qos: .userInteractive
     )
 
-    private let machineLock = OSAllocatedUnfairLock<Machine>(initialState: Machine())
+    private let machineLock = OSAllocatedUnfairLock<SharedState>(initialState: SharedState())
 
-    // Owned exclusively by `controlQueue`.
+    // Owned EXCLUSIVELY by `controlQueue` (R1).
+    private let deviceWatch = DeviceWatch()
+    private var controller = ControllerState()
+    private var hasPull: Bool = false
     private var isDraining: Bool = false
     private var drainTimer: DispatchSourceTimer?
     private var nextDrainGeneration: UInt64 = 1
-    private var systemListenersInstalled: Bool = false
+    private var systemListenersInstalledGeneration: UInt64? = nil
     private var suppressDrainForCommit: Bool = false
+    private var watchdogTimer: DispatchSourceTimer?
+    private var watchdogAttemptID: UInt64? = nil
+    private var watchdogLastCallbackCount: UInt64 = 0
+    private var watchdogLastProgressNs: UInt64 = 0
+
+    // MARK: - Init & Deinit
 
     public convenience init() {
         self.init(
@@ -381,11 +597,18 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
 
     internal init(
         backend: any OutputBackend,
-        drainIntervalMs: Int = 10
+        drainIntervalMs: Int = 10,
+        watchdogIntervalNs: UInt64 = BlackHoleOutput.watchdogIntervalNs,
+        watchdogStallThresholdNs: UInt64 = BlackHoleOutput.watchdogStallThresholdNs,
+        watchdogNowNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) },
+        watchdogCallbackCount: (@Sendable () -> UInt64)? = nil
     ) {
         self.backend = backend
-        self.deviceWatch = DeviceWatch(backend: backend)
         self.drainIntervalMs = max(1, drainIntervalMs)
+        self.watchdogIntervalNs = max(1_000_000, watchdogIntervalNs)
+        self.watchdogStallThresholdNs = max(1_000_000, watchdogStallThresholdNs)
+        self.watchdogNowNs = watchdogNowNs
+        self.watchdogCallbackCount = watchdogCallbackCount
         self.rtStateBox = RTStateBox(
             sampleRate: Self.clientFormat.sampleRate,
             channels: Int32(Self.clientFormat.channels),
@@ -408,12 +631,15 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             let cb = m.testingOnDeinitCompleted
             m.testingOnDeinitCompleted = nil
             m.testingBeforeBeginRebuildHook = nil
+            m.testingBeforePreOpenWatchHook = nil
+            m.testingBeforeTerminalPublishLockHook = nil
+            m.testingOnDeferredWatchInstallCollision = nil
             m.testingOnPublishedNotification = nil
             m.isTornDown = true
             m.wanted = false
             m.latestCommandToken = UInt64.max
-            m.activeAttempt = nil
-            m.pendingAttempt = nil
+            m.permittedOpenAttemptID = nil
+            m.hasPendingOpen = false
             m.pendingRunningConfirmationToken = nil
             m.onState = nil
             m.onStreamEvent = nil
@@ -422,15 +648,13 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             return cb
         }
 
-        // If the owner dropped its last reference during a controlQueue callback (even through
-        // nested downstream serial queues), execute teardown directly instead of trapping.
-        if isCurrentThreadControlQueueOwner() {
+        // If the owner dropped its last reference during a controlQueue callback,
+        // execute teardown directly on this queue instead of trapping in dispatch_sync.
+        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
             teardownOnControlQueue()
         } else {
             controlQueue.sync {
-                runOnControlQueueOwned {
-                    teardownOnControlQueue()
-                }
+                teardownOnControlQueue()
             }
         }
 
@@ -438,53 +662,54 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     }
 
     private func teardownOnControlQueue() {
+        hasPull = false
         suppressDrainForCommit = false
+        stopWatchdogOnControlQueue()
         stopDrainTimerIfActiveOnControlQueue(emitWillStop: false)
 
-        let unitsToStop: [UnitToStop] = machineLock.withLock { m in
-            var units: [UnitToStop] = []
+        let (unitsToStop, queuedResults): ([UnitResource], [WorkerResult]) = machineLock.withLock { m in
+            var units: [UnitResource] = []
 
             if case .running(let active) = m.phase {
-                units.append(
-                    UnitToStop(
-                        unit: active.unit,
-                        descriptor: active.descriptor,
-                        emitWillStop: false
-                    )
-                )
+                units.append(active.unitResource)
                 m.phase = .stopped
             }
 
             for item in m.pendingItems {
-                switch item {
-                case .action(.stop(_, let maybeUnit)), .action(.start(_, let maybeUnit)):
-                    if let unitToStop = maybeUnit {
-                        units.append(unitToStop)
-                    }
-                case .backendEvent:
-                    break
+                if case .action(.stop(_, let unitToStop?)) = item {
+                    units.append(unitToStop.resource)
                 }
             }
             m.pendingItems.removeAll()
-            m.activeAttempt = nil
-            m.pendingAttempt = nil
-            m.pendingRunningConfirmationToken = nil
 
+            let results = m.pendingWorkerResults
+            m.pendingWorkerResults.removeAll()
+
+            m.permittedOpenAttemptID = nil
+            m.hasPendingOpen = false
+            m.pendingRunningConfirmationToken = nil
             m.metadata.clearDevice()
-            return units
+            return (units, results)
         }
 
-        for item in unitsToStop {
-            mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-            item.unit.stopAndDispose()
-            mic_output_rt_wait_render_quiescent(rtStateBox.raw)
+        for unitResource in unitsToStop {
+            unitResource.dispose()
+        }
+
+        for result in queuedResults {
+            result.cleanupAndComplete()
         }
 
         deviceWatch.close()
-
         removeSystemListenersOnControlQueue()
 
-        swapPullLocked(nil)
+        let oldPtr = mic_output_rt_replace_pull(rtStateBox.raw, nil)
+        if let oldPtr {
+            Unmanaged<PullBox>.fromOpaque(oldPtr).release()
+            #if DEBUG
+            OutputResourceAccounting.shared.pullUninstalled()
+            #endif
+        }
     }
 
     // MARK: - LoopbackOutput & Diagnostics
@@ -520,69 +745,49 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     }
 
     /// Atomically replaces the pull callback and returns only when the previous pull can no longer run.
-    /// Never waits for `controlQueue`, eliminating any lock-order cycle with downstream routers
-    /// (such as `PlayoutRouter`) that hold their own serial queue across `replacePull` and `onStreamEvent`.
-    private func swapPullLocked(_ pull: PlayoutPull?) {
-        pullSwapLock.lock()
-        let wasInstalled = pullStateLock.withLock { $0 }
-        if let pull {
-            let newPtr = Unmanaged.passRetained(PullBox(pull)).toOpaque()
-            let oldPtr = mic_output_rt_replace_pull(self.rtStateBox.raw, newPtr)
-            if let oldPtr {
-                Unmanaged<PullBox>.fromOpaque(oldPtr).release()
-            }
-            pullStateLock.withLock { $0 = true }
-            #if DEBUG
-            if !wasInstalled {
-                OutputResourceAccounting.shared.pullInstalled()
-            }
-            #endif
-        } else {
-            pullStateLock.withLock { $0 = false }
-            let oldPtr = mic_output_rt_replace_pull(self.rtStateBox.raw, nil)
-            if let oldPtr {
-                Unmanaged<PullBox>.fromOpaque(oldPtr).release()
-            }
-            #if DEBUG
-            if wasInstalled {
-                OutputResourceAccounting.shared.pullUninstalled()
-            }
-            #endif
-        }
-        pullSwapLock.unlock()
-    }
-
-    /// Unconditionally nonblocking with respect to `controlQueue`: completes the C pull swap and
-    /// reader quiescence synchronously, then reconciles drain-timer state on `controlQueue`
-    /// (inline if already running on `controlQueue`, otherwise asynchronously).
+    /// While a pull is attached and the device is not actively rendering (including while opening,
+    /// starting, or rebuilding), the 10 ms drain timer advances the pull; detaching (`nil`) cancels
+    /// and quiesces the timer first.
     public func replacePull(_ pull: PlayoutPull?) {
-        swapPullLocked(pull)
-        if isCurrentThreadControlQueueOwner() {
-            syncDrainTimerOnControlQueue()
-        } else {
-            controlQueue.async { [weak self] in
-                guard let self else { return }
-                self.runOnControlQueueOwned {
-                    self.syncDrainTimerOnControlQueue()
+        let work = {
+            if let pull {
+                let newPtr = Unmanaged.passRetained(PullBox(pull)).toOpaque()
+                let oldPtr = mic_output_rt_replace_pull(self.rtStateBox.raw, newPtr)
+                if let oldPtr {
+                    Unmanaged<PullBox>.fromOpaque(oldPtr).release()
+                } else {
+                    #if DEBUG
+                    OutputResourceAccounting.shared.pullInstalled()
+                    #endif
+                }
+                self.hasPull = true
+                self.syncDrainTimerOnControlQueue()
+            } else {
+                self.hasPull = false
+                // the protocol: cancel drain tick before detaching the pull.
+                self.stopDrainTimerIfActiveOnControlQueue(emitWillStop: true)
+                let oldPtr = mic_output_rt_replace_pull(self.rtStateBox.raw, nil)
+                if let oldPtr {
+                    Unmanaged<PullBox>.fromOpaque(oldPtr).release()
+                    #if DEBUG
+                    OutputResourceAccounting.shared.pullUninstalled()
+                    #endif
                 }
             }
+        }
+
+        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
+            work()
+        } else {
+            controlQueue.sync(execute: work)
         }
     }
 
-    /// Explicit synchronous standalone drain teardown: detaches the pull and waits for
-    /// `controlQueue` to stop any active drain timer and deliver `.willStop`.
-    /// Must NOT be called while holding a lock/queue acquired by `onStreamEvent`.
+    /// Synchronous standalone drain teardown used by the linked Mac app during shutdown.
+    /// Delegates to `replacePull(nil)`, which synchronously cancels/quiesces any drain timer,
+    /// emits `.willStop`, and detaches the C pull slot on `controlQueue`.
     public func detachPullAndWait() {
-        swapPullLocked(nil)
-        if isCurrentThreadControlQueueOwner() {
-            syncDrainTimerOnControlQueue()
-        } else {
-            controlQueue.sync {
-                runOnControlQueueOwned {
-                    syncDrainTimerOnControlQueue()
-                }
-            }
-        }
+        replacePull(nil)
     }
 
     /// Serializes start/stop commands by strictly increasing `token` and returns immediately.
@@ -590,7 +795,7 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     /// preserving exact acceptance order even under concurrent callers.
     public func setRunning(_ running: Bool, token: UInt64) {
         let shouldDispatch: Bool = machineLock.withLock { m in
-            guard acceptCommandLocked(running: running, token: token, machine: &m) else {
+            guard acceptCommandLocked(running: running, token: token, state: &m) else {
                 return false
             }
             return claimControlDrainLocked(&m)
@@ -601,23 +806,19 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     }
 
     /// Stops output using `token` and waits for the control queue to quiesce any active device unit.
-    /// Serialized atomically with `setRunning`, and never blocks on a stuck background `openUnit` or `unit.start()`.
+    /// Serialized atomically with `setRunning`, and never blocks on a stuck background worker.
     public func stopAndWait(token: UInt64) {
         let accepted: Bool = machineLock.withLock { m in
-            acceptCommandLocked(running: false, token: token, machine: &m)
+            acceptCommandLocked(running: false, token: token, state: &m)
         }
         guard accepted else { return }
 
-        if isCurrentThreadControlQueueOwner() {
-            // Reentrant call from inside controlQueue (e.g., onStreamEvent):
-            // command is already accepted and queued; avoid dispatch_sync trap.
+        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
             return
         }
 
         controlQueue.sync {
-            runOnControlQueueOwned {
-                drainControlQueue()
-            }
+            drainControlQueue()
         }
     }
 
@@ -644,24 +845,41 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         )
     }
 
-    // Internal hooks for deterministic unit and stress tests.
+    // MARK: - Internal Testing Hooks
+
     internal var testingRTState: MicOutputRTStateRef {
         rtStateBox.raw
     }
 
     internal var testingIsOpenWorkerBusy: Bool {
-        machineLock.withLock { $0.runningWorkerAttemptID != nil }
+        machineLock.withLock { $0.runningOpenWorkerAttemptID != nil }
     }
 
     internal var testingHasPendingAttempt: Bool {
-        machineLock.withLock { $0.pendingAttempt != nil }
+        machineLock.withLock { $0.hasPendingOpen }
+    }
+
+    internal var testingPendingReturnNotificationCount: Int {
+        machineLock.withLock { m in
+            m.pendingNotifications.reduce(0) { count, item in
+                if case .deviceReturned = item { return count + 1 }
+                return count
+            }
+        }
+    }
+
+    internal var testingIsDrainingNotifications: Bool {
+        machineLock.withLock { $0.drainingNotifications }
     }
 
     internal var testingIsQuiescent: Bool {
         machineLock.withLock { m in
-            m.runningWorkerAttemptID == nil
+            m.runningOpenWorkerAttemptID == nil
+                && m.inFlightProbeTaskCount == 0
                 && m.pendingItems.isEmpty
+                && m.pendingWorkerResults.isEmpty
                 && !m.controlDrainScheduled
+                && m.processingBackendEventDepth == 0
                 && m.pendingRunningConfirmationToken == nil
                 && m.pendingNotifications.isEmpty
                 && !m.drainingNotifications
@@ -673,6 +891,21 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         set { machineLock.withLock { $0.testingBeforeBeginRebuildHook = newValue } }
     }
 
+    internal var testingBeforePreOpenWatchHook: (@Sendable (AudioObjectID) -> Void)? {
+        get { machineLock.withLock { $0.testingBeforePreOpenWatchHook } }
+        set { machineLock.withLock { $0.testingBeforePreOpenWatchHook = newValue } }
+    }
+
+    internal var testingBeforeTerminalPublishLockHook: (@Sendable () -> Void)? {
+        get { machineLock.withLock { $0.testingBeforeTerminalPublishLockHook } }
+        set { machineLock.withLock { $0.testingBeforeTerminalPublishLockHook = newValue } }
+    }
+
+    internal var testingOnDeferredWatchInstallCollision: (@Sendable (AudioObjectID, UInt64) -> Void)? {
+        get { machineLock.withLock { $0.testingOnDeferredWatchInstallCollision } }
+        set { machineLock.withLock { $0.testingOnDeferredWatchInstallCollision = newValue } }
+    }
+
     internal var testingOnWorkerBegin: (@Sendable (UInt64) -> Void)? {
         get { machineLock.withLock { $0.testingOnWorkerBegin } }
         set { machineLock.withLock { $0.testingOnWorkerBegin = newValue } }
@@ -681,6 +914,16 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     internal var testingOnWorkerEnd: (@Sendable (UInt64) -> Void)? {
         get { machineLock.withLock { $0.testingOnWorkerEnd } }
         set { machineLock.withLock { $0.testingOnWorkerEnd = newValue } }
+    }
+
+    internal var testingOnProbeTaskBegin: (@Sendable () -> Void)? {
+        get { machineLock.withLock { $0.testingOnProbeTaskBegin } }
+        set { machineLock.withLock { $0.testingOnProbeTaskBegin = newValue } }
+    }
+
+    internal var testingOnProbeTaskEnd: (@Sendable () -> Void)? {
+        get { machineLock.withLock { $0.testingOnProbeTaskEnd } }
+        set { machineLock.withLock { $0.testingOnProbeTaskEnd = newValue } }
     }
 
     internal var testingOnDeinitCompleted: (@Sendable () -> Void)? {
@@ -698,6 +941,11 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         set { machineLock.withLock { $0.testingOnCommandAccepted = newValue } }
     }
 
+    internal var testingOnBackendEventAccepted: (@Sendable (BackendEvent, UInt64, Bool) -> Void)? {
+        get { machineLock.withLock { $0.testingOnBackendEventAccepted } }
+        set { machineLock.withLock { $0.testingOnBackendEventAccepted = newValue } }
+    }
+
     internal var testingOnDeinitSnapshot: (@Sendable (TestingStateSnapshot) -> Void)? {
         get { machineLock.withLock { $0.testingOnDeinitSnapshot } }
         set { machineLock.withLock { $0.testingOnDeinitSnapshot = newValue } }
@@ -709,7 +957,7 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         }
     }
 
-    private static func makeTestingStateSnapshotLocked(_ m: Machine) -> TestingStateSnapshot {
+    private static func makeTestingStateSnapshotLocked(_ m: SharedState) -> TestingStateSnapshot {
         let phaseToken: UInt64?
         let deferredHasEvent: Bool
         switch m.phase {
@@ -721,7 +969,13 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             deferredHasEvent = false
         case .running(let active):
             phaseToken = active.token
-            deferredHasEvent = (m.eventGeneration != active.eventGeneration) || !m.pendingItems.isEmpty
+            deferredHasEvent = (m.eventGeneration != active.eventGeneration)
+                || !m.pendingItems.isEmpty
+                || m.processingBackendEventDepth > 0
+                || m.inFlightProbeTaskCount > 0
+        case .detachingRunningLoss(let t, _):
+            phaseToken = t
+            deferredHasEvent = true
         case .deviceMissing(let t):
             phaseToken = t
             deferredHasEvent = false
@@ -740,9 +994,9 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         )
     }
 
-    // MARK: - Command Acceptance (under machineLock)
+    // MARK: - Synchronous Public Command Acceptance (under `machineLock`)
 
-    private func acceptCommandLocked(running: Bool, token: UInt64, machine m: inout Machine) -> Bool {
+    private func acceptCommandLocked(running: Bool, token: UInt64, state m: inout SharedState) -> Bool {
         guard !m.isTornDown else { return false }
         if let latest = m.latestCommandToken, token <= latest {
             return false
@@ -754,70 +1008,66 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
 
         if running {
             // Keep an already-running bound unit uninterrupted across grace periods / token updates.
-            // If an external event has already arrived since this device committed (`eventGeneration`
-            // changed or `pendingItems` is non-empty), do NOT prematurely publish `.running`:
-            // update `active.token` and let `controlQueue` either rebuild/fail under `token` or
-            // confirm `.running` once all pending events finish.
-            if case .running(var active) = m.phase, m.activeAttempt == nil {
+            // If an external event or probe re-check is pending, defer publishing `(token, .running)`
+            // until `controlQueue` confirms the active unit survived (R2).
+            if case .running(var active) = m.phase {
                 active.token = token
                 m.phase = .running(active)
-                if m.eventGeneration == active.eventGeneration && m.pendingItems.isEmpty {
+                if m.eventGeneration == active.eventGeneration
+                    && m.pendingItems.isEmpty
+                    && m.processingBackendEventDepth == 0
+                    && m.inFlightProbeTaskCount == 0 {
                     m.pendingRunningConfirmationToken = nil
-                    publishStateLocked(token: token, state: .running, machine: &m)
+                    publishStateLocked(token: token, state: .running, state: &m)
                 } else {
                     m.pendingRunningConfirmationToken = token
                 }
                 return true
             }
 
-            // Invalidate any in-flight attempt immediately (worker will dispose on return;
-            // `runningWorkerAttemptID` preserves single-worker serialization).
-            m.activeAttempt = nil
-            m.pendingAttempt = nil
-            m.pendingRunningConfirmationToken = nil
-
-            var unitToStop: UnitToStop? = nil
-            if case .running(let active) = m.phase {
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                unitToStop = UnitToStop(
-                    unit: active.unit,
-                    descriptor: active.descriptor,
-                    emitWillStop: true
-                )
+            if case .detachingRunningLoss(_, let willStopPending) = m.phase {
+                m.phase = .detachingRunningLoss(token: token, willStopPending: willStopPending)
+                m.pendingRunningConfirmationToken = token
+                return true
             }
 
+            // Immediately invalidate any in-flight open attempt's commit permission;
+            // `controlQueue` owns watch, desired device, observations, and worker launching (R1).
+            m.permittedOpenAttemptID = nil
+            m.hasPendingOpen = false
+            m.pendingRunningConfirmationToken = nil
+
             m.phase = .starting(token: token)
-            publishStateLocked(token: token, state: .starting, machine: &m)
-            m.pendingItems.append(.action(.start(token: token, unitToStop: unitToStop)))
+            publishStateLocked(token: token, state: .starting, state: &m)
+            m.pendingItems.append(.action(.start(token: token)))
             return true
         } else {
-            m.activeAttempt = nil
-            m.pendingAttempt = nil
+            m.permittedOpenAttemptID = nil
+            m.hasPendingOpen = false
             m.pendingRunningConfirmationToken = nil
 
             var unitToStop: UnitToStop? = nil
             if case .running(let active) = m.phase {
                 mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                unitToStop = UnitToStop(
-                    unit: active.unit,
-                    descriptor: active.descriptor,
-                    emitWillStop: true
-                )
+                unitToStop = UnitToStop(resource: active.unitResource, emitWillStop: true)
             }
 
             m.phase = .stopped
             m.hasStartedOnDeviceSinceStop = false
             m.shouldResetStatsOnNextStart = true
-            m.lastKnownDeviceDescriptor = nil
             m.metadata.clearDevice()
             m.timing = Self.drainTiming
-            publishStateLocked(token: token, state: .stopped, machine: &m)
+            m.pendingNotifications.removeAll { notification in
+                if case .deviceReturned = notification { return true }
+                return false
+            }
+            publishStateLocked(token: token, state: .stopped, state: &m)
             m.pendingItems.append(.action(.stop(token: token, unitToStop: unitToStop)))
             return true
         }
     }
 
-    private func claimControlDrainLocked(_ m: inout Machine) -> Bool {
+    private func claimControlDrainLocked(_ m: inout SharedState) -> Bool {
         guard !m.isTornDown, !m.controlDrainScheduled else { return false }
         m.controlDrainScheduled = true
         return true
@@ -825,91 +1075,98 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
 
     private func dispatchControlDrain() {
         controlQueue.async { [weak self] in
-            guard let self else { return }
-            self.runOnControlQueueOwned {
-                self.drainControlQueue()
-            }
+            self?.drainControlQueue()
         }
     }
 
-    // MARK: - Serialized Control-Queue Driver
-
-    private func drainPendingItemsOnControlQueue() {
-        while true {
-            let next: ControlItem? = machineLock.withLock { m in
-                guard !m.isTornDown, !m.pendingItems.isEmpty else {
-                    return nil
-                }
-                return m.pendingItems.removeFirst()
-            }
-
-            guard let item = next else { return }
-            switch item {
-            case .action(let action):
-                executeControlActionOnControlQueue(action)
-            case .backendEvent(let queued):
-                handleBackendEventOnControlQueue(queued)
-            }
-        }
-    }
+    // MARK: - Single-Owner Control-Queue Driver (R1 + R2)
 
     private func drainControlQueue() {
         while true {
-            let next: ControlItem? = machineLock.withLock { m in
-                guard !m.isTornDown else {
-                    m.controlDrainScheduled = false
-                    return nil
+            // 1. Drain ALL queued commands and backend events FIRST in strict FIFO order (R2:
+            //    an event queued before a publication is processed before that publication).
+            let nextItem: ControlItem? = machineLock.withLock { m in
+                guard !m.isTornDown, !m.pendingItems.isEmpty else { return nil }
+                let item = m.pendingItems.removeFirst()
+                if case .backendEvent = item {
+                    m.processingBackendEventDepth += 1
                 }
-                if !m.pendingItems.isEmpty {
-                    return m.pendingItems.removeFirst()
-                }
-                // All pending commands and external events up to `m.eventGeneration` have now been
-                // processed. If a `setRunning(true, token:)` updated a running device's token while
-                // events were pending and that device survived, confirm `(token, .running)` now.
-                if let confirmToken = m.pendingRunningConfirmationToken {
-                    m.pendingRunningConfirmationToken = nil
-                    if m.wanted,
-                       m.latestCommandToken == confirmToken,
-                       case .running(var active) = m.phase,
-                       active.token == confirmToken {
-                        active.eventGeneration = m.eventGeneration
-                        m.phase = .running(active)
-                        publishStateLocked(token: confirmToken, state: .running, machine: &m)
-                    }
-                }
-                m.controlDrainScheduled = false
-                return nil
+                return item
             }
 
-            guard let item = next else { return }
-            switch item {
-            case .action(let action):
-                executeControlActionOnControlQueue(action)
-            case .backendEvent(let queued):
-                handleBackendEventOnControlQueue(queued)
+            if let item = nextItem {
+                switch item {
+                case .action(let action):
+                    applyControlActionOnControlQueue(action)
+                case .backendEvent(let event):
+                    defer {
+                        machineLock.withLock { m in
+                            m.processingBackendEventDepth = max(0, m.processingBackendEventDepth - 1)
+                        }
+                    }
+                    applyBackendEventOnControlQueue(event)
+                }
+                continue
             }
+
+            // 2. Drain ONE worker result (after all commands and events queued ahead of it).
+            let nextResult: WorkerResult? = machineLock.withLock { m in
+                guard !m.isTornDown, !m.pendingWorkerResults.isEmpty else { return nil }
+                return m.pendingWorkerResults.removeFirst()
+            }
+
+            if let result = nextResult {
+                applyWorkerResultOnControlQueue(result)
+                continue
+            }
+
+            // 3. Run the ONE idempotent level-triggered reconcile function (R2).
+            let shouldReRun = reconcileOnControlQueue()
+            if shouldReRun {
+                continue
+            }
+
+            // 4. Exit only if nothing new arrived while reconciling.
+            let done: Bool = machineLock.withLock { m in
+                if m.isTornDown {
+                    m.controlDrainScheduled = false
+                    return true
+                }
+                if !m.pendingItems.isEmpty || !m.pendingWorkerResults.isEmpty {
+                    return false
+                }
+                m.controlDrainScheduled = false
+                return true
+            }
+            if done { return }
         }
     }
 
-    private func executeControlActionOnControlQueue(_ action: ControlAction) {
+    // MARK: - Event & Action Application (invalidate observations only; never decide — R2)
+
+    private func bumpAttemptOnControlQueue() {
+        let newID = controller.allocateAttemptID()
+        deviceWatch.silenceInFlight(notMatchingAttemptID: newID)
+        machineLock.withLock { $0.permittedOpenAttemptID = nil }
+    }
+
+    private func applyControlActionOnControlQueue(_ action: ControlAction) {
         switch action {
         case .stop(let token, let unitToStop):
+            stopWatchdogOnControlQueue()
             if let item = unitToStop {
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                item.unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
+                item.resource.dispose()
                 if item.emitWillStop {
                     emitStreamEvent(.willStop)
                 }
             }
 
-            let (stillStopped, shouldClearWatch): (Bool, Bool) = machineLock.withLock { m in
-                let stopped = !m.isTornDown && !m.wanted && m.latestCommandToken == token
-                let clearWatch = !m.wanted && m.activeAttempt == nil
-                return (stopped, clearWatch)
-            }
-            if shouldClearWatch {
-                deviceWatch.clear()
+            bumpAttemptOnControlQueue()
+            controller.resetForCommandOrRestart(clearSession: true)
+            deviceWatch.clearInstalled()
+
+            let stillStopped: Bool = machineLock.withLock { m in
+                !m.isTornDown && !m.wanted && m.latestCommandToken == token
             }
             if stillStopped {
                 removeSystemListenersOnControlQueue()
@@ -918,16 +1175,7 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             mic_output_rt_reset_gap_anchor(rtStateBox.raw)
             syncDrainTimerOnControlQueue()
 
-        case .start(let token, let unitToStop):
-            if let item = unitToStop {
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                item.unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                if item.emitWillStop {
-                    emitStreamEvent(.willStop)
-                }
-            }
-
+        case .start(let token):
             let shouldResetStats: Bool? = machineLock.withLock { m in
                 guard !m.isTornDown, m.wanted, m.latestCommandToken == token else {
                     return nil
@@ -940,9 +1188,8 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                 return reset
             }
 
-            guard let resetStats = shouldResetStats else {
-                return
-            }
+            guard let resetStats = shouldResetStats else { return }
+            stopWatchdogOnControlQueue()
 
             if resetStats {
                 if !isDraining {
@@ -952,387 +1199,1403 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                 }
             }
 
+            bumpAttemptOnControlQueue()
+            controller.resetForCommandOrRestart(clearSession: true)
             syncDrainTimerOnControlQueue()
-
-            do {
-                try ensureSystemListenersOnControlQueue()
-            } catch {
-                failAttemptOnControlQueue(
-                    token: token,
-                    state: .failed(String(describing: error)),
-                    descriptor: nil,
-                    checkImmediateReturn: false
-                )
-                return
-            }
-
-            launchOrQueueAttemptOnControlQueue(.command(token: token))
         }
     }
 
-    // MARK: - Attempt Lifecycle (attemptID + eventGeneration checked before every commit)
-
-    private static func hasPendingStartActionLocked(token: UInt64, machine m: Machine) -> Bool {
+    private static func hasPendingStartActionLocked(token: UInt64, state m: SharedState) -> Bool {
         m.pendingItems.contains { item in
-            if case .action(.start(let startToken, _)) = item, startToken == token {
+            if case .action(.start(let startToken)) = item, startToken == token {
                 return true
             }
             return false
         }
     }
 
-    private func launchOrQueueAttemptOnControlQueue(_ request: PendingAttempt) {
-        enum LaunchDecision {
-            case ignore
-            case queuedBehindBlockedWorker(token: UInt64, serviceGeneration: UInt64)
-            case launch(
-                attemptID: UInt64,
-                onBegin: (@Sendable (UInt64) -> Void)?,
-                onEnd: (@Sendable (UInt64) -> Void)?
-            )
-        }
+    /// R2: Events ONLY invalidate observations / advance generation / detach dead running units
+    /// and request a reconcile. They NEVER decide or publish `.deviceMissing` or `onDeviceReturned`.
+    private func applyBackendEventOnControlQueue(_ event: BackendEvent) {
+        switch event {
+        case .audioServiceRestarted:
+            controller.serviceGeneration &+= 1
+            let newGen = controller.serviceGeneration
+            deviceWatch.advanceServiceGeneration(newGen)
 
-        let decision: LaunchDecision = machineLock.withLock { m in
-            guard !m.isTornDown, m.wanted, m.latestCommandToken == request.token else {
-                return .ignore
-            }
-            guard case .starting(let phaseToken) = m.phase, phaseToken == request.token else {
-                return .ignore
-            }
-            if m.runningWorkerAttemptID != nil {
-                m.pendingAttempt = request
-                return .queuedBehindBlockedWorker(
-                    token: request.token,
-                    serviceGeneration: m.serviceGeneration
-                )
+            enum RestartDetach {
+                case detachRunning(ActiveDevice)
+                case markStartingMissing
+                case observeOnly
+                case stopped
             }
 
-            let attemptID = m.nextAttemptID
-            m.nextAttemptID &+= 1
-            if m.nextAttemptID == 0 {
-                m.nextAttemptID = 1
-            }
-
-            m.pendingAttempt = nil
-            m.runningWorkerAttemptID = attemptID
-            m.activeAttempt = Attempt(
-                id: attemptID,
-                token: request.token,
-                isRebuild: request.isRebuild,
-                eventGeneration: m.eventGeneration,
-                serviceGeneration: m.serviceGeneration,
-                stage: .queued
-            )
-            return .launch(
-                attemptID: attemptID,
-                onBegin: m.testingOnWorkerBegin,
-                onEnd: m.testingOnWorkerEnd
-            )
-        }
-
-        switch decision {
-        case .ignore:
-            return
-        case .queuedBehindBlockedWorker(let token, let serviceGeneration):
-            adoptWatchedDeviceForQueuedAttemptOnControlQueue(
-                token: token,
-                serviceGeneration: serviceGeneration
-            )
-        case .launch(let attemptID, let onBegin, let onEnd):
-            onBegin?(attemptID)
-            dispatchAttemptOnOpenQueue(attemptID: attemptID, onWorkerEnd: onEnd)
-        }
-    }
-
-    /// When a start or rebuild request queues behind a blocked worker,
-    /// ensure the chosen device is watched immediately (independently of the blocked worker)
-    /// and its liveness is checked at once so alive-only losses never strand output in `.starting`.
-    private func adoptWatchedDeviceForQueuedAttemptOnControlQueue(
-        token: UInt64,
-        serviceGeneration: UInt64
-    ) {
-        let current = backend.findDevice(exactUID: Self.requiredDeviceUID)
-
-        let stillQueued: Bool = machineLock.withLock { m in
-            guard !m.isTornDown,
-                  m.wanted,
-                  m.latestCommandToken == token,
-                  m.serviceGeneration == serviceGeneration,
-                  m.runningWorkerAttemptID != nil,
-                  m.activeAttempt == nil,
-                  m.pendingAttempt?.token == token,
-                  case .starting(let phaseToken) = m.phase,
-                  phaseToken == token else {
-                return false
-            }
-            return true
-        }
-        guard stillQueued else { return }
-
-        guard let chosen = current, Self.isValidCapabilities(chosen) else {
-            let cancelled: Bool = machineLock.withLock { m in
-                guard !m.isTornDown,
-                      m.wanted,
-                      m.latestCommandToken == token,
-                      m.serviceGeneration == serviceGeneration,
-                      m.runningWorkerAttemptID != nil,
-                      m.activeAttempt == nil,
-                      case .starting(let phaseToken) = m.phase,
-                      phaseToken == token else {
-                    return false
+            let detach: RestartDetach = machineLock.withLock { m in
+                m.serviceGeneration = newGen
+                guard !m.isTornDown, m.wanted, let token = m.latestCommandToken else {
+                    return .stopped
                 }
-                m.pendingAttempt = nil
-                return true
-            }
-            if cancelled {
-                failAttemptOnControlQueue(
-                    token: token,
-                    state: .deviceMissing,
-                    descriptor: current,
-                    checkImmediateReturn: false
-                )
-            }
-            return
-        }
-
-        let outcome: DeviceWatch.WatchOutcome
-        do {
-            outcome = try deviceWatch.watch(
-                deviceID: chosen.deviceID,
-                serviceGeneration: serviceGeneration,
-                handler: { [weak self] event in
-                    self?.enqueueBackendEvent(event)
-                },
-                shouldAdopt: { [weak self] in
-                    guard let self else { return false }
-                    return self.machineLock.withLock { m in
-                        guard !m.isTornDown,
-                              m.wanted,
-                              m.serviceGeneration == serviceGeneration,
-                              m.latestCommandToken == token,
-                              case .starting(let phaseToken) = m.phase,
-                              phaseToken == token else {
-                            return false
-                        }
-                        return true
+                m.permittedOpenAttemptID = nil
+                m.hasPendingOpen = false
+                switch m.phase {
+                case .running(let active):
+                    mic_output_rt_set_render_enabled(rtStateBox.raw, false)
+                    m.phase = .detachingRunningLoss(token: token, willStopPending: true)
+                    m.pendingRunningConfirmationToken = (m.lastNotifiedToken == token) ? nil : token
+                    m.metadata.clearDevice()
+                    m.timing = Self.drainTiming
+                    return .detachRunning(active)
+                case .starting(let phaseToken):
+                    if Self.hasPendingStartActionLocked(token: phaseToken, state: m) {
+                        return .observeOnly
                     }
+                    m.metadata.clearDevice()
+                    m.timing = Self.drainTiming
+                    return .markStartingMissing
+                case .deviceMissing, .failed, .detachingRunningLoss:
+                    return .observeOnly
+                case .stopped:
+                    return .stopped
                 }
-            )
-        } catch {
-            let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-            let cancelled: Bool = machineLock.withLock { m in
-                guard !m.isTornDown,
-                      m.wanted,
-                      m.latestCommandToken == token,
-                      m.serviceGeneration == serviceGeneration,
-                      m.activeAttempt == nil,
-                      case .starting(let phaseToken) = m.phase,
-                      phaseToken == token else {
-                    return false
-                }
-                m.pendingAttempt = nil
-                return true
             }
-            guard cancelled else { return }
-            if refreshed == nil || refreshed?.isAlive == false || refreshed?.deviceID != chosen.deviceID {
-                let hasLiveReplacement = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                failAttemptOnControlQueue(
-                    token: token,
-                    state: .deviceMissing,
-                    descriptor: refreshed,
-                    checkImmediateReturn: hasLiveReplacement
-                )
-            } else {
-                failAttemptOnControlQueue(
-                    token: token,
-                    state: .failed(String(describing: error)),
-                    descriptor: refreshed,
-                    checkImmediateReturn: false
-                )
-            }
-            return
-        }
 
-        switch outcome {
-        case .superseded:
-            return
-        case .watching(let alive):
-            guard !alive else { return }
-            deviceWatch.clearIfWatching(chosen.deviceID)
-            let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-            let cancelled: Bool = machineLock.withLock { m in
-                guard !m.isTornDown,
-                      m.wanted,
-                      m.latestCommandToken == token,
-                      m.serviceGeneration == serviceGeneration,
-                      m.activeAttempt == nil,
-                      case .starting(let phaseToken) = m.phase,
-                      phaseToken == token else {
-                    return false
-                }
-                m.pendingAttempt = nil
-                return true
+            bumpAttemptOnControlQueue()
+            controller.resetForCommandOrRestart(clearSession: false)
+
+            switch detach {
+            case .stopped:
+                return
+            case .observeOnly:
+                deviceWatch.clearInstalled()
+            case .markStartingMissing:
+                controller.needsMissingAfterServiceRestart = true
+                controller.chosenDeviceID = nil
+                controller.isRebuildStarting = false
+                deviceWatch.clearInstalled()
+            case .detachRunning(let active):
+                stopWatchdogOnControlQueue()
+                controller.needsMissingAfterServiceRestart = true
+                controller.chosenDeviceID = nil
+                controller.isRebuildStarting = false
+                deviceWatch.clearInstalled()
+                active.unitResource.dispose()
+                emitStreamEvent(.willStop)
+                clearDetachingWillStopPendingOnControlQueue()
+                syncDrainTimerOnControlQueue()
             }
-            guard cancelled else { return }
-            let hasLiveReplacement = refreshed.map {
-                $0.deviceID != chosen.deviceID && Self.isValidCapabilities($0)
-            } ?? false
-            failAttemptOnControlQueue(
-                token: token,
-                state: .deviceMissing,
-                descriptor: refreshed,
-                checkImmediateReturn: hasLiveReplacement
-            )
+
+        case .deviceIsAliveChanged, .deviceListChanged, .sampleRateChanged, .bufferFrameSizeChanged:
+            guard machineLock.withLock({ !$0.isTornDown && $0.wanted }) else { return }
+            bumpAttemptOnControlQueue()
+            controller.clearProbeObservations()
+            if case .deviceIsAliveChanged(let changedID) = event {
+                controller.needsAliveCheckDeviceID = changedID
+            }
         }
     }
 
-    /// As soon as a live replacement device is about to be reported as returned,
-    /// move `DeviceWatch` onto it and read its liveness once after installing before firing
-    /// `onDeviceReturned`. Never publishes `onDeviceReturned` for an already-dead device.
-    private func watchReturnedDeviceOnControlQueue(
-        descriptor initialCandidate: AudioDeviceDescriptor,
-        expectedToken: UInt64,
-        serviceGeneration: UInt64
-    ) {
-        var candidate: AudioDeviceDescriptor? = initialCandidate
-        var attempts = 0
+    // MARK: - Worker Result Handling (R1 + R3: stale attempt results are ONLY cleaned up, never adopted)
 
-        while let current = candidate, attempts < 4 {
-            attempts += 1
-            guard Self.isValidCapabilities(current) else {
-                machineLock.withLock { m in
-                    guard !m.isTornDown, m.wanted, m.latestCommandToken == expectedToken else { return }
-                    m.lastKnownDeviceDescriptor = current
-                }
+    private func applyWorkerResultOnControlQueue(_ result: WorkerResult) {
+        switch result {
+        case .found(
+            let attemptID,
+            let token,
+            let serviceGeneration,
+            let eventGeneration,
+            let descriptor,
+            let completion
+        ):
+            defer { completion.fire() }
+            if controller.inFlightFind?.attemptID == attemptID {
+                controller.inFlightFind = nil
+            }
+            let currentMeta: (wanted: Bool, latestToken: UInt64?, eventGen: UInt64) = machineLock.withLock { m in
+                (m.wanted && !m.isTornDown, m.latestCommandToken, m.eventGeneration)
+            }
+            guard currentMeta.wanted,
+                  attemptID == controller.currentAttemptID,
+                  serviceGeneration == controller.serviceGeneration,
+                  eventGeneration == currentMeta.eventGen,
+                  currentMeta.latestToken == token else {
+                // R3: stale result discarded, never adopted.
                 return
             }
+            controller.confirmedDiscovery = ConfirmedDiscovery(
+                serviceGeneration: serviceGeneration,
+                eventGeneration: eventGeneration,
+                descriptor: descriptor
+            )
 
-            let canWatch: Bool = machineLock.withLock { m in
+        case .watchInstalled(
+            let attemptID,
+            let token,
+            let serviceGeneration,
+            let deviceID,
+            let eventGeneration,
+            let installResult,
+            let completion
+        ):
+            defer { completion.fire() }
+            let target = WatchTarget(deviceID: deviceID, serviceGeneration: serviceGeneration)
+            let currentMeta: (wanted: Bool, latestToken: UInt64?, eventGen: UInt64) = machineLock.withLock { m in
+                (m.wanted && !m.isTornDown, m.latestCommandToken, m.eventGeneration)
+            }
+            let isCurrent = currentMeta.wanted
+                && attemptID == controller.currentAttemptID
+                && serviceGeneration == controller.serviceGeneration
+                && eventGeneration == currentMeta.eventGen
+                && currentMeta.latestToken == token
+
+            switch installResult {
+            case .success(let resource):
+                let adopted = deviceWatch.finishInstall(
+                    attemptID: attemptID,
+                    target: target,
+                    resource: resource,
+                    adopt: isCurrent
+                )
+                if adopted {
+                    // Always require a fresh post-install liveness read on the newly installed registration.
+                    controller.confirmedLiveness = nil
+                    controller.inFlightAliveRead = nil
+                }
+            case .failure(let error):
+                deviceWatch.finishInstall(
+                    attemptID: attemptID,
+                    target: target,
+                    resource: nil,
+                    adopt: false
+                )
+                guard isCurrent else { return }
+                controller.pendingFailureCheck = PendingFailureCheck(
+                    deviceID: deviceID,
+                    reason: String(describing: error),
+                    alwaysFail: false
+                )
+                controller.confirmedDiscovery = nil
+                controller.confirmedLiveness = nil
+            }
+
+        case .livenessRead(
+            let attemptID,
+            let token,
+            let serviceGeneration,
+            let deviceID,
+            let registrationID,
+            let eventGeneration,
+            let alive,
+            let completion
+        ):
+            defer { completion.fire() }
+            if controller.inFlightAliveRead?.attemptID == attemptID {
+                controller.inFlightAliveRead = nil
+            }
+            let currentMeta: (wanted: Bool, latestToken: UInt64?, eventGen: UInt64) = machineLock.withLock { m in
+                (m.wanted && !m.isTornDown, m.latestCommandToken, m.eventGeneration)
+            }
+            guard currentMeta.wanted,
+                  attemptID == controller.currentAttemptID,
+                  serviceGeneration == controller.serviceGeneration,
+                  eventGeneration == currentMeta.eventGen,
+                  currentMeta.latestToken == token,
+                  deviceWatch.watchedRegistrationID == registrationID,
+                  deviceWatch.watchedDeviceID == deviceID else {
+                // R3: stale result discarded, never adopted.
+                return
+            }
+            controller.confirmedLiveness = ConfirmedLiveness(
+                serviceGeneration: serviceGeneration,
+                eventGeneration: eventGeneration,
+                registrationID: registrationID,
+                deviceID: deviceID,
+                alive: alive
+            )
+
+        case .openFinished(
+            let attemptID,
+            let token,
+            let serviceGeneration,
+            let deviceID,
+            let eventGeneration,
+            let isRebuild,
+            let outcome,
+            let completion
+        ):
+            if controller.inFlightOpen?.attemptID == attemptID {
+                controller.inFlightOpen = nil
+            }
+
+            let isCurrent: Bool = machineLock.withLock { m in
+                if m.permittedOpenAttemptID == attemptID {
+                    m.permittedOpenAttemptID = nil
+                }
                 guard !m.isTornDown,
                       m.wanted,
-                      m.latestCommandToken == expectedToken,
-                      m.serviceGeneration == serviceGeneration else {
+                      m.latestCommandToken == token,
+                      m.eventGeneration == eventGeneration,
+                      m.pendingItems.isEmpty,
+                      attemptID == controller.currentAttemptID,
+                      serviceGeneration == controller.serviceGeneration,
+                      case .starting(let phaseToken) = m.phase,
+                      phaseToken == token else {
                     return false
                 }
-                switch m.phase {
-                case .deviceMissing(let t), .failed(let t, _):
-                    return t == expectedToken
-                case .stopped, .starting, .running:
-                    return false
-                }
+                return true
             }
-            guard canWatch else { return }
 
-            let outcome: DeviceWatch.WatchOutcome
-            do {
-                outcome = try deviceWatch.watch(
-                    deviceID: current.deviceID,
-                    serviceGeneration: serviceGeneration,
-                    handler: { [weak self] event in
-                        self?.enqueueBackendEvent(event)
-                    },
-                    shouldAdopt: { [weak self] in
-                        guard let self else { return false }
-                        return self.machineLock.withLock { m in
-                            guard !m.isTornDown,
-                                  m.wanted,
-                                  m.serviceGeneration == serviceGeneration,
-                                  m.latestCommandToken == expectedToken else {
-                                return false
-                            }
-                            switch m.phase {
-                            case .deviceMissing(let t), .failed(let t, _), .starting(let t):
-                                return t == expectedToken
-                            case .stopped, .running:
-                                return false
-                            }
-                        }
-                    }
-                )
-            } catch {
-                deviceWatch.clear()
-                let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-                if let refreshed,
-                   refreshed.deviceID != current.deviceID,
-                   Self.isValidCapabilities(refreshed) {
-                    candidate = refreshed
-                    continue
-                }
-                if refreshed == nil || refreshed?.isAlive == false {
-                    machineLock.withLock { m in
-                        guard !m.isTornDown, m.wanted, m.latestCommandToken == expectedToken else { return }
-                        m.lastKnownDeviceDescriptor = refreshed
-                    }
-                } else {
-                    failAttemptOnControlQueue(
-                        token: expectedToken,
-                        state: .failed(String(describing: error)),
-                        descriptor: refreshed,
-                        checkImmediateReturn: false
-                    )
-                }
+            if !isCurrent {
+                // R3: Stale open worker result is ONLY cleaned up, NEVER adopted!
+                outcome.cleanupResources()
+                releaseOpenWorkerSlotLocked(attemptID: attemptID)
+                completion.fire()
+                syncDrainTimerOnControlQueue()
                 return
             }
 
             switch outcome {
-            case .superseded:
-                return
-            case .watching(let alive):
-                if alive {
-                    machineLock.withLock { m in
-                        guard !m.isTornDown,
-                              m.wanted,
-                              m.latestCommandToken == expectedToken,
-                              m.serviceGeneration == serviceGeneration else {
-                            return
-                        }
-                        switch m.phase {
-                        case .deviceMissing(let t), .failed(let t, _):
-                            guard t == expectedToken else { return }
-                            m.lastKnownDeviceDescriptor = current
-                            enqueueDeviceReturnedLocked(machine: &m)
-                        case .stopped, .starting, .running:
-                            break
-                        }
-                    }
-                    return
-                } else {
-                    // Device died right before or during listener installation.
-                    deviceWatch.clearIfWatching(current.deviceID)
-                    let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-                    if let refreshed,
-                       refreshed.deviceID != current.deviceID,
-                       Self.isValidCapabilities(refreshed) {
-                        candidate = refreshed
-                        continue
-                    }
-                    machineLock.withLock { m in
-                        guard !m.isTornDown, m.wanted, m.latestCommandToken == expectedToken else { return }
-                        m.lastKnownDeviceDescriptor = refreshed
-                    }
-                    return
+            case .cancelled:
+                releaseOpenWorkerSlotLocked(attemptID: attemptID)
+                completion.fire()
+                controller.confirmedDiscovery = nil
+                controller.confirmedLiveness = nil
+                syncDrainTimerOnControlQueue()
+
+            case .needsRebuild:
+                releaseOpenWorkerSlotLocked(attemptID: attemptID)
+                completion.fire()
+                bumpAttemptOnControlQueue()
+                controller.confirmedDiscovery = nil
+                controller.confirmedLiveness = nil
+                syncDrainTimerOnControlQueue()
+
+            case .postStartDeviceLost(let liveDescriptor):
+                releaseOpenWorkerSlotLocked(attemptID: attemptID)
+                completion.fire()
+                if liveDescriptor?.deviceID != deviceID || liveDescriptor?.isAlive != false {
+                    deviceWatch.clearInstalled()
                 }
+                controller.confirmedLiveness = nil
+                controller.postStartLostDeviceID = deviceID
+                controller.confirmedDiscovery = ConfirmedDiscovery(
+                    serviceGeneration: serviceGeneration,
+                    eventGeneration: eventGeneration,
+                    descriptor: liveDescriptor
+                )
+                syncDrainTimerOnControlQueue()
+
+            case .unboundFailure(let reason):
+                releaseOpenWorkerSlotLocked(attemptID: attemptID)
+                completion.fire()
+                deviceWatch.clearInstalled()
+                controller.confirmedLiveness = nil
+                controller.pendingFailureCheck = PendingFailureCheck(
+                    deviceID: deviceID,
+                    reason: reason,
+                    alwaysFail: true
+                )
+                syncDrainTimerOnControlQueue()
+
+            case .backendError(let error):
+                releaseOpenWorkerSlotLocked(attemptID: attemptID)
+                completion.fire()
+                controller.pendingFailureCheck = PendingFailureCheck(
+                    deviceID: deviceID,
+                    reason: String(describing: error),
+                    alwaysFail: false
+                )
+                controller.confirmedDiscovery = nil
+                controller.confirmedLiveness = nil
+                syncDrainTimerOnControlQueue()
+
+            case .readyToCommit(let unitResource, let descriptor):
+                commitOpenedUnitOnControlQueue(
+                    attemptID: attemptID,
+                    token: token,
+                    serviceGeneration: serviceGeneration,
+                    expectedEventGeneration: eventGeneration,
+                    isRebuild: isRebuild,
+                    unitResource: unitResource,
+                    descriptor: descriptor,
+                    completion: completion
+                )
             }
         }
     }
 
-    private func checkAttemptActiveForOpenQueue(_ attemptID: UInt64) -> Bool {
+    private func releaseOpenWorkerSlotLocked(attemptID: UInt64) {
         machineLock.withLock { m in
-            guard !m.isTornDown, let attempt = m.activeAttempt, attempt.id == attemptID else {
+            if m.runningOpenWorkerAttemptID == attemptID {
+                m.runningOpenWorkerAttemptID = nil
+            }
+            if m.permittedOpenAttemptID == attemptID {
+                m.permittedOpenAttemptID = nil
+            }
+        }
+    }
+
+    // MARK: - The ONE Idempotent Level-Triggered Reconcile Function (R2 + R3 + R4)
+
+    /// Decides the next step solely from `(wanted, phase, serviceGeneration, eventGeneration,
+    /// latest confirmed observations, installed/in-flight resources)`.
+    /// Returns `true` if state transitioned synchronously and `reconcileOnControlQueue` should
+    /// run again after draining any newly queued items.
+    private func reconcileOnControlQueue() -> Bool {
+        struct Snapshot {
+            let isTornDown: Bool
+            let hasPendingItems: Bool
+            let hasPendingWorkerResults: Bool
+            let wanted: Bool
+            let latestToken: UInt64?
+            let phase: Phase
+            let eventGeneration: UInt64
+            let pendingRunningConfirmationToken: UInt64?
+        }
+
+        let snap: Snapshot = machineLock.withLock { m in
+            Snapshot(
+                isTornDown: m.isTornDown,
+                hasPendingItems: !m.pendingItems.isEmpty,
+                hasPendingWorkerResults: !m.pendingWorkerResults.isEmpty,
+                wanted: m.wanted,
+                latestToken: m.latestCommandToken,
+                phase: m.phase,
+                eventGeneration: m.eventGeneration,
+                pendingRunningConfirmationToken: m.pendingRunningConfirmationToken
+            )
+        }
+
+        if snap.isTornDown {
+            return false
+        }
+        // R2: Process any queued event/command/result before deciding or publishing.
+        if snap.hasPendingItems || snap.hasPendingWorkerResults {
+            return true
+        }
+
+        // 1. Not wanted (`.stopped`): ensure all watches, listeners, and drain timer are settled.
+        guard snap.wanted, let currentToken = snap.latestToken else {
+            machineLock.withLock { $0.hasPendingOpen = false }
+            deviceWatch.clearInstalled()
+            removeSystemListenersOnControlQueue()
+            syncDrainTimerOnControlQueue()
+            return false
+        }
+
+        let serviceGen = controller.serviceGeneration
+        let eventGen = snap.eventGeneration
+
+        // 2. Ensure system HAL listeners are installed for the current service generation.
+        if systemListenersInstalledGeneration != serviceGen {
+            do {
+                try ensureSystemListenersOnControlQueue(for: serviceGen)
+            } catch {
+                controller.needsMissingAfterServiceRestart = false
+                controller.chosenDeviceID = nil
+                controller.isRebuildStarting = false
+                deviceWatch.clearInstalled()
+                let isDetachingLoss: Bool
+                if case .detachingRunningLoss = snap.phase { isDetachingLoss = true } else { isDetachingLoss = false }
+                let published = publishTerminalFailureOrMissingLocked(
+                    expectedToken: currentToken,
+                    expectedServiceGen: serviceGen,
+                    expectedEventGen: eventGen,
+                    newState: .failed(String(describing: error)),
+                    allowTokenUpdateFromDetaching: isDetachingLoss
+                )
+                syncDrainTimerOnControlQueue()
+                return !published
+            }
+        }
+
+        // 3. Complete any detached running-loss or post-service-restart `.deviceMissing` publication (R4).
+        let shouldPublishRestartOrDetachedMissing: Bool = {
+            switch snap.phase {
+            case .detachingRunningLoss(_, let willStopPending):
+                return !willStopPending
+            case .starting:
+                return controller.needsMissingAfterServiceRestart
+            case .stopped, .running, .deviceMissing, .failed:
                 return false
             }
-            return m.eventGeneration == attempt.eventGeneration
-                && m.wanted
-                && m.latestCommandToken == attempt.token
+        }()
+
+        if shouldPublishRestartOrDetachedMissing {
+            let isDetachingLoss: Bool
+            if case .detachingRunningLoss = snap.phase { isDetachingLoss = true } else { isDetachingLoss = false }
+            let wdFail = isDetachingLoss ? controller.detachedWatchdogFailure : nil
+            let newState: OutputState = wdFail.map { .failed($0.reason) } ?? .deviceMissing
+            let published = publishTerminalFailureOrMissingLocked(
+                expectedToken: currentToken,
+                expectedServiceGen: serviceGen,
+                expectedEventGen: eventGen,
+                newState: newState,
+                allowTokenUpdateFromDetaching: isDetachingLoss
+            )
+            if published {
+                controller.needsMissingAfterServiceRestart = false
+                controller.detachedWatchdogFailure = nil
+                controller.clearSessionTracking()
+                controller.postStartLostDeviceID = nil
+                controller.pendingFailureCheck = nil
+                if let wdFail {
+                    controller.failedDescriptor = FailedDescriptorRecord(
+                        serviceGeneration: serviceGen,
+                        deviceID: wdFail.deviceID
+                    )
+                    syncDrainTimerOnControlQueue()
+                    return false
+                }
+                syncDrainTimerOnControlQueue()
+            }
+            // Re-run immediately so `.deviceMissing` can discover/watch any live replacement.
+            return true
+        }
+
+        // 4. Phase-specific level-triggered reconciliation.
+        switch snap.phase {
+        case .stopped, .detachingRunningLoss:
+            return false
+
+        case .running(let active):
+            return reconcileRunningOnControlQueue(
+                active: active,
+                currentToken: currentToken,
+                serviceGen: serviceGen,
+                eventGen: eventGen,
+                pendingConfirmToken: snap.pendingRunningConfirmationToken
+            )
+
+        case .starting(let phaseToken):
+            guard phaseToken == currentToken else { return true }
+            return reconcileStartingOnControlQueue(
+                token: phaseToken,
+                serviceGen: serviceGen,
+                eventGen: eventGen
+            )
+
+        case .deviceMissing(let phaseToken):
+            guard phaseToken == currentToken else { return true }
+            return reconcileUnavailableOnControlQueue(
+                token: phaseToken,
+                serviceGen: serviceGen,
+                eventGen: eventGen
+            )
+
+        case .failed(let phaseToken, _):
+            guard phaseToken == currentToken else { return true }
+            return reconcileUnavailableOnControlQueue(
+                token: phaseToken,
+                serviceGen: serviceGen,
+                eventGen: eventGen
+            )
         }
     }
 
-    private func dispatchAttemptOnOpenQueue(
-        attemptID: UInt64,
-        onWorkerEnd: (@Sendable (UInt64) -> Void)?
+    private func reconcileRunningOnControlQueue(
+        active: ActiveDevice,
+        currentToken: UInt64,
+        serviceGen: UInt64,
+        eventGen: UInt64,
+        pendingConfirmToken: UInt64?
+    ) -> Bool {
+        machineLock.withLock { $0.hasPendingOpen = false }
+
+        // Require a confirmed discovery under the current `(serviceGen, eventGen)`.
+        guard let discovery = controller.confirmedDiscovery,
+              discovery.serviceGeneration == serviceGen,
+              discovery.eventGeneration == eventGen else {
+            ensureFindInFlightOnControlQueue(
+                token: currentToken,
+                serviceGen: serviceGen,
+                eventGen: eventGen
+            )
+            return false
+        }
+
+        // If a `deviceIsAliveChanged` targeted the active device, also confirm its liveness read.
+        if controller.needsAliveCheckDeviceID == active.descriptor.deviceID,
+           let regID = deviceWatch.watchedRegistrationID,
+           deviceWatch.watchedDeviceID == active.descriptor.deviceID {
+            let target = WatchTarget(deviceID: active.descriptor.deviceID, serviceGeneration: serviceGen)
+            guard let liveness = controller.confirmedLiveness,
+                  liveness.serviceGeneration == serviceGen,
+                  liveness.eventGeneration == eventGen,
+                  liveness.registrationID == regID,
+                  liveness.deviceID == active.descriptor.deviceID else {
+                ensureAliveReadInFlightOnControlQueue(
+                    token: currentToken,
+                    target: target,
+                    registrationID: regID,
+                    eventGen: eventGen
+                )
+                return false
+            }
+            if !liveness.alive {
+                controller.confirmedDiscovery = nil
+                detachRunningUnitForLossOnControlQueue(
+                    active: active,
+                    expectedEventGen: eventGen,
+                    retainWatch: true
+                )
+                return true
+            }
+        }
+
+        // Evaluate confirmed discovery against the running unit.
+        guard let desc = discovery.descriptor, Self.isValidCapabilities(desc) else {
+            let retainDeadWatch = (discovery.descriptor?.deviceID == active.descriptor.deviceID
+                && discovery.descriptor?.isAlive == false)
+            detachRunningUnitForLossOnControlQueue(
+                active: active,
+                expectedEventGen: eventGen,
+                retainWatch: retainDeadWatch
+            )
+            return true
+        }
+
+        if desc.deviceID != active.descriptor.deviceID
+            || desc.sampleRate != active.descriptor.sampleRate
+            || desc.bufferFrameSize != active.descriptor.bufferFrameSize {
+            // Live rebuild required: invoke deterministic pre-rebuild hook, then atomically verify
+            // no newer event arrived before detaching `.running` into `.starting`.
+            let beforeHook = machineLock.withLock { $0.testingBeforeBeginRebuildHook }
+            beforeHook?()
+
+            enum RebuildDetach {
+                case detached(token: UInt64)
+                case retry
+                case ignore
+            }
+
+            let detachDecision: RebuildDetach = machineLock.withLock { m in
+                guard !m.isTornDown, m.wanted, let latestToken = m.latestCommandToken else {
+                    return .ignore
+                }
+                guard case .running(let cur) = m.phase, cur.attemptID == active.attemptID else {
+                    return .ignore
+                }
+                guard m.eventGeneration == eventGen, m.pendingItems.isEmpty else {
+                    return .retry
+                }
+                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
+                m.phase = .starting(token: latestToken)
+                m.pendingRunningConfirmationToken = nil
+                m.metadata.clearDevice()
+                m.timing = Self.drainTiming
+                publishStateLocked(token: latestToken, state: .starting, state: &m)
+                return .detached(token: latestToken)
+            }
+
+            switch detachDecision {
+            case .ignore:
+                return false
+            case .retry:
+                return true
+            case .detached:
+                stopWatchdogOnControlQueue()
+                active.unitResource.dispose()
+                if desc.deviceID != active.descriptor.deviceID {
+                    deviceWatch.clearInstalled()
+                    controller.confirmedLiveness = nil
+                }
+                emitStreamEvent(.willStop)
+                syncDrainTimerOnControlQueue()
+
+                bumpAttemptOnControlQueue()
+                controller.isRebuildStarting = true
+                controller.chosenDeviceID = desc.deviceID
+                controller.needsAliveCheckDeviceID = nil
+                // Preserve confirmedDiscovery for the same (serviceGen, eventGen) so rebuild
+                // proceeds directly to watch/open unless a newer event arrived during `.willStop`.
+                return true
+            }
+        }
+
+        // Device survived unchanged: clear alive-check flag and confirm any deferred running token.
+        controller.needsAliveCheckDeviceID = nil
+        let confirmedOrClean: Bool = machineLock.withLock { m in
+            guard !m.isTornDown, m.wanted else { return true }
+            guard m.eventGeneration == eventGen, m.pendingItems.isEmpty else {
+                return false
+            }
+            if case .running(var cur) = m.phase, cur.attemptID == active.attemptID {
+                cur.eventGeneration = eventGen
+                m.phase = .running(cur)
+                if let confirmToken = m.pendingRunningConfirmationToken,
+                   m.latestCommandToken == confirmToken,
+                   cur.token == confirmToken {
+                    m.pendingRunningConfirmationToken = nil
+                    publishStateLocked(token: confirmToken, state: .running, state: &m)
+                }
+            } else if pendingConfirmToken != nil {
+                return false
+            }
+            return true
+        }
+        return !confirmedOrClean
+    }
+
+    @discardableResult
+    private func detachRunningUnitForLossOnControlQueue(
+        active: ActiveDevice,
+        expectedEventGen: UInt64,
+        retainWatch: Bool,
+        watchdogFailureReason: String? = nil,
+        watchdogExpectedCallbackCount: UInt64? = nil
+    ) -> Bool {
+        enum DetachDecision {
+            case detached
+            case skipped
+            case watchdogProgressResumed(UInt64)
+        }
+
+        let decision: DetachDecision = machineLock.withLock { m in
+            guard !m.isTornDown,
+                  m.wanted,
+                  let currentToken = m.latestCommandToken,
+                  case .running(let cur) = m.phase,
+                  cur.attemptID == active.attemptID else {
+                return .skipped
+            }
+            guard m.eventGeneration == expectedEventGen, m.pendingItems.isEmpty else {
+                return .skipped
+            }
+            if let expectedCount = watchdogExpectedCallbackCount {
+                let latestCount = readWatchdogCallbackCount()
+                if latestCount != expectedCount {
+                    return .watchdogProgressResumed(latestCount)
+                }
+            }
+            mic_output_rt_set_render_enabled(rtStateBox.raw, false)
+            m.phase = .detachingRunningLoss(token: currentToken, willStopPending: true)
+            m.pendingRunningConfirmationToken = (m.lastNotifiedToken == currentToken) ? nil : currentToken
+            m.metadata.clearDevice()
+            m.timing = Self.drainTiming
+            return .detached
+        }
+        switch decision {
+        case .skipped:
+            return false
+        case .watchdogProgressResumed(let latestCount):
+            watchdogLastCallbackCount = latestCount
+            watchdogLastProgressNs = watchdogNowNs()
+            return false
+        case .detached:
+            break
+        }
+
+        stopWatchdogOnControlQueue()
+        controller.needsAliveCheckDeviceID = nil
+        if let watchdogFailureReason {
+            controller.detachedWatchdogFailure = (active.descriptor.deviceID, watchdogFailureReason)
+        }
+        active.unitResource.dispose()
+        if !retainWatch {
+            deviceWatch.clearInstalled()
+            controller.confirmedLiveness = nil
+        }
+        emitStreamEvent(.willStop)
+        clearDetachingWillStopPendingOnControlQueue()
+        syncDrainTimerOnControlQueue()
+        return true
+    }
+
+    private func reconcileStartingOnControlQueue(
+        token: UInt64,
+        serviceGen: UInt64,
+        eventGen: UInt64
+    ) -> Bool {
+        syncDrainTimerOnControlQueue()
+
+        // Step A: If post-start revalidation already proved `postStartLostDeviceID` died/changed,
+        // publish `.deviceMissing` from reconcile now (R4) and continue into `.deviceMissing`.
+        if controller.postStartLostDeviceID != nil {
+            machineLock.withLock { $0.hasPendingOpen = false }
+            let published = publishTerminalFailureOrMissingLocked(
+                expectedToken: token,
+                expectedServiceGen: serviceGen,
+                expectedEventGen: eventGen,
+                newState: .deviceMissing,
+                allowTokenUpdateFromDetaching: false
+            )
+            if published {
+                controller.postStartLostDeviceID = nil
+                controller.clearSessionTracking()
+            }
+            return true
+        }
+
+        // Step B: Require a confirmed discovery under the current `(serviceGen, eventGen)`.
+        guard let discovery = controller.confirmedDiscovery,
+              discovery.serviceGeneration == serviceGen,
+              discovery.eventGeneration == eventGen else {
+            ensureFindInFlightOnControlQueue(
+                token: token,
+                serviceGen: serviceGen,
+                eventGen: eventGen
+            )
+            return false
+        }
+
+        // Step C: Resolve any pending backend failure (listener install, binding mismatch, or open/start error).
+        if let pendingFailure = controller.pendingFailureCheck {
+            machineLock.withLock { $0.hasPendingOpen = false }
+            let stillSameAliveDevice: Bool = {
+                if pendingFailure.alwaysFail { return true }
+                guard let desc = discovery.descriptor else { return false }
+                return desc.isAlive && desc.deviceID == pendingFailure.deviceID
+            }()
+            if stillSameAliveDevice {
+                deviceWatch.clearInstalled()
+                controller.confirmedLiveness = nil
+                let published = publishTerminalFailureOrMissingLocked(
+                    expectedToken: token,
+                    expectedServiceGen: serviceGen,
+                    expectedEventGen: eventGen,
+                    newState: .failed(pendingFailure.reason),
+                    allowTokenUpdateFromDetaching: false
+                )
+                if published {
+                    controller.pendingFailureCheck = nil
+                    controller.clearSessionTracking()
+                    controller.failedDescriptor = FailedDescriptorRecord(
+                        serviceGeneration: serviceGen,
+                        deviceID: pendingFailure.deviceID
+                    )
+                    return false
+                }
+                return true
+            } else {
+                let retainDeadWatch = (discovery.descriptor?.deviceID == pendingFailure.deviceID
+                    && discovery.descriptor?.isAlive == false
+                    && deviceWatch.currentTarget == WatchTarget(deviceID: pendingFailure.deviceID, serviceGeneration: serviceGen))
+                if !retainDeadWatch {
+                    deviceWatch.clearInstalled()
+                    controller.confirmedLiveness = nil
+                }
+                let published = publishTerminalFailureOrMissingLocked(
+                    expectedToken: token,
+                    expectedServiceGen: serviceGen,
+                    expectedEventGen: eventGen,
+                    newState: .deviceMissing,
+                    allowTokenUpdateFromDetaching: false
+                )
+                if published {
+                    controller.pendingFailureCheck = nil
+                    controller.clearSessionTracking()
+                }
+                return true
+            }
+        }
+
+        // Step D: Evaluate discovery for absence, death, or replacement of an already-chosen device.
+        guard let desc = discovery.descriptor, desc.isAlive else {
+            machineLock.withLock { $0.hasPendingOpen = false }
+            let deadTarget = discovery.descriptor.map { WatchTarget(deviceID: $0.deviceID, serviceGeneration: serviceGen) }
+            if deadTarget == nil || deviceWatch.currentTarget != deadTarget {
+                deviceWatch.clearInstalled()
+                controller.confirmedLiveness = nil
+            }
+            let published = publishTerminalFailureOrMissingLocked(
+                expectedToken: token,
+                expectedServiceGen: serviceGen,
+                expectedEventGen: eventGen,
+                newState: .deviceMissing,
+                allowTokenUpdateFromDetaching: false
+            )
+            if published {
+                controller.clearSessionTracking()
+            }
+            return !published || (deadTarget != nil)
+        }
+
+        if let chosen = controller.chosenDeviceID, desc.deviceID != chosen {
+            // The device chosen for this starting episode was replaced by a different deviceID:
+            // publish `.deviceMissing` (R4) and re-run reconcile so `.deviceMissing` watches and
+            // reports the replacement via `onDeviceReturned`.
+            machineLock.withLock { $0.hasPendingOpen = false }
+            deviceWatch.clearInstalled()
+            controller.confirmedLiveness = nil
+            let published = publishTerminalFailureOrMissingLocked(
+                expectedToken: token,
+                expectedServiceGen: serviceGen,
+                expectedEventGen: eventGen,
+                newState: .deviceMissing,
+                allowTokenUpdateFromDetaching: false
+            )
+            if published {
+                controller.clearSessionTracking()
+            }
+            return true
+        }
+
+        controller.chosenDeviceID = desc.deviceID
+        let target = WatchTarget(deviceID: desc.deviceID, serviceGeneration: serviceGen)
+
+        // Step E: Ensure `target` is watched (R3: at most one install per target in flight).
+        if deviceWatch.currentTarget != target {
+            if deviceWatch.installed != nil {
+                deviceWatch.clearInstalled()
+                controller.confirmedLiveness = nil
+                controller.inFlightAliveRead = nil
+            }
+            if deviceWatch.hasInFlightInstall(for: target) {
+                // R3: Defer until the in-flight install for this exact target finishes/cleans up.
+                machineLock.withLock { $0.testingOnDeferredWatchInstallCollision }?(target.deviceID, target.serviceGeneration)
+                return false
+            }
+            launchWatchInstallOnProbeQueue(
+                token: token,
+                target: target,
+                eventGen: eventGen
+            )
+            return false
+        }
+
+        // Step F: Require confirmed post-install liveness read on the installed registration.
+        guard let regID = deviceWatch.watchedRegistrationID else { return true }
+        let livenessMatches = controller.confirmedLiveness.map { liv in
+            liv.serviceGeneration == serviceGen
+                && liv.eventGeneration == eventGen
+                && liv.registrationID == regID
+                && liv.deviceID == desc.deviceID
+        } ?? false
+
+        if !livenessMatches {
+            ensureAliveReadInFlightOnControlQueue(
+                token: token,
+                target: target,
+                registrationID: regID,
+                eventGen: eventGen
+            )
+            return false
+        }
+
+        if controller.confirmedLiveness?.alive == false {
+            machineLock.withLock { $0.hasPendingOpen = false }
+            controller.needsAliveCheckDeviceID = nil
+            let published = publishTerminalFailureOrMissingLocked(
+                expectedToken: token,
+                expectedServiceGen: serviceGen,
+                expectedEventGen: eventGen,
+                newState: .deviceMissing,
+                allowTokenUpdateFromDetaching: false
+            )
+            if published {
+                controller.clearSessionTracking()
+                // Re-discover once in `.deviceMissing`: absent clears the watch, dead retains it, replacement moves it.
+                controller.confirmedDiscovery = nil
+            }
+            return true
+        }
+
+        controller.needsAliveCheckDeviceID = nil
+
+        // Step G: Open & start the unit serially on `openQueue` (max 1 open worker at a time).
+        if let openInFlight = controller.inFlightOpen {
+            if openInFlight.attemptID == controller.currentAttemptID
+                && openInFlight.token == token
+                && openInFlight.serviceGeneration == serviceGen
+                && openInFlight.eventGeneration == eventGen
+                && openInFlight.descriptor.deviceID == desc.deviceID
+                && openInFlight.descriptor.sampleRate == desc.sampleRate
+                && openInFlight.descriptor.bufferFrameSize == desc.bufferFrameSize {
+                // Current open attempt for this exact descriptor is already running.
+                return false
+            }
+            // Stale open worker still occupies `openQueue`; wait for it to exit while `deviceWatch`
+            // continuously monitors `target`.
+            machineLock.withLock { m in
+                m.permittedOpenAttemptID = nil
+                m.hasPendingOpen = true
+            }
+            return false
+        }
+
+        launchOpenWorkerOnOpenQueue(
+            attemptID: controller.currentAttemptID,
+            token: token,
+            serviceGen: serviceGen,
+            eventGen: eventGen,
+            descriptor: desc,
+            isRebuild: controller.isRebuildStarting
+        )
+        return false
+    }
+
+    private func reconcileUnavailableOnControlQueue(
+        token: UInt64,
+        serviceGen: UInt64,
+        eventGen: UInt64
+    ) -> Bool {
+        machineLock.withLock { $0.hasPendingOpen = false }
+        syncDrainTimerOnControlQueue()
+
+        // Step A: Require a confirmed discovery under the current `(serviceGen, eventGen)`.
+        guard let discovery = controller.confirmedDiscovery,
+              discovery.serviceGeneration == serviceGen,
+              discovery.eventGeneration == eventGen else {
+            ensureFindInFlightOnControlQueue(
+                token: token,
+                serviceGen: serviceGen,
+                eventGen: eventGen
+            )
+            return false
+        }
+
+        // Step B: If a watch-install error occurred while watching a returning candidate,
+        // inspect the refreshed discovery to decide whether the device died or failed permanently.
+        if let pendingFailure = controller.pendingFailureCheck {
+            controller.pendingFailureCheck = nil
+            if let desc = discovery.descriptor, desc.deviceID == pendingFailure.deviceID {
+                if desc.isAlive {
+                    deviceWatch.clearInstalled()
+                    controller.confirmedLiveness = nil
+                    let published = publishTerminalFailureOrMissingLocked(
+                        expectedToken: token,
+                        expectedServiceGen: serviceGen,
+                        expectedEventGen: eventGen,
+                        newState: .failed(pendingFailure.reason),
+                        allowTokenUpdateFromDetaching: false
+                    )
+                    if published {
+                        controller.failedDescriptor = FailedDescriptorRecord(
+                            serviceGeneration: serviceGen,
+                            deviceID: desc.deviceID
+                        )
+                        return false
+                    }
+                    return true
+                }
+                controller.lastDeadLivenessCheck = DeadLivenessRecord(
+                    serviceGeneration: serviceGen,
+                    eventGeneration: eventGen,
+                    deviceID: desc.deviceID
+                )
+            }
+        }
+
+        // Step C: Distinguish absence / invalid-live capabilities (clear watch) from enumerated dead matching device (keep/install liveness watch).
+        guard let desc = discovery.descriptor, !desc.isAlive || Self.isValidCapabilities(desc) else {
+            controller.reportedReturn = nil
+            controller.failedDescriptor = nil
+            controller.needsAliveCheckDeviceID = nil
+            deviceWatch.clearInstalled()
+            controller.confirmedLiveness = nil
+            return false
+        }
+
+        if desc.isAlive {
+            if let failed = controller.failedDescriptor,
+               failed.serviceGeneration == serviceGen,
+               failed.deviceID == desc.deviceID {
+                deviceWatch.clearInstalled()
+                controller.confirmedLiveness = nil
+                return false
+            }
+        } else {
+            controller.reportedReturn = nil
+            controller.failedDescriptor = nil
+            controller.needsAliveCheckDeviceID = nil
+        }
+
+        let target = WatchTarget(deviceID: desc.deviceID, serviceGeneration: serviceGen)
+
+        // Bounded guard against pathological find=alive/isDeviceAlive=false or dead-device watch-install errors
+        // within the same `(serviceGen, eventGen, deviceID)`.
+        if let deadCheck = controller.lastDeadLivenessCheck,
+           deadCheck.serviceGeneration == serviceGen,
+           deadCheck.eventGeneration == eventGen,
+           deadCheck.deviceID == desc.deviceID,
+           desc.isAlive || deviceWatch.currentTarget != target {
+            if deviceWatch.currentTarget != target {
+                deviceWatch.clearInstalled()
+                controller.confirmedLiveness = nil
+            }
+            return false
+        }
+
+        // Step D: Ensure `target` is watched (live candidate OR enumerated dead device awaiting alive-only return).
+        if deviceWatch.currentTarget != target {
+            if deviceWatch.installed != nil {
+                deviceWatch.clearInstalled()
+                controller.confirmedLiveness = nil
+                controller.inFlightAliveRead = nil
+            }
+            if deviceWatch.hasInFlightInstall(for: target) {
+                machineLock.withLock { $0.testingOnDeferredWatchInstallCollision }?(target.deviceID, target.serviceGeneration)
+                return false
+            }
+            launchWatchInstallOnProbeQueue(
+                token: token,
+                target: target,
+                eventGen: eventGen
+            )
+            return false
+        }
+
+        // Step E: Require a confirmed post-install liveness read under the current `(serviceGen, eventGen)`.
+        guard let regID = deviceWatch.watchedRegistrationID else { return true }
+        guard let liveness = controller.confirmedLiveness,
+              liveness.serviceGeneration == serviceGen,
+              liveness.eventGeneration == eventGen,
+              liveness.registrationID == regID,
+              liveness.deviceID == desc.deviceID else {
+            ensureAliveReadInFlightOnControlQueue(
+                token: token,
+                target: target,
+                registrationID: regID,
+                eventGen: eventGen
+            )
+            return false
+        }
+
+        if !liveness.alive {
+            // Enumerated dead device stays watched without opening or reporting.
+            // If `findDevice` had seen it alive, re-discover once so disappearance clears the watch or replacement moves it.
+            controller.reportedReturn = nil
+            controller.needsAliveCheckDeviceID = nil
+            guard desc.isAlive else { return false }
+            controller.lastDeadLivenessCheck = DeadLivenessRecord(
+                serviceGeneration: serviceGen,
+                eventGeneration: eventGen,
+                deviceID: desc.deviceID
+            )
+            controller.confirmedDiscovery = nil
+            return true
+        }
+
+        guard desc.isAlive else {
+            // Device woke up before/during dead-device watch install: re-discover live capabilities before reporting.
+            controller.confirmedDiscovery = nil
+            return true
+        }
+
+        controller.needsAliveCheckDeviceID = nil
+
+        // Step F: Publish `onDeviceReturned` ONLY from reconcile, ONLY from an observation
+        // confirmed under the current service generation with no queued events ahead of it, and
+        // record `reportedReturn` strictly AFTER publication succeeds (R2 + R4).
+        if let reported = controller.reportedReturn,
+           reported.serviceGeneration == serviceGen,
+           reported.descriptor.deviceID == desc.deviceID {
+            return false
+        }
+
+        let published: Bool = machineLock.withLock { m in
+            guard !m.isTornDown,
+                  m.wanted,
+                  m.latestCommandToken == token,
+                  m.pendingItems.isEmpty,
+                  m.eventGeneration == eventGen,
+                  m.serviceGeneration == serviceGen else {
+                return false
+            }
+            switch m.phase {
+            case .deviceMissing(let t), .failed(let t, _):
+                guard t == token else { return false }
+                enqueueDeviceReturnedLocked(token: token, serviceGeneration: serviceGen, state: &m)
+                return true
+            case .stopped, .starting, .running, .detachingRunningLoss:
+                return false
+            }
+        }
+
+        if published {
+            controller.reportedReturn = ReportedReturn(serviceGeneration: serviceGen, descriptor: desc)
+            return false
+        }
+        // A newer event or command arrived before publication; drain and reconcile fresh (R2).
+        return true
+    }
+
+    private func publishTerminalFailureOrMissingLocked(
+        expectedToken: UInt64,
+        expectedServiceGen: UInt64,
+        expectedEventGen: UInt64,
+        newState: OutputState,
+        allowTokenUpdateFromDetaching: Bool
+    ) -> Bool {
+        machineLock.withLock { $0.testingBeforeTerminalPublishLockHook }?()
+
+        return machineLock.withLock { m in
+            guard !m.isTornDown,
+                  m.wanted,
+                  let latest = m.latestCommandToken,
+                  m.pendingItems.isEmpty,
+                  m.eventGeneration == expectedEventGen,
+                  m.serviceGeneration == expectedServiceGen else {
+                return false
+            }
+            let publishToken: UInt64
+            if allowTokenUpdateFromDetaching {
+                guard case .detachingRunningLoss(let detachToken, let willStopPending) = m.phase,
+                      !willStopPending,
+                      detachToken == latest else {
+                    return false
+                }
+                publishToken = detachToken
+            } else {
+                guard latest == expectedToken else {
+                    return false
+                }
+                publishToken = expectedToken
+            }
+
+            m.pendingRunningConfirmationToken = nil
+            m.permittedOpenAttemptID = nil
+            m.hasPendingOpen = false
+            m.metadata.clearDevice()
+            m.timing = Self.drainTiming
+
+            switch newState {
+            case .deviceMissing:
+                m.phase = .deviceMissing(token: publishToken)
+            case .failed(let reason):
+                m.phase = .failed(token: publishToken, reason: reason)
+            default:
+                return false
+            }
+
+            publishStateLocked(token: publishToken, state: newState, state: &m)
+            return true
+        }
+    }
+
+    private func clearDetachingWillStopPendingOnControlQueue() {
+        machineLock.withLock { m in
+            if case .detachingRunningLoss(let t, true) = m.phase {
+                m.phase = .detachingRunningLoss(token: t, willStopPending: false)
+            }
+        }
+    }
+
+    // MARK: - Pure Workers (R1: return results carrying attempt/token/gen/deviceID; change nothing)
+
+    private func makeProbeCompletionSignalOnControlQueue() -> OnceSignal {
+        let (onBegin, onEnd): ((@Sendable () -> Void)?, (@Sendable () -> Void)?) = machineLock.withLock { m in
+            m.inFlightProbeTaskCount += 1
+            return (m.testingOnProbeTaskBegin, m.testingOnProbeTaskEnd)
+        }
+        onBegin?()
+        return OnceSignal { [weak self] in
+            if let self {
+                self.machineLock.withLock { m in
+                    m.inFlightProbeTaskCount = max(0, m.inFlightProbeTaskCount - 1)
+                }
+            }
+            onEnd?()
+        }
+    }
+
+    private func enqueueWorkerResult(_ result: WorkerResult) {
+        let accepted: Bool = machineLock.withLock { m in
+            guard !m.isTornDown else { return false }
+            m.pendingWorkerResults.append(result)
+            let dispatch = claimControlDrainLocked(&m)
+            if dispatch {
+                dispatchControlDrain()
+            }
+            return true
+        }
+        if !accepted {
+            result.cleanupAndComplete()
+        }
+    }
+
+    private func ensureFindInFlightOnControlQueue(
+        token: UInt64,
+        serviceGen: UInt64,
+        eventGen: UInt64
     ) {
+        let attemptID = controller.currentAttemptID
+        if let existing = controller.inFlightFind,
+           existing.attemptID == attemptID,
+           existing.token == token,
+           existing.serviceGeneration == serviceGen,
+           existing.eventGeneration == eventGen {
+            return
+        }
+
+        controller.inFlightFind = InFlightFind(
+            attemptID: attemptID,
+            token: token,
+            serviceGeneration: serviceGen,
+            eventGeneration: eventGen
+        )
+
         let backend = self.backend
-        let deviceWatch = self.deviceWatch
+        let requiredUID = Self.requiredDeviceUID
+        let completion = makeProbeCompletionSignalOnControlQueue()
+
+        probeQueue.async { [weak self] in
+            let descriptor = backend.findDevice(exactUID: requiredUID)
+            if let descriptor, descriptor.isAlive {
+                let preWatchHook = self?.machineLock.withLock { $0.testingBeforePreOpenWatchHook }
+                preWatchHook?(descriptor.deviceID)
+            }
+            let result = WorkerResult.found(
+                attemptID: attemptID,
+                token: token,
+                serviceGeneration: serviceGen,
+                eventGeneration: eventGen,
+                descriptor: descriptor,
+                completion: completion
+            )
+            guard let self else {
+                result.cleanupAndComplete()
+                return
+            }
+            self.enqueueWorkerResult(result)
+        }
+    }
+
+    private func launchWatchInstallOnProbeQueue(
+        token: UInt64,
+        target: WatchTarget,
+        eventGen: UInt64
+    ) {
+        let attemptID = controller.currentAttemptID
+        guard let forwardingEnabled = deviceWatch.beginInstall(attemptID: attemptID, target: target) else {
+            return
+        }
+
+        let backend = self.backend
+        let completion = makeProbeCompletionSignalOnControlQueue()
+
+        probeQueue.async { [weak self] in
+            let guardedHandler: @Sendable (BackendEvent) -> Void = { [weak self] event in
+                guard forwardingEnabled.withLock({ $0 }) else { return }
+                self?.enqueueBackendEvent(event, sourceServiceGeneration: target.serviceGeneration)
+            }
+
+            let installResult: Result<ListenerResource, Error>
+            do {
+                let registration = try backend.installDeviceListeners(
+                    deviceID: target.deviceID,
+                    serviceGeneration: target.serviceGeneration,
+                    handler: guardedHandler
+                )
+                let resource = ListenerResource(
+                    target: target,
+                    registration: registration,
+                    backend: backend,
+                    forwardingEnabled: forwardingEnabled
+                )
+                installResult = .success(resource)
+            } catch {
+                forwardingEnabled.withLock { $0 = false }
+                installResult = .failure(error)
+            }
+
+            let result = WorkerResult.watchInstalled(
+                attemptID: attemptID,
+                token: token,
+                serviceGeneration: target.serviceGeneration,
+                deviceID: target.deviceID,
+                eventGeneration: eventGen,
+                result: installResult,
+                completion: completion
+            )
+            guard let self else {
+                result.cleanupAndComplete()
+                return
+            }
+            self.enqueueWorkerResult(result)
+        }
+    }
+
+    private func ensureAliveReadInFlightOnControlQueue(
+        token: UInt64,
+        target: WatchTarget,
+        registrationID: UInt64,
+        eventGen: UInt64
+    ) {
+        let attemptID = controller.currentAttemptID
+        if let existing = controller.inFlightAliveRead,
+           existing.attemptID == attemptID,
+           existing.token == token,
+           existing.target == target,
+           existing.registrationID == registrationID,
+           existing.eventGeneration == eventGen {
+            return
+        }
+
+        controller.inFlightAliveRead = InFlightAliveRead(
+            attemptID: attemptID,
+            token: token,
+            target: target,
+            registrationID: registrationID,
+            eventGeneration: eventGen
+        )
+
+        let backend = self.backend
+        let completion = makeProbeCompletionSignalOnControlQueue()
+
+        probeQueue.async { [weak self] in
+            let alive = backend.isDeviceAlive(deviceID: target.deviceID)
+            let result = WorkerResult.livenessRead(
+                attemptID: attemptID,
+                token: token,
+                serviceGeneration: target.serviceGeneration,
+                deviceID: target.deviceID,
+                registrationID: registrationID,
+                eventGeneration: eventGen,
+                alive: alive,
+                completion: completion
+            )
+            guard let self else {
+                result.cleanupAndComplete()
+                return
+            }
+            self.enqueueWorkerResult(result)
+        }
+    }
+
+    private func launchOpenWorkerOnOpenQueue(
+        attemptID: UInt64,
+        token: UInt64,
+        serviceGen: UInt64,
+        eventGen: UInt64,
+        descriptor: AudioDeviceDescriptor,
+        isRebuild: Bool
+    ) {
+        let hooks: (
+            onBegin: (@Sendable (UInt64) -> Void)?,
+            onEnd: (@Sendable (UInt64) -> Void)?
+        )? = machineLock.withLock { m in
+            guard !m.isTornDown,
+                  m.wanted,
+                  m.latestCommandToken == token,
+                  m.eventGeneration == eventGen,
+                  m.serviceGeneration == serviceGen,
+                  m.runningOpenWorkerAttemptID == nil else {
+                return nil
+            }
+            m.runningOpenWorkerAttemptID = attemptID
+            m.hasPendingOpen = false
+            m.permittedOpenAttemptID = attemptID
+            return (m.testingOnWorkerBegin, m.testingOnWorkerEnd)
+        }
+
+        guard let hooks else { return }
+
+        controller.inFlightOpen = InFlightOpen(
+            attemptID: attemptID,
+            token: token,
+            serviceGeneration: serviceGen,
+            descriptor: descriptor,
+            eventGeneration: eventGen
+        )
+
+        hooks.onBegin?(attemptID)
+
+        let completion = OnceSignal {
+            hooks.onEnd?(attemptID)
+        }
+
+        let backend = self.backend
         let rtStateBox = self.rtStateBox
         let openQueue = self.openQueue
         let requiredUID = Self.requiredDeviceUID
@@ -1341,180 +2604,46 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         openQueue.async { [weak self] in
             openQueue.setSpecific(key: Self.workerAttemptKey.key, value: attemptID)
             defer { openQueue.setSpecific(key: Self.workerAttemptKey.key, value: nil) }
-            // Helper to check attempt liveness + event generation WITHOUT retaining self across blocking calls.
+
             let checkStillValid: @Sendable () -> Bool = { [weak self] in
                 guard let self else { return false }
-                return self.checkAttemptActiveForOpenQueue(attemptID)
-            }
-
-            let disposeOrphanCompletion: @Sendable (WorkerCompletion) -> Void = { completion in
-                if case .readyToCommit(let unit, _) = completion {
-                    mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                    unit.stopAndDispose()
-                    mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                }
-            }
-
-            let finishWorker: (WorkerCompletion) -> Void = { [weak self] completion in
-                guard let self else {
-                    disposeOrphanCompletion(completion)
-                    onWorkerEnd?(attemptID)
-                    return
-                }
-                self.controlQueue.async { [weak self] in
-                    guard let self else {
-                        // Retain `rtStateBox` (via `disposeOrphanCompletion`) until the started unit
-                        // is stopped and render-quiesced so C RT state can never be freed while
-                        // an IO render callback is still active.
-                        disposeOrphanCompletion(completion)
-                        onWorkerEnd?(attemptID)
-                        return
-                    }
-                    self.runOnControlQueueOwned {
-                        self.handleWorkerFinishedOnControlQueue(
-                            attemptID: attemptID,
-                            completion: completion,
-                            onWorkerEnd: onWorkerEnd
-                        )
-                    }
-                }
-            }
-
-            // Step 0: Check attempt and event generation before touching HAL discovery.
-            guard checkStillValid() else {
-                finishWorker(.eventInterrupted)
-                return
-            }
-
-            do {
-                guard let strongSelf = self else {
-                    finishWorker(.cancelled)
-                    return
-                }
-                let ok = strongSelf.machineLock.withLock { m -> Bool in
-                    guard !m.isTornDown, var attempt = m.activeAttempt, attempt.id == attemptID else {
+                return self.machineLock.withLock { m in
+                    guard !m.isTornDown,
+                          m.permittedOpenAttemptID == attemptID,
+                          m.eventGeneration == eventGen,
+                          m.serviceGeneration == serviceGen,
+                          m.wanted,
+                          m.latestCommandToken == token else {
                         return false
                     }
-                    guard m.eventGeneration == attempt.eventGeneration
-                        && m.wanted
-                        && m.latestCommandToken == attempt.token else {
-                        return false
-                    }
-                    attempt.stage = .opening
-                    m.activeAttempt = attempt
                     return true
                 }
-                if !ok {
-                    finishWorker(.eventInterrupted)
-                    return
-                }
             }
 
-            guard let descriptor = backend.findDevice(exactUID: requiredUID) else {
-                guard checkStillValid() else {
-                    finishWorker(.eventInterrupted)
-                    return
-                }
-                finishWorker(.deviceMissing(descriptor: nil, checkImmediateReturn: false))
-                return
-            }
-            guard descriptor.isAlive else {
-                guard checkStillValid() else {
-                    finishWorker(.eventInterrupted)
-                    return
-                }
-                finishWorker(.deviceMissing(descriptor: descriptor, checkImmediateReturn: false))
-                return
-            }
-
-            // Record the candidate descriptor on this attempt and capture its serviceGeneration + token.
-            let watchContext: (serviceGeneration: UInt64, token: UInt64)?
-            do {
-                guard let strongSelf = self else {
-                    finishWorker(.cancelled)
-                    return
-                }
-                watchContext = strongSelf.machineLock.withLock { m -> (UInt64, UInt64)? in
-                    guard !m.isTornDown, var attempt = m.activeAttempt, attempt.id == attemptID else {
-                        return nil
-                    }
-                    guard m.eventGeneration == attempt.eventGeneration
-                        && m.wanted
-                        && m.latestCommandToken == attempt.token else {
-                        return nil
-                    }
-                    attempt.descriptor = descriptor
-                    m.activeAttempt = attempt
-                    return (attempt.serviceGeneration, attempt.token)
-                }
-            }
-
-            guard let watchContext else {
-                finishWorker(.eventInterrupted)
-                return
-            }
-
-            // Watch the chosen device via `DeviceWatch` BEFORE `openUnit` and read
-            // liveness once immediately after installation. `self` is NOT strongly retained across
-            // `installDeviceListeners` or `isDeviceAlive`.
-            let watchOutcome: DeviceWatch.WatchOutcome
-            do {
-                watchOutcome = try deviceWatch.watch(
+            let deliverOutcome: (OpenWorkerOutcome) -> Void = { [weak self] outcome in
+                let result = WorkerResult.openFinished(
+                    attemptID: attemptID,
+                    token: token,
+                    serviceGeneration: serviceGen,
                     deviceID: descriptor.deviceID,
-                    serviceGeneration: watchContext.serviceGeneration,
-                    handler: { [weak self] event in
-                        self?.enqueueBackendEvent(event)
-                    },
-                    shouldAdopt: { [weak self] in
-                        guard let self else { return false }
-                        return self.machineLock.withLock { m in
-                            guard !m.isTornDown,
-                                  m.wanted,
-                                  m.serviceGeneration == watchContext.serviceGeneration,
-                                  case .starting(let phaseToken) = m.phase,
-                                  phaseToken == watchContext.token else {
-                                return false
-                            }
-                            return true
-                        }
-                    }
+                    eventGeneration: eventGen,
+                    isRebuild: isRebuild,
+                    outcome: outcome,
+                    completion: completion
                 )
-            } catch {
-                guard checkStillValid() else {
-                    finishWorker(.eventInterrupted)
+                guard let self else {
+                    result.cleanupAndComplete()
                     return
                 }
-                let refreshed = backend.findDevice(exactUID: requiredUID)
-                if refreshed == nil || refreshed?.isAlive == false || refreshed?.deviceID != descriptor.deviceID {
-                    let hasLiveReplacement = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                    finishWorker(.deviceMissing(descriptor: refreshed, checkImmediateReturn: hasLiveReplacement))
-                } else {
-                    finishWorker(.failed(reason: String(describing: error), descriptor: refreshed))
-                }
+                self.enqueueWorkerResult(result)
+            }
+
+            guard checkStillValid() else {
+                deliverOutcome(.cancelled)
                 return
             }
 
-            switch watchOutcome {
-            case .superseded:
-                finishWorker(.eventInterrupted)
-                return
-            case .watching(let aliveAfterListenerInstall):
-                guard checkStillValid() else {
-                    finishWorker(.eventInterrupted)
-                    return
-                }
-                guard aliveAfterListenerInstall else {
-                    let refreshed = backend.findDevice(exactUID: requiredUID)
-                    let hasLiveReplacement = refreshed.map {
-                        $0.deviceID != descriptor.deviceID && Self.isValidCapabilities($0)
-                    } ?? false
-                    finishWorker(.deviceMissing(descriptor: refreshed, checkImmediateReturn: hasLiveReplacement))
-                    return
-                }
-            }
-
-            // Step 1: Open the AUHAL unit (potentially blocking on TCC; `self` is NOT retained here!).
-            // Device listeners are ALREADY installed and watching `descriptor.deviceID`.
+            // Step 1: Open the AUHAL unit (potentially blocking on TCC; `self` is NOT retained).
             let unit: any OutputUnitHandle
             do {
                 let rawUnit = try backend.openUnit(
@@ -1530,94 +2659,59 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                 #endif
             } catch {
                 guard checkStillValid() else {
-                    finishWorker(.eventInterrupted)
+                    deliverOutcome(.cancelled)
                     return
                 }
-                let refreshed = backend.findDevice(exactUID: requiredUID)
-                if refreshed == nil || refreshed?.isAlive == false || refreshed?.deviceID != descriptor.deviceID {
-                    let hasLiveReplacement = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                    finishWorker(.deviceMissing(descriptor: refreshed, checkImmediateReturn: hasLiveReplacement))
-                } else {
-                    finishWorker(.failed(reason: String(describing: error), descriptor: refreshed))
-                }
+                deliverOutcome(.backendError(error))
                 return
             }
+
+            let unitResource = UnitResource(
+                unit: unit,
+                rtStateBox: rtStateBox
+            )
 
             // Step 2: Defense-in-depth read-back check; never start an unbound or mismatched unit.
             let verifiedBoundID = unit.readBoundDeviceID()
             guard checkStillValid() else {
-                unit.stopAndDispose()
-                finishWorker(.eventInterrupted)
+                unitResource.dispose()
+                deliverOutcome(.cancelled)
                 return
             }
             guard verifiedBoundID != AudioObjectID(kAudioObjectUnknown),
                   verifiedBoundID == descriptor.deviceID,
                   unit.deviceUID == requiredUID else {
-                unit.stopAndDispose()
+                unitResource.dispose()
                 let err = OutputBackendError.startRefusedUnbound(
                     expected: descriptor.deviceID,
                     actual: verifiedBoundID
                 )
-                finishWorker(.failed(reason: err.description, descriptor: descriptor))
+                deliverOutcome(.unboundFailure(reason: err.description))
                 return
             }
 
-            // Step 3: Pass the attempt-ID + event-generation validity
-            // predicate into `unit.start(beforeHardwareStart:)` so it runs AFTER the backend's
-            // synchronous binding and UID queries, immediately before AudioOutputUnitStart.
-            // Device rendering remains GATED OFF (`renderEnabled == false`) and drain keeps running
-            // while `unit.start()` executes (or blocks). `self` is NOT retained across `unit.start()`.
-            let beforeHardwareStart: @Sendable () -> Bool = { [weak self] in
-                guard let self else { return false }
-                return self.machineLock.withLock { m in
-                    guard !m.isTornDown,
-                          var attempt = m.activeAttempt,
-                          attempt.id == attemptID,
-                          m.eventGeneration == attempt.eventGeneration,
-                          m.wanted,
-                          m.latestCommandToken == attempt.token else {
-                        return false
-                    }
-                    attempt.stage = .starting
-                    m.activeAttempt = attempt
-                    return true
-                }
-            }
-
+            // Step 3: Start hardware with final attempt/eventGeneration check immediately before start.
             mic_output_rt_set_render_enabled(rtStateBox.raw, false)
             do {
-                try unit.start(beforeHardwareStart: beforeHardwareStart)
+                try unit.start(beforeHardwareStart: checkStillValid)
             } catch OutputBackendError.startCancelled {
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                finishWorker(.eventInterrupted)
+                unitResource.dispose()
+                deliverOutcome(.cancelled)
                 return
             } catch {
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
+                unitResource.dispose()
                 guard checkStillValid() else {
-                    finishWorker(.eventInterrupted)
+                    deliverOutcome(.cancelled)
                     return
                 }
-                let refreshed = backend.findDevice(exactUID: requiredUID)
-                if refreshed == nil || refreshed?.isAlive == false || refreshed?.deviceID != descriptor.deviceID {
-                    let hasLiveReplacement = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                    finishWorker(.deviceMissing(descriptor: refreshed, checkImmediateReturn: hasLiveReplacement))
-                } else {
-                    finishWorker(.failed(reason: String(describing: error), descriptor: refreshed))
-                }
+                deliverOutcome(.backendError(error))
                 return
             }
 
-            // Step 4: Post-start revalidation of attempt status, event generation, exact UID,
-            // exact deviceID, liveness, capabilities, and rate/buffer consistency BEFORE commit.
+            // Step 4: Post-start revalidation of bound ID, exact UID, liveness, capabilities, and format.
             guard checkStillValid() else {
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                finishWorker(.eventInterrupted)
+                unitResource.dispose()
+                deliverOutcome(.cancelled)
                 return
             }
 
@@ -1625,224 +2719,94 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             let liveDescriptor = backend.findDevice(exactUID: requiredUID)
 
             guard checkStillValid() else {
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                finishWorker(.eventInterrupted)
+                unitResource.dispose()
+                deliverOutcome(.cancelled)
+                return
+            }
+
+            guard let live = liveDescriptor,
+                  live.uid == requiredUID,
+                  live.deviceID == descriptor.deviceID,
+                  Self.isValidCapabilities(live) else {
+                unitResource.dispose()
+                deliverOutcome(.postStartDeviceLost(liveDescriptor: liveDescriptor))
                 return
             }
 
             let boundMatches = postStartBoundID != AudioObjectID(kAudioObjectUnknown)
                 && postStartBoundID == descriptor.deviceID
                 && unit.deviceUID == requiredUID
-
-            guard boundMatches,
-                  let live = liveDescriptor,
-                  live.uid == requiredUID,
-                  live.deviceID == descriptor.deviceID,
-                  Self.isValidCapabilities(live) else {
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                let hasLiveReplacement = liveDescriptor.map { Self.isValidCapabilities($0) } ?? false
-                finishWorker(.deviceMissing(descriptor: liveDescriptor, checkImmediateReturn: hasLiveReplacement))
+            guard boundMatches else {
+                unitResource.dispose()
+                let err = OutputBackendError.bindingVerificationFailed(
+                    expected: descriptor.deviceID,
+                    actual: postStartBoundID,
+                    uid: unit.deviceUID
+                )
+                deliverOutcome(.unboundFailure(reason: err.description))
                 return
             }
 
             if live.sampleRate != descriptor.sampleRate || live.bufferFrameSize != descriptor.bufferFrameSize {
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                finishWorker(.needsRebuild)
+                unitResource.dispose()
+                deliverOutcome(.needsRebuild)
                 return
             }
 
-            finishWorker(.readyToCommit(unit: unit, descriptor: descriptor))
+            deliverOutcome(.readyToCommit(unitResource: unitResource, descriptor: descriptor))
         }
     }
 
-    private func handleWorkerFinishedOnControlQueue(
-        attemptID: UInt64,
-        completion: WorkerCompletion,
-        onWorkerEnd: (@Sendable (UInt64) -> Void)?
-    ) {
-        // First drain any accepted commands or HAL events that arrived before this completion.
-        drainPendingItemsOnControlQueue()
+    // MARK: - Unit Commit & Abort (controlQueue)
 
-        enum FinishDecision {
-            case alreadyInvalidated
-            case generationOrTokenMismatch(attempt: Attempt)
-            case proceed(attempt: Attempt)
-        }
-
-        let decision: FinishDecision = machineLock.withLock { m in
-            guard !m.isTornDown, let attempt = m.activeAttempt, attempt.id == attemptID else {
-                if m.runningWorkerAttemptID == attemptID {
-                    m.runningWorkerAttemptID = nil
-                }
-                return .alreadyInvalidated
-            }
-
-            if m.eventGeneration != attempt.eventGeneration
-                || !m.wanted
-                || m.latestCommandToken != attempt.token {
-                if m.runningWorkerAttemptID == attemptID {
-                    m.runningWorkerAttemptID = nil
-                }
-                m.activeAttempt = nil
-                return .generationOrTokenMismatch(attempt: attempt)
-            }
-
-            return .proceed(attempt: attempt)
-        }
-
-        let disposeCompletionUnit: () -> Void = {
-            if case .readyToCommit(let unit, _) = completion {
-                mic_output_rt_set_render_enabled(self.rtStateBox.raw, false)
-                unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(self.rtStateBox.raw)
-            }
-        }
-
-        switch decision {
-        case .alreadyInvalidated:
-            disposeCompletionUnit()
-            onWorkerEnd?(attemptID)
-            syncDrainTimerOnControlQueue()
-            drainPendingItemsOnControlQueue()
-            drainPendingAttemptOnControlQueue()
-
-        case .generationOrTokenMismatch(let attempt):
-            disposeCompletionUnit()
-            onWorkerEnd?(attemptID)
-            syncDrainTimerOnControlQueue()
-            drainPendingItemsOnControlQueue()
-
-            let restartRequest: PendingAttempt? = machineLock.withLock { m in
-                guard !m.isTornDown,
-                      m.wanted,
-                      let currentToken = m.latestCommandToken,
-                      currentToken == attempt.token,
-                      case .starting(let phaseToken) = m.phase,
-                      phaseToken == currentToken,
-                      m.activeAttempt == nil,
-                      m.runningWorkerAttemptID == nil,
-                      m.pendingAttempt == nil else {
-                    return nil
-                }
-                return attempt.isRebuild ? .rebuild(token: currentToken) : .command(token: currentToken)
-            }
-            if let restartRequest {
-                launchOrQueueAttemptOnControlQueue(restartRequest)
-            } else {
-                drainPendingAttemptOnControlQueue()
-            }
-
-        case .proceed(let attempt):
-            switch completion {
-            case .cancelled:
-                releaseActiveWorkerOnControlQueue(attemptID: attemptID)
-                onWorkerEnd?(attemptID)
-                syncDrainTimerOnControlQueue()
-                drainPendingItemsOnControlQueue()
-                drainPendingAttemptOnControlQueue()
-
-            case .eventInterrupted, .needsRebuild:
-                releaseActiveWorkerOnControlQueue(attemptID: attemptID)
-                onWorkerEnd?(attemptID)
-                syncDrainTimerOnControlQueue()
-                drainPendingItemsOnControlQueue()
-                let pending: PendingAttempt = attempt.isRebuild ? .rebuild(token: attempt.token) : .command(token: attempt.token)
-                launchOrQueueAttemptOnControlQueue(pending)
-
-            case .deviceMissing(let desc, let checkReturn):
-                releaseActiveWorkerOnControlQueue(attemptID: attemptID)
-                onWorkerEnd?(attemptID)
-                failAttemptOnControlQueue(
-                    token: attempt.token,
-                    state: .deviceMissing,
-                    descriptor: desc,
-                    checkImmediateReturn: checkReturn
-                )
-                drainPendingAttemptOnControlQueue()
-
-            case .failed(let reason, let desc):
-                releaseActiveWorkerOnControlQueue(attemptID: attemptID)
-                onWorkerEnd?(attemptID)
-                failAttemptOnControlQueue(
-                    token: attempt.token,
-                    state: .failed(reason),
-                    descriptor: desc,
-                    checkImmediateReturn: false
-                )
-                drainPendingAttemptOnControlQueue()
-
-            case .readyToCommit(let unit, let descriptor):
-                commitStartedUnitOnControlQueue(
-                    attemptID: attemptID,
-                    token: attempt.token,
-                    isRebuild: attempt.isRebuild,
-                    expectedEventGeneration: attempt.eventGeneration,
-                    unit: unit,
-                    descriptor: descriptor,
-                    onWorkerEnd: onWorkerEnd
-                )
-            }
-        }
-    }
-
-    private func commitStartedUnitOnControlQueue(
+    private func commitOpenedUnitOnControlQueue(
         attemptID: UInt64,
         token: UInt64,
-        isRebuild: Bool,
+        serviceGeneration: UInt64,
         expectedEventGeneration: UInt64,
-        unit: any OutputUnitHandle,
+        isRebuild: Bool,
+        unitResource: UnitResource,
         descriptor: AudioDeviceDescriptor,
-        onWorkerEnd: (@Sendable (UInt64) -> Void)?
+        completion: OnceSignal
     ) {
-        // Enter committing stage: render is STILL gated off.
         let canProceedToDrainStop: Bool = machineLock.withLock { m in
             guard !m.isTornDown,
-                  var attempt = m.activeAttempt,
-                  attempt.id == attemptID,
-                  m.eventGeneration == expectedEventGeneration,
-                  m.pendingItems.isEmpty,
                   m.wanted,
-                  m.latestCommandToken == token else {
+                  m.latestCommandToken == token,
+                  m.pendingItems.isEmpty,
+                  m.eventGeneration == expectedEventGeneration,
+                  m.serviceGeneration == serviceGeneration,
+                  case .starting(let phaseToken) = m.phase,
+                  phaseToken == token else {
                 return false
             }
-            attempt.stage = .committing
-            m.activeAttempt = attempt
             return true
         }
+
         guard canProceedToDrainStop else {
             abortCommitOnControlQueue(
                 attemptID: attemptID,
-                token: token,
-                isRebuild: isRebuild,
-                expectedEventGeneration: expectedEventGeneration,
-                unit: unit,
-                descriptor: descriptor,
+                unitResource: unitResource,
                 willStartWasEmitted: false,
-                onWorkerEnd: onWorkerEnd
+                completion: completion
             )
             return
         }
 
-        // Step 6a: Quiesce the drain timer AFTER unit.start() succeeded,
-        // BEFORE emitting `.willStart(onDevice: true)` and enabling device rendering.
+        // Quiesce drain timer AFTER unit.start() succeeded, BEFORE `.willStart(onDevice: true)`.
         suppressDrainForCommit = true
         stopDrainTimerIfActiveOnControlQueue(emitWillStop: true)
 
-        // Recheck after drain `.willStop` in case the callback cancelled or an external event arrived.
+        let unit = unitResource.unit
         let canEmitWillStart: Bool = machineLock.withLock { m in
             guard !m.isTornDown,
-                  var attempt = m.activeAttempt,
-                  attempt.id == attemptID,
-                  m.eventGeneration == expectedEventGeneration,
-                  m.pendingItems.isEmpty,
                   m.wanted,
-                  m.latestCommandToken == token else {
+                  m.latestCommandToken == token,
+                  m.pendingItems.isEmpty,
+                  m.eventGeneration == expectedEventGeneration,
+                  m.serviceGeneration == serviceGeneration,
+                  case .starting(let phaseToken) = m.phase,
+                  phaseToken == token else {
                 return false
             }
             m.metadata.sampleRate = unit.deviceSampleRate
@@ -1850,8 +2814,6 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             m.metadata.boundDeviceID = descriptor.deviceID
             m.metadata.boundDeviceUID = descriptor.uid
             m.timing = unit.timing
-            attempt.willStartEmitted = true
-            m.activeAttempt = attempt
             return true
         }
 
@@ -1859,32 +2821,27 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             suppressDrainForCommit = false
             abortCommitOnControlQueue(
                 attemptID: attemptID,
-                token: token,
-                isRebuild: isRebuild,
-                expectedEventGeneration: expectedEventGeneration,
-                unit: unit,
-                descriptor: descriptor,
+                unitResource: unitResource,
                 willStartWasEmitted: false,
-                onWorkerEnd: onWorkerEnd
+                completion: completion
             )
             return
         }
 
-        // Step 6b: Synchronously complete `.willStart(unit.timing, onDevice: true)`
-        // BEFORE enabling device rendering callbacks.
+        // Synchronously deliver `.willStart(..., onDevice: true)` BEFORE enabling render callbacks.
         emitStreamEvent(.willStart(unit.timing, onDevice: true))
         suppressDrainForCommit = false
 
-        // Step 6c: Compare attempt ID AND event generation in the SAME
-        // critical section that enables rendering and publishes `.running`.
+        // Atomically verify no event/command arrived during `.willStart`, enable render, and publish `.running`.
         let committed: Bool = machineLock.withLock { m in
             guard !m.isTornDown,
-                  let attempt = m.activeAttempt,
-                  attempt.id == attemptID,
-                  m.eventGeneration == expectedEventGeneration,
-                  m.pendingItems.isEmpty,
                   m.wanted,
-                  m.latestCommandToken == token else {
+                  m.latestCommandToken == token,
+                  m.pendingItems.isEmpty,
+                  m.eventGeneration == expectedEventGeneration,
+                  m.serviceGeneration == serviceGeneration,
+                  case .starting(let phaseToken) = m.phase,
+                  phaseToken == token else {
                 return false
             }
 
@@ -1892,61 +2849,57 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                 m.metadata.rebuildCount &+= 1
             }
             m.hasStartedOnDeviceSinceStop = true
-            m.lastKnownDeviceDescriptor = descriptor
-            m.activeAttempt = nil
-            m.runningWorkerAttemptID = nil
-            // `deviceWatch` remains continuously installed for `descriptor.deviceID`.
+            m.runningOpenWorkerAttemptID = nil
+            m.permittedOpenAttemptID = nil
+            m.hasPendingOpen = false
             m.phase = .running(
                 ActiveDevice(
                     attemptID: attemptID,
                     token: token,
                     eventGeneration: expectedEventGeneration,
-                    unit: unit,
+                    unitResource: unitResource,
                     descriptor: descriptor
                 )
             )
             mic_output_rt_set_render_enabled(rtStateBox.raw, true)
-            publishStateLocked(token: token, state: .running, machine: &m)
+            publishStateLocked(token: token, state: .running, state: &m)
             return true
         }
 
         if committed {
-            onWorkerEnd?(attemptID)
-            drainPendingItemsOnControlQueue()
+            controller.clearSessionTracking()
+            controller.confirmedDiscovery = ConfirmedDiscovery(
+                serviceGeneration: serviceGeneration,
+                eventGeneration: expectedEventGeneration,
+                descriptor: descriptor
+            )
+            startWatchdogOnControlQueue(attemptID: attemptID)
+            completion.fire()
             return
         }
 
         abortCommitOnControlQueue(
             attemptID: attemptID,
-            token: token,
-            isRebuild: isRebuild,
-            expectedEventGeneration: expectedEventGeneration,
-            unit: unit,
-            descriptor: descriptor,
+            unitResource: unitResource,
             willStartWasEmitted: true,
-            onWorkerEnd: onWorkerEnd
+            completion: completion
         )
     }
 
     private func abortCommitOnControlQueue(
         attemptID: UInt64,
-        token: UInt64,
-        isRebuild: Bool,
-        expectedEventGeneration: UInt64,
-        unit: any OutputUnitHandle,
-        descriptor: AudioDeviceDescriptor,
+        unitResource: UnitResource,
         willStartWasEmitted: Bool,
-        onWorkerEnd: (@Sendable (UInt64) -> Void)?
+        completion: OnceSignal
     ) {
         mic_output_rt_set_render_enabled(rtStateBox.raw, false)
 
         let tornDown: Bool = machineLock.withLock { m in
-            if m.activeAttempt?.id == attemptID {
-                m.activeAttempt = nil
+            if m.permittedOpenAttemptID == attemptID {
+                m.permittedOpenAttemptID = nil
             }
             switch m.phase {
-            case .running:
-                // Do not clear metadata if a newer unit somehow became running.
+            case .running, .detachingRunningLoss:
                 break
             case .starting, .stopped, .deviceMissing, .failed:
                 m.metadata.clearDevice()
@@ -1955,1215 +2908,63 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             return m.isTornDown
         }
 
-        unit.stopAndDispose()
-        mic_output_rt_wait_render_quiescent(rtStateBox.raw)
+        unitResource.dispose()
 
         if willStartWasEmitted && !tornDown {
             emitStreamEvent(.willStop)
         }
 
-        machineLock.withLock { m in
-            if m.runningWorkerAttemptID == attemptID {
-                m.runningWorkerAttemptID = nil
-            }
-        }
-        onWorkerEnd?(attemptID)
+        releaseOpenWorkerSlotLocked(attemptID: attemptID)
+        completion.fire()
 
         guard !tornDown else { return }
-
         syncDrainTimerOnControlQueue()
-
-        // Process any outstanding commands and external events (e.g., device removal, service restart,
-        // or rate change that arrived during `.willStart`).
-        drainPendingItemsOnControlQueue()
-
-        // If we are still `.starting` for this token after draining all events (e.g., a rate change
-        // or benign event arrived during `.willStart`), start over with a fresh attempt.
-        let restartRequest: PendingAttempt? = machineLock.withLock { m in
-            guard !m.isTornDown,
-                  m.wanted,
-                  let currentToken = m.latestCommandToken,
-                  currentToken == token,
-                  case .starting(let phaseToken) = m.phase,
-                  phaseToken == currentToken,
-                  m.activeAttempt == nil,
-                  m.runningWorkerAttemptID == nil,
-                  m.pendingAttempt == nil else {
-                return nil
-            }
-            return isRebuild ? .rebuild(token: currentToken) : .command(token: currentToken)
-        }
-
-        if let restartRequest {
-            launchOrQueueAttemptOnControlQueue(restartRequest)
-        } else {
-            drainPendingAttemptOnControlQueue()
-        }
     }
 
-    private func releaseActiveWorkerOnControlQueue(attemptID: UInt64) {
-        machineLock.withLock { m in
-            if m.runningWorkerAttemptID == attemptID {
-                m.runningWorkerAttemptID = nil
-            }
-            if m.activeAttempt?.id == attemptID {
-                m.activeAttempt = nil
-            }
+    // MARK: - System HAL Listeners & Event Ingestion
+
+    private func ensureSystemListenersOnControlQueue(for serviceGeneration: UInt64) throws {
+        guard systemListenersInstalledGeneration != serviceGeneration else { return }
+        if systemListenersInstalledGeneration != nil {
+            backend.removeSystemListeners()
+            systemListenersInstalledGeneration = nil
         }
-    }
-
-    private func drainPendingAttemptOnControlQueue() {
-        let next: PendingAttempt? = machineLock.withLock { m in
-            guard !m.isTornDown, m.runningWorkerAttemptID == nil, let pending = m.pendingAttempt else {
-                return nil
-            }
-            m.pendingAttempt = nil
-            guard m.wanted, m.latestCommandToken == pending.token else {
-                return nil
-            }
-            return pending
-        }
-
-        guard let request = next else { return }
-
-        do {
-            try ensureSystemListenersOnControlQueue()
-        } catch {
-            failAttemptOnControlQueue(
-                token: request.token,
-                state: .failed(String(describing: error)),
-                descriptor: nil,
-                checkImmediateReturn: false
-            )
-            return
-        }
-
-        syncDrainTimerOnControlQueue()
-        launchOrQueueAttemptOnControlQueue(request)
-    }
-
-    private func failAttemptOnControlQueue(
-        token: UInt64,
-        state: OutputState,
-        descriptor: AudioDeviceDescriptor?,
-        checkImmediateReturn: Bool
-    ) {
-        syncDrainTimerOnControlQueue()
-
-        let stillMatchesToken: Bool = machineLock.withLock { m in
-            !m.isTornDown && m.wanted && m.latestCommandToken == token
-        }
-        guard stillMatchesToken else { return }
-
-        if !checkImmediateReturn {
-            // No live replacement to move onto: clear any dead/failed device watch BEFORE
-            // publishing state so listener count is already zero when `.deviceMissing`/`.failed` fires.
-            deviceWatch.clear()
-        }
-
-        let publishInfo: (serviceGeneration: UInt64, immediateCandidate: AudioDeviceDescriptor?)? =
-            machineLock.withLock { m in
-                guard !m.isTornDown, m.wanted, m.latestCommandToken == token else {
-                    return nil
-                }
-                m.metadata.clearDevice()
-                m.timing = Self.drainTiming
-                if !checkImmediateReturn {
-                    m.lastKnownDeviceDescriptor = descriptor
-                } else {
-                    // Do not record the replacement as already-seen until `watchReturnedDeviceOnControlQueue`
-                    // confirms it is alive and emits `onDeviceReturned`.
-                    m.lastKnownDeviceDescriptor = nil
-                }
-
-                switch state {
-                case .deviceMissing:
-                    m.phase = .deviceMissing(token: token)
-                case .failed(let reason):
-                    m.phase = .failed(token: token, reason: reason)
-                default:
-                    break
-                }
-                publishStateLocked(token: token, state: state, machine: &m)
-
-                guard checkImmediateReturn else {
-                    return (m.serviceGeneration, nil)
-                }
-                if let descriptor, Self.isValidCapabilities(descriptor) {
-                    return (m.serviceGeneration, descriptor)
-                }
-                return (m.serviceGeneration, nil)
-            }
-
-        guard checkImmediateReturn, let info = publishInfo else { return }
-
-        let candidate: AudioDeviceDescriptor?
-        if let immediate = info.immediateCandidate {
-            candidate = immediate
-        } else if let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID),
-                  Self.isValidCapabilities(refreshed) {
-            candidate = refreshed
-        } else {
-            candidate = nil
-        }
-
-        if let candidate {
-            watchReturnedDeviceOnControlQueue(
-                descriptor: candidate,
-                expectedToken: token,
-                serviceGeneration: info.serviceGeneration
-            )
-        } else {
-            deviceWatch.clear()
-        }
-    }
-
-    private enum RebuildCommitOutcome {
-        case completed
-        case eventGenerationChanged
-    }
-
-    /// Validates `active.attemptID` AND `eventGeneration` in the same
-    /// critical section that detaches the running unit, obtains the CURRENT `latestCommandToken`
-    /// atomically (never dropping a rebuild because a newer running token arrived), and starts over
-    /// if `eventGeneration` changed.
-    private func beginRebuildOnControlQueue(
-        expectedAttemptID: UInt64,
-        expectedEventGeneration: UInt64,
-        targetDescriptor: AudioDeviceDescriptor
-    ) -> RebuildCommitOutcome {
-        let beforeHook = machineLock.withLock { $0.testingBeforeBeginRebuildHook }
-        beforeHook?()
-
-        enum DetachDecision {
-            case detached(active: ActiveDevice, token: UInt64, serviceGeneration: UInt64)
-            case generationChanged
-            case ignore
-        }
-
-        let decision: DetachDecision = machineLock.withLock { m in
-            guard !m.isTornDown, m.wanted, let currentToken = m.latestCommandToken else {
-                return .ignore
-            }
-            guard case .running(let active) = m.phase,
-                  active.attemptID == expectedAttemptID else {
-                return .ignore
-            }
-            guard m.eventGeneration == expectedEventGeneration,
-                  m.pendingItems.isEmpty else {
-                return .generationChanged
-            }
-            mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-            m.phase = .starting(token: currentToken)
-            m.pendingRunningConfirmationToken = nil
-            m.metadata.clearDevice()
-            m.timing = Self.drainTiming
-            publishStateLocked(token: currentToken, state: .starting, machine: &m)
-            return .detached(
-                active: active,
-                token: currentToken,
-                serviceGeneration: m.serviceGeneration
-            )
-        }
-
-        switch decision {
-        case .ignore:
-            return .completed
-
-        case .generationChanged:
-            return .eventGenerationChanged
-
-        case .detached(let active, let detachToken, let serviceGen):
-            active.unit.stopAndDispose()
-            mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-
-            if targetDescriptor.deviceID != active.descriptor.deviceID {
-                // Replacement device chosen for rebuild: move DeviceWatch off the old device
-                // onto the replacement right away and check liveness once after installing.
-                do {
-                    let watchOutcome = try deviceWatch.watch(
-                        deviceID: targetDescriptor.deviceID,
-                        serviceGeneration: serviceGen,
-                        handler: { [weak self] event in
-                            self?.enqueueBackendEvent(event)
-                        },
-                        shouldAdopt: { [weak self] in
-                            guard let self else { return false }
-                            return self.machineLock.withLock { m in
-                                guard !m.isTornDown,
-                                      m.wanted,
-                                      m.serviceGeneration == serviceGen,
-                                      m.latestCommandToken == detachToken,
-                                      case .starting(let t) = m.phase,
-                                      t == detachToken else {
-                                    return false
-                                }
-                                return true
-                            }
-                        }
-                    )
-                    if case .watching(let alive) = watchOutcome, !alive {
-                        deviceWatch.clearIfWatching(targetDescriptor.deviceID)
-                        emitStreamEvent(.willStop)
-                        syncDrainTimerOnControlQueue()
-                        let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-                        let hasReplacement = refreshed.map {
-                            $0.deviceID != targetDescriptor.deviceID && Self.isValidCapabilities($0)
-                        } ?? false
-                        failAttemptOnControlQueue(
-                            token: detachToken,
-                            state: .deviceMissing,
-                            descriptor: refreshed,
-                            checkImmediateReturn: hasReplacement
-                        )
-                        return .completed
-                    }
-                } catch {
-                    deviceWatch.clearIfWatching(active.descriptor.deviceID)
-                    emitStreamEvent(.willStop)
-                    syncDrainTimerOnControlQueue()
-                    let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-                    if refreshed == nil || refreshed?.isAlive == false || refreshed?.deviceID != targetDescriptor.deviceID {
-                        let hasReplacement = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                        failAttemptOnControlQueue(
-                            token: detachToken,
-                            state: .deviceMissing,
-                            descriptor: refreshed,
-                            checkImmediateReturn: hasReplacement
-                        )
-                    } else {
-                        failAttemptOnControlQueue(
-                            token: detachToken,
-                            state: .failed(String(describing: error)),
-                            descriptor: refreshed,
-                            checkImmediateReturn: false
-                        )
-                    }
-                    return .completed
-                }
-            }
-            // For same-device rebuilds, `deviceWatch` remains continuously installed across
-            // teardown, `.willStop`, and the replacement attempt.
-            emitStreamEvent(.willStop)
-
-            syncDrainTimerOnControlQueue()
-
-            // Drain any command or event that arrived during teardown before launching rebuild.
-            drainPendingItemsOnControlQueue()
-
-            let rebuildToken: UInt64? = machineLock.withLock { m in
-                guard !m.isTornDown, m.wanted, let currentToken = m.latestCommandToken else {
-                    return nil
-                }
-                if case .starting(let phaseToken) = m.phase,
-                   phaseToken == currentToken,
-                   m.activeAttempt == nil,
-                   m.pendingAttempt == nil {
-                    return currentToken
-                }
-                return nil
-            }
-            if let rebuildToken {
-                launchOrQueueAttemptOnControlQueue(.rebuild(token: rebuildToken))
-            }
-            return .completed
-        }
-    }
-
-    // MARK: - HAL Listeners & Events (controlQueue)
-
-    private func ensureSystemListenersOnControlQueue() throws {
-        guard !systemListenersInstalled else { return }
         try backend.installSystemListeners { [weak self] event in
-            self?.enqueueBackendEvent(event)
+            self?.enqueueBackendEvent(event, sourceServiceGeneration: nil)
         }
-        systemListenersInstalled = true
+        systemListenersInstalledGeneration = serviceGeneration
     }
 
     private func removeSystemListenersOnControlQueue() {
-        guard systemListenersInstalled else { return }
+        guard systemListenersInstalledGeneration != nil else { return }
         backend.removeSystemListeners()
-        systemListenersInstalled = false
+        systemListenersInstalledGeneration = nil
     }
 
-    private func reinstallSystemListenersOnControlQueue() throws {
-        backend.removeSystemListeners()
-        systemListenersInstalled = false
-        try backend.installSystemListeners { [weak self] event in
-            self?.enqueueBackendEvent(event)
-        }
-        systemListenersInstalled = true
-    }
-
-    private func enqueueBackendEvent(_ event: BackendEvent) {
+    private func enqueueBackendEvent(_ event: BackendEvent, sourceServiceGeneration: UInt64?) {
         let shouldDispatch: Bool = machineLock.withLock { m in
-            guard !m.isTornDown else { return false }
+            guard !m.isTornDown else {
+                m.testingOnBackendEventAccepted?(event, 0, false)
+                return false
+            }
+            if let sourceGen = sourceServiceGeneration, sourceGen < m.serviceGeneration {
+                return false
+            }
+            m.testingMachineSeq &+= 1
+            let seq = m.testingMachineSeq
             m.eventGeneration &+= 1
-            let generation = m.eventGeneration
-            m.pendingItems.append(.backendEvent(QueuedBackendEvent(event: event, generation: generation)))
+            if case .audioServiceRestarted = event {
+                m.pendingNotifications.removeAll { notification in
+                    if case .deviceReturned = notification { return true }
+                    return false
+                }
+            }
+            m.pendingItems.append(.backendEvent(event))
+            m.testingOnBackendEventAccepted?(event, seq, true)
             return claimControlDrainLocked(&m)
         }
         if shouldDispatch {
             dispatchControlDrain()
-        }
-    }
-
-    private func handleBackendEventOnControlQueue(_ queued: QueuedBackendEvent) {
-        switch queued.event {
-        case .audioServiceRestarted:
-            handleAudioServiceRestartedOnControlQueue()
-
-        case .deviceIsAliveChanged(let changedID):
-            handleDeviceIsAliveChangedOnControlQueue(changedID: changedID)
-
-        case .deviceListChanged:
-            handleDeviceListChangedOnControlQueue()
-
-        case .sampleRateChanged(let changedID), .bufferFrameSizeChanged(let changedID):
-            handleDeviceParameterChangedOnControlQueue(changedID: changedID)
-        }
-    }
-
-    private func handleAudioServiceRestartedOnControlQueue() {
-        enum RestartContext {
-            case wasRunning(active: ActiveDevice, token: UInt64, serviceGeneration: UInt64)
-            case wasStarting(token: UInt64, serviceGeneration: UInt64)
-            case pendingStartOnly(token: UInt64, serviceGeneration: UInt64)
-            case wasUnavailable(token: UInt64, serviceGeneration: UInt64)
-            case none
-        }
-
-        let context: RestartContext = machineLock.withLock { m in
-            guard !m.isTornDown, m.wanted, let token = m.latestCommandToken else {
-                return .none
-            }
-            m.serviceGeneration &+= 1
-            let newServiceGeneration = m.serviceGeneration
-            deviceWatch.advanceServiceGeneration(newServiceGeneration)
-            m.pendingRunningConfirmationToken = nil
-
-            switch m.phase {
-            case .running(let active):
-                m.lastKnownDeviceDescriptor = nil
-                mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                m.phase = .deviceMissing(token: token)
-                m.metadata.clearDevice()
-                m.timing = Self.drainTiming
-                return .wasRunning(
-                    active: active,
-                    token: token,
-                    serviceGeneration: newServiceGeneration
-                )
-
-            case .starting(let phaseToken):
-                if Self.hasPendingStartActionLocked(token: phaseToken, machine: m) {
-                    // This service restart arrived BEFORE `.action(.start(phaseToken))` executed:
-                    // clear stale device watch and reinstall system listeners, then let the queued
-                    // start action discover the post-restart daemon without a false `.deviceMissing`.
-                    m.lastKnownDeviceDescriptor = nil
-                    m.activeAttempt = nil
-                    m.pendingAttempt = nil
-                    return .pendingStartOnly(token: token, serviceGeneration: newServiceGeneration)
-                }
-                // Invalidate any blocked worker immediately (preserving
-                // `runningWorkerAttemptID` for serialization) and publish `.deviceMissing` at once.
-                m.lastKnownDeviceDescriptor = nil
-                m.activeAttempt = nil
-                m.pendingAttempt = nil
-                m.phase = .deviceMissing(token: token)
-                m.metadata.clearDevice()
-                m.timing = Self.drainTiming
-                return .wasStarting(token: token, serviceGeneration: newServiceGeneration)
-
-            case .deviceMissing, .failed:
-                m.activeAttempt = nil
-                m.pendingAttempt = nil
-                return .wasUnavailable(token: token, serviceGeneration: newServiceGeneration)
-
-            case .stopped:
-                return .none
-            }
-        }
-
-        let token: UInt64
-        let newServiceGeneration: UInt64
-        let activeDevice: ActiveDevice?
-        enum PostReinstallBehavior {
-            case reportMissingNow
-            case notifyReturnIfUnavailable
-            case none
-        }
-        let postReinstall: PostReinstallBehavior
-
-        switch context {
-        case .none:
-            return
-        case .wasRunning(let active, let t, let gen):
-            activeDevice = active
-            token = t
-            newServiceGeneration = gen
-            postReinstall = .reportMissingNow
-        case .wasStarting(let t, let gen):
-            activeDevice = nil
-            token = t
-            newServiceGeneration = gen
-            postReinstall = .reportMissingNow
-        case .pendingStartOnly(let t, let gen):
-            activeDevice = nil
-            token = t
-            newServiceGeneration = gen
-            postReinstall = .none
-        case .wasUnavailable(let t, let gen):
-            activeDevice = nil
-            token = t
-            newServiceGeneration = gen
-            postReinstall = .notifyReturnIfUnavailable
-        }
-
-        // Old HAL device listeners belong to the restarted daemon instance.
-        deviceWatch.clear()
-
-        if let active = activeDevice {
-            active.unit.stopAndDispose()
-            mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-            emitStreamEvent(.willStop)
-        }
-
-        do {
-            try reinstallSystemListenersOnControlQueue()
-        } catch {
-            // Do not mask listener reinstallation failure after service restart.
-            let currentToken = machineLock.withLock { m -> UInt64 in
-                m.activeAttempt = nil
-                m.pendingAttempt = nil
-                return m.latestCommandToken ?? token
-            }
-            failAttemptOnControlQueue(
-                token: currentToken,
-                state: .failed(String(describing: error)),
-                descriptor: nil,
-                checkImmediateReturn: false
-            )
-            return
-        }
-
-        switch postReinstall {
-        case .none:
-            return
-
-        case .reportMissingNow:
-            let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-            let hasReplacement = refreshed.map { Self.isValidCapabilities($0) } ?? false
-            failAttemptOnControlQueue(
-                token: token,
-                state: .deviceMissing,
-                descriptor: refreshed,
-                checkImmediateReturn: hasReplacement
-            )
-
-        case .notifyReturnIfUnavailable:
-            // Already missing/failed: notify only if a meaningfully new/returned device is alive
-            // on the restarted daemon (avoid duplicate notifications if an earlier event already
-            // observed and reported this exact live device).
-            let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-            let returnedCandidate: AudioDeviceDescriptor? = machineLock.withLock { m in
-                guard !m.isTornDown, m.wanted, m.latestCommandToken == token else { return nil }
-                if let refreshed, Self.isValidCapabilities(refreshed) {
-                    if Self.didDeviceMeaningfullyReturn(
-                        previous: m.lastKnownDeviceDescriptor,
-                        current: refreshed
-                    ) {
-                        return refreshed
-                    }
-                    m.lastKnownDeviceDescriptor = refreshed
-                    return nil
-                } else {
-                    m.lastKnownDeviceDescriptor = refreshed
-                    return nil
-                }
-            }
-            if let returnedCandidate {
-                watchReturnedDeviceOnControlQueue(
-                    descriptor: returnedCandidate,
-                    expectedToken: token,
-                    serviceGeneration: newServiceGeneration
-                )
-            }
-        }
-    }
-
-    private func handleDeviceIsAliveChangedOnControlQueue(changedID: AudioObjectID) {
-        while true {
-            enum AliveTarget {
-                case running(ActiveDevice, observedGen: UInt64, observedToken: UInt64)
-                case starting(
-                    observedGen: UInt64,
-                    observedToken: UInt64,
-                    observedAttemptID: UInt64?,
-                    observedAttemptDeviceID: AudioObjectID?,
-                    hasPendingStartAction: Bool
-                )
-                case unavailable(observedGen: UInt64, observedToken: UInt64, serviceGeneration: UInt64)
-                case none
-            }
-
-            let target: AliveTarget = machineLock.withLock { m in
-                guard !m.isTornDown, m.wanted, let currentToken = m.latestCommandToken else {
-                    return .none
-                }
-                switch m.phase {
-                case .running(let active):
-                    guard active.descriptor.deviceID == changedID else { return .none }
-                    return .running(active, observedGen: m.eventGeneration, observedToken: currentToken)
-
-                case .starting(let phaseToken):
-                    if let attempt = m.activeAttempt {
-                        let matchesAttempt = attempt.descriptor?.deviceID == changedID
-                            || (attempt.descriptor == nil && deviceWatch.watchedDeviceID == changedID)
-                        guard matchesAttempt else { return .none }
-                        return .starting(
-                            observedGen: m.eventGeneration,
-                            observedToken: currentToken,
-                            observedAttemptID: attempt.id,
-                            observedAttemptDeviceID: attempt.descriptor?.deviceID,
-                            hasPendingStartAction: false
-                        )
-                    }
-                    guard deviceWatch.watchedDeviceID == changedID else { return .none }
-                    return .starting(
-                        observedGen: m.eventGeneration,
-                        observedToken: currentToken,
-                        observedAttemptID: nil,
-                        observedAttemptDeviceID: nil,
-                        hasPendingStartAction: Self.hasPendingStartActionLocked(token: phaseToken, machine: m)
-                    )
-
-                case .deviceMissing, .failed:
-                    guard deviceWatch.watchedDeviceID == changedID else { return .none }
-                    return .unavailable(
-                        observedGen: m.eventGeneration,
-                        observedToken: currentToken,
-                        serviceGeneration: m.serviceGeneration
-                    )
-
-                case .stopped:
-                    return .none
-                }
-            }
-
-            switch target {
-            case .none:
-                return
-
-            case .unavailable(let observedGen, let observedToken, let serviceGen):
-                let alive = backend.isDeviceAlive(deviceID: changedID)
-                let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-                let refreshedValid = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                let stillSameAlive = alive && refreshedValid && (refreshed?.deviceID == changedID)
-                guard !stillSameAlive else { return }
-
-                enum UnavailableAction {
-                    case ignore
-                    case retry(drainFirst: Bool)
-                    case clearDead(replacement: AudioDeviceDescriptor?)
-                }
-
-                let action: UnavailableAction = machineLock.withLock { m in
-                    guard !m.isTornDown, m.wanted, let currentToken = m.latestCommandToken else {
-                        return .ignore
-                    }
-                    if currentToken != observedToken {
-                        if Self.hasPendingStartActionLocked(token: currentToken, machine: m) {
-                            return .ignore
-                        }
-                        return .retry(drainFirst: !m.pendingItems.isEmpty)
-                    }
-                    if m.eventGeneration != observedGen {
-                        return .retry(drainFirst: !m.pendingItems.isEmpty)
-                    }
-                    switch m.phase {
-                    case .deviceMissing, .failed:
-                        if let refreshed, refreshedValid, refreshed.deviceID != changedID {
-                            return .clearDead(replacement: refreshed)
-                        }
-                        m.lastKnownDeviceDescriptor = refreshed
-                        return .clearDead(replacement: nil)
-                    case .stopped, .starting, .running:
-                        return .retry(drainFirst: false)
-                    }
-                }
-
-                switch action {
-                case .ignore:
-                    return
-                case .retry(let drainFirst):
-                    if drainFirst {
-                        drainPendingItemsOnControlQueue()
-                    }
-                    continue
-                case .clearDead(let replacement):
-                    if let replacement {
-                        watchReturnedDeviceOnControlQueue(
-                            descriptor: replacement,
-                            expectedToken: observedToken,
-                            serviceGeneration: serviceGen
-                        )
-                    } else {
-                        deviceWatch.clearIfWatching(changedID)
-                    }
-                    return
-                }
-
-            case .starting(
-                let observedGen,
-                let observedToken,
-                let observedAttemptID,
-                let observedAttemptDeviceID,
-                let hasPendingStartAction
-            ):
-                let alive = backend.isDeviceAlive(deviceID: changedID)
-                let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-                let refreshedValid = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                let lost: Bool
-                if !alive || !refreshedValid {
-                    lost = true
-                } else if let refreshed {
-                    lost = refreshed.deviceID != changedID
-                } else {
-                    lost = true
-                }
-                guard lost else { return }
-
-                enum StartingAliveAction {
-                    case ignore
-                    case retry(drainFirst: Bool)
-                    case reportMissing(token: UInt64, checkReturn: Bool)
-                    case clearDeadWatchOnly
-                }
-
-                let action: StartingAliveAction = machineLock.withLock { m in
-                    guard !m.isTornDown, m.wanted, let currentToken = m.latestCommandToken else {
-                        return .ignore
-                    }
-                    if currentToken != observedToken {
-                        if Self.hasPendingStartActionLocked(token: currentToken, machine: m) {
-                            return .ignore
-                        }
-                        return .retry(drainFirst: !m.pendingItems.isEmpty)
-                    }
-                    if m.eventGeneration != observedGen {
-                        return .retry(drainFirst: !m.pendingItems.isEmpty)
-                    }
-                    if m.activeAttempt?.id != observedAttemptID
-                        || m.activeAttempt?.descriptor?.deviceID != observedAttemptDeviceID {
-                        return .retry(drainFirst: false)
-                    }
-                    guard case .starting(let phaseToken) = m.phase, phaseToken == currentToken else {
-                        return .ignore
-                    }
-
-                    if !refreshedValid || !hasPendingStartAction {
-                        // Publish `.deviceMissing` AT ONCE without waiting for a blocked worker.
-                        m.activeAttempt = nil
-                        m.pendingAttempt = nil
-                        m.phase = .deviceMissing(token: currentToken)
-                        m.metadata.clearDevice()
-                        m.timing = Self.drainTiming
-                        return .reportMissing(token: currentToken, checkReturn: refreshedValid)
-                    } else {
-                        // A newer command superseded the old token, its `.action(.start)` has not yet run,
-                        // and a valid replacement device is already live: drop the dead old device's watch
-                        // without failing the newer command.
-                        return .clearDeadWatchOnly
-                    }
-                }
-
-                switch action {
-                case .ignore:
-                    return
-                case .retry(let drainFirst):
-                    if drainFirst {
-                        drainPendingItemsOnControlQueue()
-                    }
-                    continue
-                case .clearDeadWatchOnly:
-                    deviceWatch.clearIfWatching(changedID)
-                    return
-                case .reportMissing(let token, let checkReturn):
-                    failAttemptOnControlQueue(
-                        token: token,
-                        state: .deviceMissing,
-                        descriptor: refreshed,
-                        checkImmediateReturn: checkReturn
-                    )
-                    return
-                }
-
-            case .running(let active, let observedGen, let observedToken):
-                let alive = backend.isDeviceAlive(deviceID: changedID)
-                let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-                let stillValid = alive && (refreshed.map {
-                    $0.deviceID == changedID && Self.isValidCapabilities($0)
-                } ?? false)
-                if stillValid {
-                    machineLock.withLock { m in
-                        if case .running(var cur) = m.phase,
-                           cur.attemptID == active.attemptID,
-                           m.eventGeneration == observedGen {
-                            cur.eventGeneration = observedGen
-                            m.phase = .running(cur)
-                        }
-                    }
-                    return
-                }
-
-                enum RunningAliveAction {
-                    case ignore
-                    case retry(drainFirst: Bool)
-                    case detach(ActiveDevice, token: UInt64)
-                }
-
-                let action: RunningAliveAction = machineLock.withLock { m in
-                    guard !m.isTornDown,
-                          m.wanted,
-                          let currentToken = m.latestCommandToken,
-                          case .running(let cur) = m.phase,
-                          cur.attemptID == active.attemptID else {
-                        return .ignore
-                    }
-                    if m.eventGeneration != observedGen {
-                        return .retry(drainFirst: !m.pendingItems.isEmpty)
-                    }
-                    if currentToken != observedToken,
-                       Self.hasPendingStartActionLocked(token: currentToken, machine: m) {
-                        return .ignore
-                    }
-                    mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                    m.phase = .deviceMissing(token: currentToken)
-                    m.pendingRunningConfirmationToken = nil
-                    m.metadata.clearDevice()
-                    m.timing = Self.drainTiming
-                    return .detach(cur, token: currentToken)
-                }
-
-                switch action {
-                case .ignore:
-                    return
-                case .retry(let drainFirst):
-                    if drainFirst {
-                        drainPendingItemsOnControlQueue()
-                    }
-                    continue
-                case .detach(let cur, let currentToken):
-                    cur.unit.stopAndDispose()
-                    mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                    deviceWatch.clearIfWatching(cur.descriptor.deviceID)
-                    emitStreamEvent(.willStop)
-
-                    let hasReplacement = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                    failAttemptOnControlQueue(
-                        token: currentToken,
-                        state: .deviceMissing,
-                        descriptor: refreshed,
-                        checkImmediateReturn: hasReplacement
-                    )
-                    return
-                }
-            }
-        }
-    }
-
-    private func handleDeviceListChangedOnControlQueue() {
-        while true {
-            let observed: (
-                gen: UInt64,
-                token: UInt64,
-                attemptID: UInt64?,
-                attemptDeviceID: AudioObjectID?
-            )? = machineLock.withLock { m in
-                guard !m.isTornDown, m.wanted, let token = m.latestCommandToken else { return nil }
-                return (
-                    m.eventGeneration,
-                    token,
-                    m.activeAttempt?.id,
-                    m.activeAttempt?.descriptor?.deviceID
-                )
-            }
-            guard let observed else { return }
-
-            let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-
-            enum ListAction {
-                case rebuild(attemptID: UInt64, expectedEventGeneration: UInt64, target: AudioDeviceDescriptor)
-                case lostRunning(ActiveDevice, token: UInt64)
-                case lostStarting(token: UInt64, checkReturn: Bool)
-                case deviceReturned(descriptor: AudioDeviceDescriptor, token: UInt64, serviceGeneration: UInt64)
-                case clearWatch
-                case clearSpecificWatch(AudioObjectID)
-                case retry(drainFirst: Bool)
-                case none
-            }
-
-            let action: ListAction = machineLock.withLock { m in
-                guard !m.isTornDown, m.wanted, let currentToken = m.latestCommandToken else { return .none }
-
-                if currentToken != observed.token {
-                    if Self.hasPendingStartActionLocked(token: currentToken, machine: m) {
-                        return .none
-                    }
-                    return .retry(drainFirst: !m.pendingItems.isEmpty)
-                }
-                if m.eventGeneration != observed.gen {
-                    let hasNewerListEvent = m.pendingItems.contains { item in
-                        if case .backendEvent(let queued) = item, queued.event == .deviceListChanged {
-                            return true
-                        }
-                        return false
-                    }
-                    if hasNewerListEvent {
-                        return .none
-                    }
-                    return .retry(drainFirst: !m.pendingItems.isEmpty)
-                }
-                if m.activeAttempt?.id != observed.attemptID
-                    || m.activeAttempt?.descriptor?.deviceID != observed.attemptDeviceID {
-                    return .retry(drainFirst: false)
-                }
-
-                if case .running(var active) = m.phase {
-                    if let refreshed, Self.isValidCapabilities(refreshed) {
-                        if refreshed.deviceID != active.descriptor.deviceID
-                            || refreshed.sampleRate != active.descriptor.sampleRate
-                            || refreshed.bufferFrameSize != active.descriptor.bufferFrameSize {
-                            return .rebuild(
-                                attemptID: active.attemptID,
-                                expectedEventGeneration: observed.gen,
-                                target: refreshed
-                            )
-                        }
-                        if m.eventGeneration == observed.gen {
-                            active.eventGeneration = observed.gen
-                            m.phase = .running(active)
-                        }
-                        return .none
-                    } else {
-                        mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                        m.phase = .deviceMissing(token: currentToken)
-                        m.pendingRunningConfirmationToken = nil
-                        m.metadata.clearDevice()
-                        m.timing = Self.drainTiming
-                        return .lostRunning(active, token: currentToken)
-                    }
-                }
-
-                // Known loss while starting (even with a blocked worker or queued rebuild!)
-                // publishes `.deviceMissing` immediately, invalidates the worker, and keeps serialization.
-                // Rate/buffer changes keep `deviceWatch` installed across the queued rebuild.
-                if case .starting(let phaseToken) = m.phase {
-                    if let refreshed, Self.isValidCapabilities(refreshed) {
-                        if let attempt = m.activeAttempt, let desc = attempt.descriptor {
-                            if refreshed.deviceID != desc.deviceID {
-                                m.activeAttempt = nil
-                                m.pendingAttempt = nil
-                                m.phase = .deviceMissing(token: currentToken)
-                                m.metadata.clearDevice()
-                                m.timing = Self.drainTiming
-                                return .lostStarting(token: currentToken, checkReturn: true)
-                            } else if refreshed.sampleRate != desc.sampleRate
-                                || refreshed.bufferFrameSize != desc.bufferFrameSize {
-                                let isRebuild = attempt.isRebuild
-                                m.activeAttempt = nil
-                                // Retain `deviceWatch` continuously across the queued rebuild!
-                                m.pendingAttempt = isRebuild ? .rebuild(token: currentToken) : .command(token: currentToken)
-                                return .none
-                            }
-                        } else if m.activeAttempt == nil,
-                                  let watchedID = deviceWatch.watchedDeviceID,
-                                  refreshed.deviceID != watchedID {
-                            if !Self.hasPendingStartActionLocked(token: phaseToken, machine: m) {
-                                m.pendingAttempt = nil
-                                m.phase = .deviceMissing(token: currentToken)
-                                m.metadata.clearDevice()
-                                m.timing = Self.drainTiming
-                                return .lostStarting(token: currentToken, checkReturn: true)
-                            } else {
-                                return .clearSpecificWatch(watchedID)
-                            }
-                        }
-                        return .none
-                    } else {
-                        m.activeAttempt = nil
-                        m.pendingAttempt = nil
-                        m.phase = .deviceMissing(token: currentToken)
-                        m.metadata.clearDevice()
-                        m.timing = Self.drainTiming
-                        return .lostStarting(token: currentToken, checkReturn: false)
-                    }
-                }
-
-                // Not running and not starting: check for meaningful device return (works even while
-                // a previously invalidated worker is still blocked on `openQueue`!).
-                if let refreshed, Self.isValidCapabilities(refreshed) {
-                    if Self.didDeviceMeaningfullyReturn(
-                        previous: m.lastKnownDeviceDescriptor,
-                        current: refreshed
-                    ) {
-                        return .deviceReturned(
-                            descriptor: refreshed,
-                            token: currentToken,
-                            serviceGeneration: m.serviceGeneration
-                        )
-                    }
-                    m.lastKnownDeviceDescriptor = refreshed
-                    return .none
-                } else {
-                    m.lastKnownDeviceDescriptor = refreshed
-                    return deviceWatch.watchedDeviceID != nil ? .clearWatch : .none
-                }
-            }
-
-            switch action {
-            case .none:
-                return
-
-            case .retry(let drainFirst):
-                if drainFirst {
-                    drainPendingItemsOnControlQueue()
-                }
-                continue
-
-            case .clearWatch:
-                deviceWatch.clear()
-                return
-
-            case .clearSpecificWatch(let deviceID):
-                deviceWatch.clearIfWatching(deviceID)
-                return
-
-            case .deviceReturned(let descriptor, let token, let serviceGeneration):
-                watchReturnedDeviceOnControlQueue(
-                    descriptor: descriptor,
-                    expectedToken: token,
-                    serviceGeneration: serviceGeneration
-                )
-                return
-
-            case .lostStarting(let token, let checkReturn):
-                failAttemptOnControlQueue(
-                    token: token,
-                    state: .deviceMissing,
-                    descriptor: refreshed,
-                    checkImmediateReturn: checkReturn
-                )
-                return
-
-            case .rebuild(let attemptID, let expectedGen, let target):
-                switch beginRebuildOnControlQueue(
-                    expectedAttemptID: attemptID,
-                    expectedEventGeneration: expectedGen,
-                    targetDescriptor: target
-                ) {
-                case .completed:
-                    return
-                case .eventGenerationChanged:
-                    drainPendingItemsOnControlQueue()
-                    let stillSameRunning: Bool = machineLock.withLock { m in
-                        if case .running(let active) = m.phase, active.attemptID == attemptID {
-                            return true
-                        }
-                        return false
-                    }
-                    guard stillSameRunning else { return }
-                    continue
-                }
-
-            case .lostRunning(let active, let token):
-                active.unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                deviceWatch.clearIfWatching(active.descriptor.deviceID)
-                emitStreamEvent(.willStop)
-
-                failAttemptOnControlQueue(
-                    token: token,
-                    state: .deviceMissing,
-                    descriptor: refreshed,
-                    checkImmediateReturn: false
-                )
-                return
-            }
-        }
-    }
-
-    private func handleDeviceParameterChangedOnControlQueue(changedID: AudioObjectID) {
-        while true {
-            let observed: (
-                gen: UInt64,
-                token: UInt64,
-                attemptID: UInt64?,
-                attemptDeviceID: AudioObjectID?
-            )? = machineLock.withLock { m in
-                guard !m.isTornDown, m.wanted, let token = m.latestCommandToken else { return nil }
-                return (
-                    m.eventGeneration,
-                    token,
-                    m.activeAttempt?.id,
-                    m.activeAttempt?.descriptor?.deviceID
-                )
-            }
-            guard let observed else { return }
-
-            let refreshed = backend.findDevice(exactUID: Self.requiredDeviceUID)
-
-            enum ParamAction {
-                case rebuild(attemptID: UInt64, expectedEventGeneration: UInt64, target: AudioDeviceDescriptor)
-                case lostRunning(ActiveDevice, token: UInt64)
-                case lostStarting(token: UInt64)
-                case clearSpecificWatch(AudioObjectID)
-                case retry(drainFirst: Bool)
-                case none
-            }
-
-            let action: ParamAction = machineLock.withLock { m in
-                guard !m.isTornDown, m.wanted, let currentToken = m.latestCommandToken else { return .none }
-
-                if currentToken != observed.token {
-                    if Self.hasPendingStartActionLocked(token: currentToken, machine: m) {
-                        return .none
-                    }
-                    return .retry(drainFirst: !m.pendingItems.isEmpty)
-                }
-                if m.eventGeneration != observed.gen {
-                    return .retry(drainFirst: !m.pendingItems.isEmpty)
-                }
-                if m.activeAttempt?.id != observed.attemptID
-                    || m.activeAttempt?.descriptor?.deviceID != observed.attemptDeviceID {
-                    return .retry(drainFirst: false)
-                }
-
-                if case .starting(let phaseToken) = m.phase {
-                    let matchesActiveAttempt = (m.activeAttempt?.descriptor?.deviceID == changedID)
-                    let matchesWatchedPending = (m.activeAttempt == nil && deviceWatch.watchedDeviceID == changedID)
-                    if matchesActiveAttempt || matchesWatchedPending {
-                        if let refreshed, Self.isValidCapabilities(refreshed), refreshed.deviceID == changedID {
-                            if let attempt = m.activeAttempt,
-                               let desc = attempt.descriptor,
-                               refreshed.sampleRate != desc.sampleRate
-                                || refreshed.bufferFrameSize != desc.bufferFrameSize {
-                                let isRebuild = attempt.isRebuild
-                                m.activeAttempt = nil
-                                // Keep `deviceWatch` installed across the queued rebuild
-                                // so alive-only losses while the blocked worker winds down are never missed.
-                                m.pendingAttempt = isRebuild ? .rebuild(token: currentToken) : .command(token: currentToken)
-                            }
-                            return .none
-                        } else {
-                            let refreshedValid = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                            let hasPendingStart = !matchesActiveAttempt
-                                && Self.hasPendingStartActionLocked(token: phaseToken, machine: m)
-
-                            if !refreshedValid || !hasPendingStart {
-                                m.activeAttempt = nil
-                                m.pendingAttempt = nil
-                                m.phase = .deviceMissing(token: currentToken)
-                                m.metadata.clearDevice()
-                                m.timing = Self.drainTiming
-                                return .lostStarting(token: currentToken)
-                            } else {
-                                return .clearSpecificWatch(changedID)
-                            }
-                        }
-                    }
-                    return .none
-                }
-
-                if case .running(var active) = m.phase, active.descriptor.deviceID == changedID {
-                    if let refreshed, Self.isValidCapabilities(refreshed) {
-                        if refreshed.sampleRate != active.descriptor.sampleRate
-                            || refreshed.bufferFrameSize != active.descriptor.bufferFrameSize
-                            || refreshed.deviceID != active.descriptor.deviceID {
-                            return .rebuild(
-                                attemptID: active.attemptID,
-                                expectedEventGeneration: observed.gen,
-                                target: refreshed
-                            )
-                        }
-                        if m.eventGeneration == observed.gen {
-                            active.eventGeneration = observed.gen
-                            m.phase = .running(active)
-                        }
-                        return .none
-                    } else {
-                        mic_output_rt_set_render_enabled(rtStateBox.raw, false)
-                        m.phase = .deviceMissing(token: currentToken)
-                        m.pendingRunningConfirmationToken = nil
-                        m.metadata.clearDevice()
-                        m.timing = Self.drainTiming
-                        return .lostRunning(active, token: currentToken)
-                    }
-                }
-
-                return .none
-            }
-
-            switch action {
-            case .none:
-                return
-
-            case .retry(let drainFirst):
-                if drainFirst {
-                    drainPendingItemsOnControlQueue()
-                }
-                continue
-
-            case .clearSpecificWatch(let deviceID):
-                deviceWatch.clearIfWatching(deviceID)
-                return
-
-            case .lostStarting(let token):
-                let hasReplacement = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                failAttemptOnControlQueue(
-                    token: token,
-                    state: .deviceMissing,
-                    descriptor: refreshed,
-                    checkImmediateReturn: hasReplacement
-                )
-                return
-
-            case .rebuild(let attemptID, let expectedGen, let target):
-                switch beginRebuildOnControlQueue(
-                    expectedAttemptID: attemptID,
-                    expectedEventGeneration: expectedGen,
-                    targetDescriptor: target
-                ) {
-                case .completed:
-                    return
-                case .eventGenerationChanged:
-                    drainPendingItemsOnControlQueue()
-                    let stillSameRunning: Bool = machineLock.withLock { m in
-                        if case .running(let active) = m.phase, active.attemptID == attemptID {
-                            return true
-                        }
-                        return false
-                    }
-                    guard stillSameRunning else { return }
-                    continue
-                }
-
-            case .lostRunning(let active, let token):
-                active.unit.stopAndDispose()
-                mic_output_rt_wait_render_quiescent(rtStateBox.raw)
-                deviceWatch.clearIfWatching(active.descriptor.deviceID)
-                emitStreamEvent(.willStop)
-
-                let hasReplacement = refreshed.map { Self.isValidCapabilities($0) } ?? false
-                failAttemptOnControlQueue(
-                    token: token,
-                    state: .deviceMissing,
-                    descriptor: refreshed,
-                    checkImmediateReturn: hasReplacement
-                )
-                return
-            }
         }
     }
 
@@ -3174,32 +2975,108 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             && descriptor.streamFormatValid
     }
 
-    private static func didDeviceMeaningfullyReturn(
-        previous: AudioDeviceDescriptor?,
-        current: AudioDeviceDescriptor
-    ) -> Bool {
-        guard isValidCapabilities(current) else { return false }
-        guard let previous else { return true }
-        if !previous.isAlive { return true }
-        if previous.deviceID != current.deviceID { return true }
-        if !isValidCapabilities(previous) { return true }
-        return false
+    // MARK: - Render Callback Watchdog (controlQueue-only, CLOCK_UPTIME_RAW)
+
+    private func readWatchdogCallbackCount() -> UInt64 {
+        if let watchdogCallbackCount {
+            return watchdogCallbackCount()
+        }
+        return mic_output_rt_callback_count(rtStateBox.raw)
     }
 
-    // MARK: - Drain Timer Lifecycle
+    private func startWatchdogOnControlQueue(attemptID: UInt64) {
+        stopWatchdogOnControlQueue()
+        watchdogAttemptID = attemptID
+        watchdogLastCallbackCount = readWatchdogCallbackCount()
+        watchdogLastProgressNs = watchdogNowNs()
+
+        let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+        let intervalNs = watchdogIntervalNs
+        let leewayNs = min(UInt64(50_000_000), max(UInt64(1_000_000), intervalNs / 10))
+        timer.schedule(
+            deadline: .now() + .nanoseconds(Int(intervalNs)),
+            repeating: .nanoseconds(Int(intervalNs)),
+            leeway: .nanoseconds(Int(leewayNs))
+        )
+        timer.setEventHandler { [weak self] in
+            self?.handleWatchdogTickOnControlQueue(expectedAttemptID: attemptID)
+        }
+        watchdogTimer = timer
+        timer.resume()
+    }
+
+    private func stopWatchdogOnControlQueue() {
+        watchdogAttemptID = nil
+        if let timer = watchdogTimer {
+            timer.setEventHandler {}
+            timer.cancel()
+            watchdogTimer = nil
+        }
+    }
+
+    private func handleWatchdogTickOnControlQueue(expectedAttemptID: UInt64) {
+        guard watchdogAttemptID == expectedAttemptID else { return }
+
+        enum TickCheck {
+            case running(active: ActiveDevice, eventGen: UInt64)
+            case deferForPending
+            case disarm
+        }
+
+        let check: TickCheck = machineLock.withLock { m in
+            guard !m.isTornDown,
+                  m.wanted,
+                  case .running(let active) = m.phase,
+                  active.attemptID == expectedAttemptID else {
+                return .disarm
+            }
+            guard m.pendingItems.isEmpty, m.pendingWorkerResults.isEmpty else {
+                return .deferForPending
+            }
+            return .running(active: active, eventGen: m.eventGeneration)
+        }
+
+        switch check {
+        case .disarm:
+            stopWatchdogOnControlQueue()
+        case .deferForPending:
+            return
+        case .running(let active, let eventGen):
+            let nowNs = watchdogNowNs()
+            let count = readWatchdogCallbackCount()
+            if count != watchdogLastCallbackCount {
+                watchdogLastCallbackCount = count
+                watchdogLastProgressNs = watchdogNowNs()
+                return
+            }
+            let stalledNs = nowNs >= watchdogLastProgressNs ? (nowNs - watchdogLastProgressNs) : 0
+            guard stalledNs >= watchdogStallThresholdNs else { return }
+
+            if detachRunningUnitForLossOnControlQueue(
+                active: active,
+                expectedEventGen: eventGen,
+                retainWatch: false,
+                watchdogFailureReason: "Render callback watchdog expired",
+                watchdogExpectedCallbackCount: count
+            ) {
+                drainControlQueue()
+            }
+        }
+    }
+
+    // MARK: - Drain Timer Lifecycle — Preserved Unchanged
 
     private func isActivelyRenderingOnDevice() -> Bool {
         machineLock.withLock { m in
             if case .running = m.phase { return true }
-            // Keep drain suppressed until any detached running unit queued in `pendingItems`
-            // has stopped and emitted its balancing `.willStop`.
+            if case .detachingRunningLoss(_, let willStopPending) = m.phase, willStopPending {
+                return true
+            }
             return m.pendingItems.contains { item in
-                switch item {
-                case .action(.stop(_, let unitToStop)), .action(.start(_, let unitToStop)):
-                    return unitToStop?.emitWillStop == true
-                case .backendEvent:
-                    return false
+                if case .action(.stop(_, let unitToStop?)) = item {
+                    return unitToStop.emitWillStop
                 }
+                return false
             }
         }
     }
@@ -3211,10 +3088,9 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             return
         }
 
-        let hasPullNow = pullStateLock.withLock { $0 }
-        if hasPullNow && !isActivelyRenderingOnDevice() && !suppressDrainForCommit {
+        if hasPull && !isActivelyRenderingOnDevice() && !suppressDrainForCommit {
             ensureDrainTimerRunningOnControlQueue()
-        } else if !hasPullNow {
+        } else if !hasPull {
             stopDrainTimerIfActiveOnControlQueue(emitWillStop: true)
         }
     }
@@ -3232,10 +3108,8 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         // Deliver `.willStart(..., onDevice: false)` before arming the drain timer.
         emitStreamEvent(.willStart(Self.drainTiming, onDevice: false))
 
-        // Recheck in case `onStreamEvent` detached the pull or tore down `self`.
         let tornDown = machineLock.withLock { $0.isTornDown }
-        let hasPullNow = pullStateLock.withLock { $0 }
-        guard hasPullNow && !tornDown && !isActivelyRenderingOnDevice() && !suppressDrainForCommit else {
+        guard hasPull && !tornDown && !isActivelyRenderingOnDevice() && !suppressDrainForCommit else {
             if !tornDown {
                 emitStreamEvent(.willStop)
             }
@@ -3250,7 +3124,6 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         mic_output_rt_set_drain_generation(rtStateBox.raw, generation)
         mic_output_rt_set_drain_enabled(rtStateBox.raw, true)
 
-        // Preserve real-time cadence across handoffs so rapid device/drain transitions cannot starve the pull.
         let nowNs = mic_output_rt_now_ns(rtStateBox.raw)
         let lastPullNs = mic_output_rt_last_pull_ns(rtStateBox.raw)
         let intervalNs = UInt64(drainIntervalMs) * 1_000_000
@@ -3270,7 +3143,6 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         )
         let rtStateBox = self.rtStateBox
         timer.setEventHandler {
-            // Lock-free stale tick check; DispatchSourceTimer coalesces missed periods so we skip them.
             _ = mic_output_rt_drain_tick_for_generation(
                 rtStateBox.raw,
                 BlackHoleOutput.drainFramesPerTick,
@@ -3293,8 +3165,6 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             timer.cancel()
             drainTimer = nil
         }
-        // Drain queue is serial and never calls back into controlQueue, so this barrier
-        // guarantees any in-flight drain tick has completely returned.
         drainQueue.sync {}
 
         if emitWillStop {
@@ -3304,7 +3174,7 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
 
     // MARK: - Ordered State & Stream Event Publication
 
-    private func publishStateLocked(token: UInt64, state: OutputState, machine m: inout Machine) {
+    private func publishStateLocked(token: UInt64, state: OutputState, state m: inout SharedState) {
         guard !m.isTornDown, m.latestCommandToken == token else { return }
         m.reportedState = state
         if m.lastNotifiedToken == token && m.lastNotifiedState == state {
@@ -3313,15 +3183,22 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         m.lastNotifiedToken = token
         m.lastNotifiedState = state
         let publishedNs = DispatchTime.now().uptimeNanoseconds
-        enqueueNotificationLocked(.state(token, state, publishedNs: publishedNs), machine: &m)
+        m.testingMachineSeq &+= 1
+        let seq = m.testingMachineSeq
+        enqueueNotificationLocked(.state(token, state, publishedNs: publishedNs, machineSeq: seq), state: &m)
     }
 
-    private func enqueueDeviceReturnedLocked(machine m: inout Machine) {
+    private func enqueueDeviceReturnedLocked(token: UInt64, serviceGeneration: UInt64, state m: inout SharedState) {
         let enqueuedNs = DispatchTime.now().uptimeNanoseconds
-        enqueueNotificationLocked(.deviceReturned(enqueuedNs: enqueuedNs), machine: &m)
+        m.testingMachineSeq &+= 1
+        let seq = m.testingMachineSeq
+        enqueueNotificationLocked(
+            .deviceReturned(token: token, serviceGeneration: serviceGeneration, enqueuedNs: enqueuedNs, machineSeq: seq),
+            state: &m
+        )
     }
 
-    private func enqueueNotificationLocked(_ notification: Notification, machine m: inout Machine) {
+    private func enqueueNotificationLocked(_ notification: Notification, state m: inout SharedState) {
         guard !m.isTornDown else { return }
         m.pendingNotifications.append(notification)
         if !m.drainingNotifications {
@@ -3340,12 +3217,23 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                 (@Sendable (UInt64, OutputState) -> Void)?,
                 (@Sendable () -> Void)?
             )? = machineLock.withLock { m in
-                guard !m.isTornDown, !m.pendingNotifications.isEmpty else {
+                guard !m.isTornDown else {
                     m.drainingNotifications = false
                     return nil
                 }
-                let item = m.pendingNotifications.removeFirst()
-                return (item, m.testingOnPublishedNotification, m.onState, m.onDeviceReturned)
+                while !m.pendingNotifications.isEmpty {
+                    let item = m.pendingNotifications.removeFirst()
+                    if case .deviceReturned(let token, let serviceGeneration, _, _) = item {
+                        guard m.wanted,
+                              m.latestCommandToken == token,
+                              m.serviceGeneration == serviceGeneration else {
+                            continue
+                        }
+                    }
+                    return (item, m.testingOnPublishedNotification, m.onState, m.onDeviceReturned)
+                }
+                m.drainingNotifications = false
+                return nil
             }
 
             guard let (notification, testingObserver, onStateHandler, onDeviceReturnedHandler) = next else {
@@ -3353,21 +3241,18 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             }
 
             switch notification {
-            case .state(let token, let state, let publishedNs):
-                testingObserver?(.state(token: token, state: state, publishedNs: publishedNs))
+            case .state(let token, let state, let publishedNs, let machineSeq):
+                testingObserver?(.state(token: token, state: state, publishedNs: publishedNs, machineSeq: machineSeq))
                 onStateHandler?(token, state)
-            case .deviceReturned(let enqueuedNs):
-                testingObserver?(.deviceReturned(enqueuedNs: enqueuedNs))
+            case .deviceReturned(_, _, let enqueuedNs, let machineSeq):
+                testingObserver?(.deviceReturned(enqueuedNs: enqueuedNs, machineSeq: machineSeq))
                 onDeviceReturnedHandler?()
             }
         }
     }
 
     private func emitStreamEvent(_ event: StreamEvent) {
-        let handler: (@Sendable (StreamEvent) -> Void)? = machineLock.withLock { m in
-            guard !m.isTornDown else { return nil }
-            return m.onStreamEvent
-        }
+        let handler = machineLock.withLock { $0.isTornDown ? nil : $0.onStreamEvent }
         handler?(event)
     }
 }

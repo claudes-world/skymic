@@ -8,7 +8,11 @@ struct MicLinkApp: App {
 
     var body: some Scene {
         WindowGroup {
-            LinkedSenderView(model: composer.model, actions: composer.senderActions)
+            LinkedSenderView(
+                model: composer.effectiveModel,
+                actions: composer.senderActions,
+                floatingHostView: composer.floatingHostViewBuilder
+            )
                 .sheet(
                     isPresented: $composer.isPairingPresented,
                     onDismiss: { composer.handlePairingSheetDismissed() }

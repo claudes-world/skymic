@@ -139,7 +139,7 @@ final class MacStateRenderTests: XCTestCase {
         // 1. `recovering` maps explicitly to `.recovering` (never falling back to `.interrupted`).
         XCTAssertEqual(SenderPauseReason(captureStateName: CaptureStateWireName.name(for: .recovering)), .recovering)
         XCTAssertEqual(ReceiverStateCatalog.pausedRecovering.connection, .paused(.recovering))
-        XCTAssertEqual(ReceiverStateCatalog.pausedRecovering.connectionStateTitle, "Restarting Microphone on iPad")
+        XCTAssertEqual(ReceiverStateCatalog.pausedRecovering.connectionStateTitle, "Restarting Microphone")
         XCTAssertEqual(ReceiverStateCatalog.pausedRecovering.statusBadgeText, "Paused")
 
         // 2. Drive a real ReceiverMachine through
@@ -217,7 +217,7 @@ final class MacStateRenderTests: XCTestCase {
         )
         XCTAssertFalse(pausedRecModel.controlDelayed)
         XCTAssertEqual(pausedRecModel.connection, .paused(.recovering))
-        XCTAssertEqual(pausedRecModel.connectionStateTitle, "Restarting Microphone on iPad")
+        XCTAssertEqual(pausedRecModel.connectionStateTitle, "Restarting Microphone")
 
         // Missing control while paused exposes `.stalled(.missingControl, ...)`!
         let pausedSenderAlarm = receiver.state.alarms.first { $0.kind == .sender && $0.link == linkID }!

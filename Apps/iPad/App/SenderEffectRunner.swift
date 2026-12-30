@@ -10,6 +10,68 @@ import os
 
 // MARK: - Sender Effect Runner (Single Serialized Event Loop, Zero Rules of Its Own)
 
+/// Origin of a mute or unmute request serialized on `SenderEffectRunner`'s queue.
+public enum SenderMuteOrigin: Equatable, Sendable {
+    /// Normal Mute / Unmute button in the main app (or debug mute command).
+    case appButton
+    /// Floating Picture-in-Picture Pause (`setPlaying(false)`).
+    case floatingWindowPause
+    /// Floating Picture-in-Picture Play (`setPlaying(true)`), carrying two-tap confirmation and known interruption generation.
+    case floatingWindowPlay(twoTapConfirmed: Bool, knownCaptureInterruptionGeneration: UInt64)
+    /// Session-scoped surface such as Dynamic Island / Live Activity (`setMuteIfCurrentSession`).
+    case sessionSurface
+}
+
+#if DEBUG
+/// Internal serialization seam for deterministic 100,000-sequence property tests.
+/// Release builds use `SenderEffectRunner.runnerQueue` directly with zero indirection.
+protocol RunnerSerialExecuting: AnyObject, Sendable {
+    func async(_ work: @escaping @Sendable () -> Void)
+    func sync<T>(_ work: () -> T) -> T
+}
+
+final class DispatchQueueRunnerExecutor: RunnerSerialExecuting, @unchecked Sendable {
+    let queue = DispatchQueue(label: "do.claude.skymic.sender.effectrunner", qos: .userInitiated)
+    private let key = DispatchSpecificKey<UInt8>()
+
+    init() {
+        queue.setSpecific(key: key, value: 1)
+    }
+
+    func async(_ work: @escaping @Sendable () -> Void) {
+        queue.async(execute: work)
+    }
+
+    func sync<T>(_ work: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: key) != nil {
+            return work()
+        }
+        return queue.sync(execute: work)
+    }
+}
+
+/// Optional synchronous test-only seams avoiding Swift `Task` creation during 100,000-sequence property runs.
+/// Excluded from Release builds; production adapters never conform to these protocols.
+protocol SyncSenderSignalingChannelHandle: SenderSignalingChannelHandle {
+    func negotiateSync(session: UUID, offerSDP: Data) -> Result<Data, SignalFailure>
+    func closeSync()
+}
+
+protocol SyncSenderSignalingClientDriving: SenderSignalingClientDriving {
+    func openSessionSync(
+        peer: PeerRecord,
+        localID: DeviceID,
+        store: any PairingStore
+    ) -> Result<any SenderSignalingChannelHandle, SignalFailure>
+}
+
+protocol SyncSenderRTCLinkHandle: SenderRTCLinkHandle {
+    func prepareOfferSync() -> Result<Data, SignalFailure>
+    func applyAnswerSync(_ answerData: Data) -> Result<Void, SignalFailure>
+    func closeSync(reason: SignalFailure)
+}
+#endif
+
 public struct SenderRunnerSnapshot: Sendable {
     public let generation: UInt64
     public let machine: SenderMachine
@@ -20,6 +82,40 @@ public struct SenderRunnerSnapshot: Sendable {
     public let networkQuality: NetworkQualityMetrics
     public let txAudioPackets: UInt64
     public let inputLevelDBFS: Float
+    public let requiresTwoTapUnmute: Bool
+    public let isAudioInterrupted: Bool
+    public let captureInterruptionGeneration: UInt64
+    public let muteOrder: UInt64
+
+    public init(
+        generation: UInt64,
+        machine: SenderMachine,
+        nowMs: UInt64,
+        recoveryReason: RecoveryReason?,
+        haltReason: HaltReason?,
+        storeErrorMessage: String?,
+        networkQuality: NetworkQualityMetrics,
+        txAudioPackets: UInt64,
+        inputLevelDBFS: Float,
+        requiresTwoTapUnmute: Bool = false,
+        isAudioInterrupted: Bool = false,
+        captureInterruptionGeneration: UInt64 = 0,
+        muteOrder: UInt64 = 0
+    ) {
+        self.generation = generation
+        self.machine = machine
+        self.nowMs = nowMs
+        self.recoveryReason = recoveryReason
+        self.haltReason = haltReason
+        self.storeErrorMessage = storeErrorMessage
+        self.networkQuality = networkQuality
+        self.txAudioPackets = txAudioPackets
+        self.inputLevelDBFS = inputLevelDBFS
+        self.requiresTwoTapUnmute = requiresTwoTapUnmute
+        self.isAudioInterrupted = isAudioInterrupted
+        self.captureInterruptionGeneration = captureInterruptionGeneration
+        self.muteOrder = muteOrder
+    }
 
     public static func initial(nowMs: UInt64 = 0) -> SenderRunnerSnapshot {
         SenderRunnerSnapshot(
@@ -50,9 +146,17 @@ public final class SenderEffectRunner: @unchecked Sendable {
         var isGateOpen: Bool = false
     }
 
+    #if DEBUG
+    private static let fallbackDebugQueue = DispatchQueue(label: "do.claude.skymic.sender.fallback", qos: .userInitiated)
+    private var runnerExecutor: any RunnerSerialExecuting = DispatchQueueRunnerExecutor()
+    var runnerQueue: DispatchQueue {
+        (runnerExecutor as? DispatchQueueRunnerExecutor)?.queue ?? Self.fallbackDebugQueue
+    }
+    #else
     let runnerQueue = DispatchQueue(label: "do.claude.skymic.sender.effectrunner", qos: .userInitiated)
     private let runnerQueueKey = DispatchSpecificKey<UInt8>()
-    private let teardownQueue = DispatchQueue(label: "do.claude.skymic.sender.teardown", qos: .utility)
+    #endif
+    private lazy var teardownQueue = DispatchQueue(label: "do.claude.skymic.sender.teardown", qos: .utility)
 
     private let localID: DeviceID
     private let store: any PairingStore
@@ -64,9 +168,10 @@ public final class SenderEffectRunner: @unchecked Sendable {
     private let newID: @Sendable () -> UUID
     private let requestRecordPermission: @Sendable () async -> Bool
     private let checkRecordPermissionStatus: @Sendable () -> CapturePermission
+    private let muteStateStore: (any MuteStatePersisting)?
     public let diagnostics: SenderDiagnosticsLog
 
-    // All mutable state below is accessed strictly on `runnerQueue`.
+    // All mutable state below is accessed strictly on `runnerExecutor` (`runnerQueue`).
     var machine: SenderMachine
     var links: [UUID: ActiveLinkEntry] = [:]
     var isShutDown: Bool = false
@@ -83,6 +188,16 @@ public final class SenderEffectRunner: @unchecked Sendable {
     private var lastLoggedStatus: SenderConnectionStatus = .stopped
     private var lastLoggedCapture: String = CaptureStateWireName.name(for: .off)
     private var lastLoggedSending: Bool = false
+
+    // Authoritative mute ownership, persistence, and interruption tracking
+    // — accessed strictly on `runnerQueue`, never on the audio thread.
+    private var requiresTwoTapUnmute: Bool
+    private var lastPersistedMuteState: PersistedMuteState
+    private var isExternalAudioInterrupted: Bool = false
+    private var externalInterruptionEpoch: UInt64?
+    private var latestCaptureInterruptionGen: UInt64 = 0
+    private var captureInterruptionGeneration: UInt64 = 0
+    private var muteOrder: UInt64 = 0
 
     #if DEBUG
     struct DebugControlEchoState {
@@ -147,6 +262,29 @@ public final class SenderEffectRunner: @unchecked Sendable {
     var debugCaptureMuteHistory: [Bool] = []
     #endif
 
+    public static func defaultRequestRecordPermission() async -> Bool {
+        if MicrophoneCapture.isSimulatorToneEnabled {
+            return true
+        }
+        return await AVAudioApplication.requestRecordPermission()
+    }
+
+    public static func defaultCheckRecordPermissionStatus() -> CapturePermission {
+        if MicrophoneCapture.isSimulatorToneEnabled {
+            return .granted
+        }
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            return .granted
+        case .denied:
+            return .denied
+        case .undetermined:
+            return .undetermined
+        @unknown default:
+            return .undetermined
+        }
+    }
+
     public init(
         localID: DeviceID,
         store: any PairingStore,
@@ -156,29 +294,12 @@ public final class SenderEffectRunner: @unchecked Sendable {
         clock: any MonotonicClock = ContinuousMonotonicClock(),
         alarmScheduler: (any AlarmScheduling)? = nil,
         newID: @escaping @Sendable () -> UUID = UUID.init,
-        requestRecordPermission: @escaping @Sendable () async -> Bool = {
-            if MicrophoneCapture.isSimulatorToneEnabled {
-                return true
-            }
-            return await AVAudioApplication.requestRecordPermission()
-        },
-        checkRecordPermissionStatus: @escaping @Sendable () -> CapturePermission = {
-            if MicrophoneCapture.isSimulatorToneEnabled {
-                return .granted
-            }
-            switch AVAudioApplication.shared.recordPermission {
-            case .granted:
-                return .granted
-            case .denied:
-                return .denied
-            case .undetermined:
-                return .undetermined
-            @unknown default:
-                return .undetermined
-            }
-        },
+        requestRecordPermission: @escaping @Sendable () async -> Bool = SenderEffectRunner.defaultRequestRecordPermission,
+        checkRecordPermissionStatus: @escaping @Sendable () -> CapturePermission = SenderEffectRunner.defaultCheckRecordPermissionStatus,
         diagnostics: SenderDiagnosticsLog = SenderDiagnosticsLog(),
-        initialMachine: SenderMachine = SenderMachine()
+        initialMachine: SenderMachine = SenderMachine(),
+        muteStateStore: (any MuteStatePersisting)? = nil,
+        initialRequiresTwoTapUnmute: Bool = false
     ) {
         self.localID = localID
         self.store = store
@@ -190,17 +311,74 @@ public final class SenderEffectRunner: @unchecked Sendable {
         self.newID = newID
         self.requestRecordPermission = requestRecordPermission
         self.checkRecordPermissionStatus = checkRecordPermissionStatus
+        self.muteStateStore = muteStateStore
         self.diagnostics = diagnostics
         self.machine = initialMachine
+        self.requiresTwoTapUnmute = initialRequiresTwoTapUnmute
+        self.lastPersistedMuteState = PersistedMuteState(
+            muted: initialMachine.state.muted,
+            requiresTwoTapUnmute: initialRequiresTwoTapUnmute
+        )
+        #if !DEBUG
         self.runnerQueue.setSpecific(key: runnerQueueKey, value: 1)
+        #endif
+        self.capture.muted = initialMachine.state.muted
     }
+
+    #if DEBUG
+    convenience init(
+        localID: DeviceID,
+        store: any PairingStore,
+        capture: any SenderCaptureDriving,
+        signaling: any SenderSignalingClientDriving,
+        rtcFactory: any SenderRTCLinkCreating,
+        clock: any MonotonicClock = ContinuousMonotonicClock(),
+        alarmScheduler: (any AlarmScheduling)? = nil,
+        newID: @escaping @Sendable () -> UUID = UUID.init,
+        requestRecordPermission: @escaping @Sendable () async -> Bool = SenderEffectRunner.defaultRequestRecordPermission,
+        checkRecordPermissionStatus: @escaping @Sendable () -> CapturePermission = SenderEffectRunner.defaultCheckRecordPermissionStatus,
+        diagnostics: SenderDiagnosticsLog = SenderDiagnosticsLog(),
+        initialMachine: SenderMachine = SenderMachine(),
+        muteStateStore: (any MuteStatePersisting)? = nil,
+        initialRequiresTwoTapUnmute: Bool = false,
+        runnerExecutor: (any RunnerSerialExecuting)?
+    ) {
+        self.init(
+            localID: localID,
+            store: store,
+            capture: capture,
+            signaling: signaling,
+            rtcFactory: rtcFactory,
+            clock: clock,
+            alarmScheduler: alarmScheduler,
+            newID: newID,
+            requestRecordPermission: requestRecordPermission,
+            checkRecordPermissionStatus: checkRecordPermissionStatus,
+            diagnostics: diagnostics,
+            initialMachine: initialMachine,
+            muteStateStore: muteStateStore,
+            initialRequiresTwoTapUnmute: initialRequiresTwoTapUnmute
+        )
+        if let runnerExecutor {
+            self.runnerExecutor = runnerExecutor
+        }
+    }
+    #endif
 
     deinit {
         alarmScheduler.cancelAll()
     }
 
+    private func enqueueOnRunner(_ work: @escaping @Sendable () -> Void) {
+        #if DEBUG
+        runnerExecutor.async(work)
+        #else
+        runnerQueue.async(execute: work)
+        #endif
+    }
+
     public func setObserver(_ observer: (@Sendable (SenderRunnerSnapshot) -> Void)?) {
-        runnerQueue.async {
+        enqueueOnRunner {
             guard !self.isShutDown else { return }
             self.onSnapshot = observer
             self.publishSnapshotLocked(nowMs: self.clock.nowMs())
@@ -209,7 +387,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
 
     /// Asynchronously requests a fresh generation-numbered snapshot (never blocks caller / MainActor).
     public func requestTelemetryRefreshAsync() {
-        runnerQueue.async {
+        enqueueOnRunner {
             guard !self.isShutDown else { return }
             self.publishSnapshotLocked(nowMs: self.clock.nowMs())
         }
@@ -217,7 +395,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
 
     /// Asynchronously captures a diagnostics snapshot off the MainActor.
     public func diagnosticsSnapshotAsync(_ completion: @escaping @Sendable (SenderDiagnosticsSnapshot) -> Void) {
-        runnerQueue.async {
+        enqueueOnRunner {
             let nowMs = self.clock.nowMs()
             let stats = self.activeLinkStatsLocked()
             let snap = self.diagnostics.snapshot(
@@ -262,7 +440,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
     }
 
     public func dismissStoreError() {
-        runnerQueue.async {
+        enqueueOnRunner {
             guard !self.isShutDown else { return }
             self.storeErrorMessage = nil
             self.publishSnapshotLocked(nowMs: self.clock.nowMs())
@@ -270,7 +448,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
     }
 
     public func clearHaltReason() {
-        runnerQueue.async {
+        enqueueOnRunner {
             guard !self.isShutDown else { return }
             self.haltReason = nil
             self.publishSnapshotLocked(nowMs: self.clock.nowMs())
@@ -279,7 +457,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
 
     /// Feeds one event asynchronously into the serialized runner loop.
     public func send(_ event: Event) {
-        runnerQueue.async {
+        enqueueOnRunner {
             guard !self.isShutDown else { return }
             self.processEventOnQueue(event)
         }
@@ -293,22 +471,196 @@ public final class SenderEffectRunner: @unchecked Sendable {
         }
     }
 
-    /// Serializes a mute toggle on `runnerQueue`, computing the inverse directly from the runner's
-    /// authoritative `machine.state.muted` so rapid taps never rely on a delayed UI snapshot.
-    public func toggleMute() {
-        runnerQueue.async {
-            guard !self.isShutDown else { return }
-            self.processEventOnQueue(.mute(!self.machine.state.muted))
+    /// Serializes an explicit mute request (`true` = mute) unconditionally on `runnerQueue`
+    /// in exact FIFO order without dropping unchanged values. Never toggles against stale state.
+    /// UI surfaces MUST route unmute (`false`) through `setMuteIfCurrentSession` (or
+    /// `setUnmuteWhileStopped` for the main app button while stopped) so every unmute is epoch-checked.
+    public func setMute(
+        _ muted: Bool,
+        origin: SenderMuteOrigin = .appButton,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        enqueueOnRunner {
+            guard !self.isShutDown else {
+                completion?(false)
+                return
+            }
+            let nowMs = self.clock.nowMs()
+            self.drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+            self.applyMuteTransitionLocked(muted: muted, nowMs: nowMs)
+            completion?(true)
         }
     }
 
-    /// One definitive, idempotent shutdown: steps `Event.shutdown` and drains all returned
-    /// cleanup effects in exact order before marking the runner closed, cancelling residual tasks
-    /// and alarms, and disposing any residual links.
+    /// Processes a session-scoped mute/unmute request (e.g. from Floating Control, App button while
+    /// running, or Live Activity / Dynamic Island) directly on `runnerQueue` after checking the
+    /// expected capture epoch, `activeCaptureEpoch`, `wanted`, `captureStarted`, capture state,
+    /// and optional `expectedMuteOrder` (for unmute).
+    public func setMuteIfCurrentSession(
+        expectedEpoch: UInt64,
+        muted: Bool,
+        expectedMuteOrder: UInt64? = nil,
+        requireActiveAudioPath: Bool = false,
+        origin: SenderMuteOrigin = .sessionSurface,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        enqueueOnRunner {
+            let accepted = self.applySessionScopedMuteLocked(
+                expectedEpoch: expectedEpoch,
+                muted: muted,
+                expectedMuteOrder: expectedMuteOrder,
+                requireActiveAudioPath: requireActiveAudioPath,
+                origin: origin
+            )
+            completion?(accepted)
+        }
+    }
+
+    #if DEBUG
+    /// Synchronous variant of `setMuteIfCurrentSession` for deterministic unit tests.
+    @discardableResult
+    public func setMuteIfCurrentSessionSync(
+        expectedEpoch: UInt64,
+        muted: Bool,
+        expectedMuteOrder: UInt64? = nil,
+        requireActiveAudioPath: Bool = false,
+        origin: SenderMuteOrigin = .sessionSurface
+    ) -> Bool {
+        performOnRunnerSync {
+            self.applySessionScopedMuteLocked(
+                expectedEpoch: expectedEpoch,
+                muted: muted,
+                expectedMuteOrder: expectedMuteOrder,
+                requireActiveAudioPath: requireActiveAudioPath,
+                origin: origin
+            )
+        }
+    }
+    #endif
+
+    /// Deliberate unmute from the normal app button while the user sees Stopped state:
+    /// checks that `expectedEpoch` (and optional `expectedMuteOrder`) is still current and the
+    /// session is still stopped (`!wanted`), then clears saved mute for the next Start.
+    public func setUnmuteWhileStopped(
+        expectedEpoch: UInt64,
+        expectedMuteOrder: UInt64? = nil,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        enqueueOnRunner {
+            let accepted = self.applyAppButtonUnmuteWhileStoppedLocked(
+                expectedEpoch: expectedEpoch,
+                expectedMuteOrder: expectedMuteOrder
+            )
+            completion?(accepted)
+        }
+    }
+
+    /// Records an interruption onset emitted directly by the capture owner (including
+    /// `.microphoneCoveredOrMuted` / `.builtInMicMuted` and `.needsUserStart`) on `runnerQueue`
+    /// independently of whether Floating Control is enabled, saving immediately.
+    public func recordCaptureInterruptionOnset(epoch: UInt64, captureGen: UInt64 = 0) {
+        enqueueOnRunner {
+            guard !self.isShutDown else { return }
+            let nowMs = self.clock.nowMs()
+            self.drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+            guard self.machine.state.epoch == epoch,
+                  self.activeCaptureEpoch == epoch,
+                  self.machine.state.wanted,
+                  self.machine.state.captureStarted
+            else { return }
+            if captureGen > self.latestCaptureInterruptionGen {
+                self.latestCaptureInterruptionGen = captureGen
+            }
+            self.recordInterruptionOnsetLocked(nowMs: nowMs)
+            self.publishSnapshotLocked(nowMs: nowMs)
+        }
+    }
+
+    /// Clears a latched external interruption when capture authoritatively recovers to `.running`
+    /// with a matching generation (or on a new capture epoch) without receiving an `.ended`
+    /// notification. Preserves `requiresTwoTapUnmute`.
+    public func recordCaptureRecovered(epoch: UInt64, captureGen: UInt64) {
+        enqueueOnRunner {
+            guard !self.isShutDown else { return }
+            let nowMs = self.clock.nowMs()
+            self.drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+            guard self.machine.state.epoch == epoch,
+                  self.activeCaptureEpoch == epoch,
+                  self.machine.state.wanted,
+                  self.machine.state.captureStarted,
+                  self.isExternalAudioInterrupted
+            else { return }
+            let isNewStart = (self.externalInterruptionEpoch != epoch)
+            let isMatchingRecovery = (self.externalInterruptionEpoch == epoch)
+                && captureGen > 0
+                && captureGen == self.latestCaptureInterruptionGen
+            guard isNewStart || isMatchingRecovery else { return }
+            self.clearExternalAudioInterruptionLatchLocked()
+            self.publishSnapshotLocked(nowMs: nowMs)
+        }
+    }
+
+    /// Records an audio session interruption onset on `runnerQueue` whether Floating Control is
+    /// enabled or disabled, persisting the two-tap requirement immediately.
+    public func recordAudioInterruptionBegan() {
+        enqueueOnRunner {
+            guard !self.isShutDown else { return }
+            let nowMs = self.clock.nowMs()
+            self.drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+            self.isExternalAudioInterrupted = true
+            self.externalInterruptionEpoch = self.activeCaptureEpoch
+            self.recordInterruptionOnsetLocked(nowMs: nowMs)
+            self.publishSnapshotLocked(nowMs: nowMs)
+        }
+    }
+
+    /// Records audio session interruption end on `runnerQueue`, keeping the two-tap requirement
+    /// persisted until an accepted deliberate unmute.
+    public func recordAudioInterruptionEnded() {
+        enqueueOnRunner {
+            guard !self.isShutDown else { return }
+            let nowMs = self.clock.nowMs()
+            self.drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+            self.clearExternalAudioInterruptionLatchLocked()
+            self.requiresTwoTapUnmute = true
+            self.persistMuteStateIfNeededLocked()
+            self.publishSnapshotLocked(nowMs: nowMs)
+        }
+    }
+
+    /// Records media services reset on `runnerQueue`, persisting the two-tap requirement
+    /// whether Floating Control is enabled or disabled.
+    public func recordMediaServicesReset() {
+        enqueueOnRunner {
+            guard !self.isShutDown else { return }
+            let nowMs = self.clock.nowMs()
+            self.drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+            self.recordInterruptionOnsetLocked(nowMs: nowMs, isMediaReset: true)
+            self.publishSnapshotLocked(nowMs: nowMs)
+        }
+    }
+
+    /// Records an external two-tap requirement (such as PiP window suspension) on `runnerQueue`,
+    /// saving `(muted, requiresTwoTapUnmute: true)` together immediately.
+    public func recordRequiresTwoTapUnmute() {
+        enqueueOnRunner {
+            guard !self.isShutDown else { return }
+            let nowMs = self.clock.nowMs()
+            self.drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+            self.requiresTwoTapUnmute = true
+            self.persistMuteStateIfNeededLocked()
+            self.publishSnapshotLocked(nowMs: nowMs)
+        }
+    }
+
+    /// One definitive, idempotent shutdown: drains all queued events on `runnerQueue` first,
+    /// steps `Event.shutdown`, persists final authoritative `(muted, requiresTwoTapUnmute)`
+    /// directly from `runnerQueue`, and disposes all residual resources.
     public func shutdown() {
         performOnRunnerSync {
             guard !self.isShutDown else { return }
             self.processEventOnQueue(.shutdown)
+            self.persistMuteStateIfNeededLocked(force: true)
             self.isShutDown = true
             self.runnerGeneration &+= 1
             self.pendingPermissionEpoch = nil
@@ -318,6 +670,8 @@ public final class SenderEffectRunner: @unchecked Sendable {
             if self.activeCaptureEpoch != nil {
                 self.activeCaptureEpoch = nil
                 self.capture.onState = nil
+                self.capture.onInterruptionOnset = nil
+                self.capture.onCaptureRecovered = nil
                 self.capture.stop()
             }
             let allIDs = Array(self.links.keys)
@@ -328,20 +682,193 @@ public final class SenderEffectRunner: @unchecked Sendable {
         }
     }
 
+    // MARK: - Authoritative Mute Ownership, Persistence & Interruption Helpers (`runnerQueue` Only)
+
+    static func isInterruptedCaptureState(_ state: CaptureState) -> Bool {
+        switch state {
+        case .interrupted, .microphoneCoveredOrMuted:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func isAudioPathActiveToMacLocked(nowMs: UInt64) -> Bool {
+        guard machine.state.wanted,
+              machine.state.captureStarted,
+              machine.state.capture == .running,
+              let active = machine.state.active,
+              active.healthy,
+              active.committed,
+              active.ice,
+              active.dtls,
+              let boundary = active.boundary,
+              active.selected == boundary,
+              active.chosen,
+              active.output,
+              let lastAudio = active.lastAudio,
+              nowMs >= lastAudio,
+              (nowMs - lastAudio) <= Timing.senderSendingIndicatorMaxAudioAgeMs
+        else {
+            return false
+        }
+        return true
+    }
+
+    private func persistMuteStateIfNeededLocked(force: Bool = false) {
+        guard let muteStateStore else { return }
+        let next = PersistedMuteState(
+            muted: machine.state.muted,
+            requiresTwoTapUnmute: requiresTwoTapUnmute
+        )
+        guard force || next != lastPersistedMuteState else { return }
+        lastPersistedMuteState = next
+        muteStateStore.save(muted: next.muted, requiresTwoTapUnmute: next.requiresTwoTapUnmute)
+    }
+
+    private func clearExternalAudioInterruptionLatchLocked() {
+        isExternalAudioInterrupted = false
+        externalInterruptionEpoch = nil
+    }
+
+    private func recordInterruptionOnsetLocked(nowMs: UInt64, isMediaReset: Bool = false) {
+        requiresTwoTapUnmute = true
+        captureInterruptionGeneration &+= 1
+        if isMediaReset {
+            clearExternalAudioInterruptionLatchLocked()
+        }
+        persistMuteStateIfNeededLocked()
+    }
+
+    private func applyMuteTransitionLocked(
+        muted: Bool,
+        nowMs: UInt64
+    ) {
+        let wasMuted = machine.state.muted
+        stepAndExecuteLocked(.mute(muted), nowMs: nowMs)
+        let nowMuted = machine.state.muted
+        muteOrder &+= 1
+
+        if !muted,
+           wasMuted,
+           !nowMuted,
+           !isExternalAudioInterrupted,
+           !Self.isInterruptedCaptureState(machine.state.capture)
+        {
+            requiresTwoTapUnmute = false
+        }
+
+        // Persist accepted mute + two-tap state on runnerQueue BEFORE confirmation goes out.
+        persistMuteStateIfNeededLocked()
+        publishSnapshotLocked(nowMs: nowMs)
+    }
+
+    private func applySessionScopedMuteLocked(
+        expectedEpoch: UInt64,
+        muted: Bool,
+        expectedMuteOrder: UInt64?,
+        requireActiveAudioPath: Bool,
+        origin: SenderMuteOrigin
+    ) -> Bool {
+        guard !isShutDown else { return false }
+        let nowMs = clock.nowMs()
+        drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+
+        guard machine.state.epoch == expectedEpoch,
+              activeCaptureEpoch == expectedEpoch,
+              machine.state.wanted,
+              machine.state.captureStarted
+        else {
+            return false
+        }
+
+        if muted {
+            switch machine.state.capture {
+            case .permissionDenied, .needsUserStart, .hardwareFailure:
+                return false
+            case .off, .starting, .recovering, .running, .interrupted,
+                 .noInputAvailable, .microphoneCoveredOrMuted, .needsForeground:
+                break
+            }
+            applyMuteTransitionLocked(muted: true, nowMs: nowMs)
+            return true
+        } else {
+            guard machine.state.capture == .running,
+                  !isExternalAudioInterrupted,
+                  capture.muted,
+                  machine.state.muted
+            else {
+                return false
+            }
+
+            if let expectedMuteOrder, muteOrder != expectedMuteOrder {
+                return false
+            }
+
+            if requireActiveAudioPath {
+                guard isAudioPathActiveToMacLocked(nowMs: nowMs) else {
+                    return false
+                }
+            }
+
+            // Delayed-snapshot defense: PiP Play must satisfy authoritative
+            // `requiresTwoTapUnmute` and `captureInterruptionGeneration` directly on runnerQueue.
+            if case let .floatingWindowPlay(twoTapConfirmed, knownGen) = origin {
+                guard knownGen == captureInterruptionGeneration else {
+                    return false
+                }
+                if requiresTwoTapUnmute && !twoTapConfirmed {
+                    return false
+                }
+            }
+
+            applyMuteTransitionLocked(muted: false, nowMs: nowMs)
+            return true
+        }
+    }
+
+    private func applyAppButtonUnmuteWhileStoppedLocked(
+        expectedEpoch: UInt64,
+        expectedMuteOrder: UInt64?
+    ) -> Bool {
+        guard !isShutDown else { return false }
+        let nowMs = clock.nowMs()
+        drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+
+        guard machine.state.epoch == expectedEpoch,
+              !machine.state.wanted,
+              machine.state.muted
+        else {
+            return false
+        }
+
+        if let expectedMuteOrder, muteOrder != expectedMuteOrder {
+            return false
+        }
+
+        applyMuteTransitionLocked(muted: false, nowMs: nowMs)
+        return true
+    }
+
     // MARK: - Core Serialized Step Loop
 
     func performOnRunnerSync<T>(_ work: () -> T) -> T {
+        #if DEBUG
+        return runnerExecutor.sync(work)
+        #else
         if DispatchQueue.getSpecific(key: runnerQueueKey) != nil {
             return work()
         }
         return runnerQueue.sync(execute: work)
+        #endif
     }
 
     private func wakeForDueAlarms() {
-        runnerQueue.async {
+        enqueueOnRunner {
             guard !self.isShutDown else { return }
             let nowMs = self.clock.nowMs()
             self.drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+            self.persistMuteStateIfNeededLocked()
             self.publishSnapshotLocked(nowMs: nowMs)
         }
     }
@@ -364,6 +891,11 @@ public final class SenderEffectRunner: @unchecked Sendable {
         let nowMs = clock.nowMs()
         drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
 
+        if case let .mute(newMuted) = event {
+            applyMuteTransitionLocked(muted: newMuted, nowMs: nowMs)
+            return
+        }
+
         if case let .fired(ep, al) = event {
             if ep == machine.state.epoch && machine.state.alarms.contains(al) {
                 stepAndExecuteLocked(event, nowMs: nowMs)
@@ -371,13 +903,35 @@ public final class SenderEffectRunner: @unchecked Sendable {
         } else {
             stepAndExecuteLocked(event, nowMs: nowMs)
         }
+        persistMuteStateIfNeededLocked()
         publishSnapshotLocked(nowMs: nowMs)
     }
 
     private func stepAndExecuteLocked(_ event: Event, nowMs: UInt64) {
         let prevWanted = machine.state.wanted
+        let prevEpoch = machine.state.epoch
+        let prevCaptureStarted = machine.state.captureStarted
         let prevActiveID = machine.state.active?.id
         let prevStagedID = machine.state.staged?.id
+
+        // Record onset of every capture interruption (including `.microphoneCoveredOrMuted`
+        // and `.needsUserStart`) on `runnerQueue` whether Floating Control is enabled or disabled,
+        // and persist together with mute before any confirmation snapshot goes out.
+        if case let .capture(ep, capEvent) = event,
+           ep == prevEpoch,
+           activeCaptureEpoch == ep,
+           prevWanted,
+           prevCaptureStarted
+        {
+            switch capEvent {
+            case .interrupted, .microphoneCoveredOrMuted:
+                recordInterruptionOnsetLocked(nowMs: nowMs, isMediaReset: false)
+            case .needsUserStart:
+                recordInterruptionOnsetLocked(nowMs: nowMs, isMediaReset: true)
+            default:
+                break
+            }
+        }
 
         observeIncomingEventForUIContextLocked(event, nowMs: nowMs)
 
@@ -386,6 +940,22 @@ public final class SenderEffectRunner: @unchecked Sendable {
         // Execute every effect in exact order returned by SenderMachine.
         for effect in effects {
             executeEffectLocked(effect, nowMs: nowMs)
+        }
+
+        // Clear a latched external interruption on a new successful capture start (different epoch)
+        // without waiting for an `.ended` notification. Same-session recovery clears the latch
+        // exclusively via the generation-bearing `recordCaptureRecovered(epoch:captureGen:)`.
+        // Two-tap requirement stays.
+        if case let .capture(ep, .running) = event,
+           ep == machine.state.epoch,
+           activeCaptureEpoch == ep,
+           machine.state.wanted,
+           machine.state.captureStarted,
+           machine.state.capture == .running,
+           isExternalAudioInterrupted,
+           externalInterruptionEpoch != ep
+        {
+            clearExternalAudioInterruptionLatchLocked()
         }
 
         // Derive UI halt/recovery state strictly from structured `SenderMachine.terminalReason`
@@ -627,7 +1197,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
             permissionTask = Task { [weak self] in
                 let granted = await debugOverride()
                 guard let self, !Task.isCancelled else { return }
-                self.runnerQueue.async {
+                self.enqueueOnRunner {
                     guard !self.isShutDown, self.runnerGeneration == startGen, self.pendingPermissionEpoch == epoch else { return }
                     self.pendingPermissionEpoch = nil
                     self.permissionTask = nil
@@ -639,7 +1209,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
         #endif
 
         if capture.isSimulatorToneEnabled {
-            runnerQueue.async { [weak self] in
+            enqueueOnRunner { [weak self] in
                 guard let self, !self.isShutDown, self.runnerGeneration == startGen, self.pendingPermissionEpoch == epoch else { return }
                 self.pendingPermissionEpoch = nil
                 self.processEventOnQueue(.permission(epoch, granted: true))
@@ -651,7 +1221,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
         permissionTask = Task { [weak self] in
             let granted = await requester()
             guard let self, !Task.isCancelled else { return }
-            self.runnerQueue.async {
+            self.enqueueOnRunner {
                 guard !self.isShutDown, self.runnerGeneration == startGen, self.pendingPermissionEpoch == epoch else { return }
                 self.pendingPermissionEpoch = nil
                 self.permissionTask = nil
@@ -671,7 +1241,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
                 return
             }
             #endif
-            runnerQueue.async { [weak self] in
+            enqueueOnRunner { [weak self] in
                 guard let self, !self.isShutDown, self.runnerGeneration == startGen, self.pendingPermissionEpoch == epoch else { return }
                 self.pendingPermissionEpoch = nil
                 self.processEventOnQueue(.permission(epoch, granted: true))
@@ -682,7 +1252,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
         let currentStatus = checkRecordPermissionStatus()
         switch currentStatus {
         case .granted:
-            runnerQueue.async { [weak self] in
+            enqueueOnRunner { [weak self] in
                 guard let self, !self.isShutDown, self.runnerGeneration == startGen, self.pendingPermissionEpoch == epoch else { return }
                 self.pendingPermissionEpoch = nil
                 self.permissionTask?.cancel()
@@ -690,7 +1260,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
                 self.processEventOnQueue(.permission(epoch, granted: true))
             }
         case .denied:
-            runnerQueue.async { [weak self] in
+            enqueueOnRunner { [weak self] in
                 guard let self, !self.isShutDown, self.runnerGeneration == startGen, self.pendingPermissionEpoch == epoch else { return }
                 self.pendingPermissionEpoch = nil
                 self.permissionTask?.cancel()
@@ -712,12 +1282,21 @@ public final class SenderEffectRunner: @unchecked Sendable {
         permissionTask = nil
         pendingPermissionEpoch = nil
         activeCaptureEpoch = epoch
+        latestCaptureInterruptionGen = 0
         diagnostics.record(monotonicMs: nowMs, category: "capture", detail: "start epoch=\(epoch) simTone=\(capture.isSimulatorToneEnabled)")
 
         capture.muted = muted
         #if DEBUG
         debugRecordCaptureMuteLocked(muted)
         #endif
+        capture.onInterruptionOnset = { [weak self] captureGen in
+            // Record every capture interruption onset directly on runnerQueue,
+            // never dropped by MainActor state-delivery coalescing and independent of PiP option.
+            self?.recordCaptureInterruptionOnset(epoch: epoch, captureGen: captureGen)
+        }
+        capture.onCaptureRecovered = { [weak self] captureGen in
+            self?.recordCaptureRecovered(epoch: epoch, captureGen: captureGen)
+        }
         capture.onState = { [weak self] newState in
             // Never forward raw CaptureState failure strings into SenderMachine.
             self?.send(.capture(epoch, CaptureEvent(sanitizing: newState)))
@@ -751,6 +1330,8 @@ public final class SenderEffectRunner: @unchecked Sendable {
         guard activeCaptureEpoch == epoch else { return }
         activeCaptureEpoch = nil
         capture.onState = nil
+        capture.onInterruptionOnset = nil
+        capture.onCaptureRecovered = nil
         capture.stop()
         #if DEBUG
         debugRevokeTiming.lastCaptureStoppedHostNs = DebugHostClock.nowNs()
@@ -795,6 +1376,53 @@ public final class SenderEffectRunner: @unchecked Sendable {
             var entry = links[id] ?? ActiveLinkEntry(epoch: epoch, id: id)
             entry.openHandle = handle
 
+            #if DEBUG
+            // Optional synchronous test-only fast path avoiding Task creation in 100k property tests.
+            if let syncSignaling = self.signaling as? any SyncSenderSignalingClientDriving {
+                links[id] = entry
+                let loadedPeer: PeerRecord?
+                do {
+                    let loaded = try self.store.load()
+                    loadedPeer = loaded.active.first { $0.id == device && $0.revision == revision }
+                } catch {
+                    enqueueOnRunner { [weak self] in
+                        guard let self, !self.isShutDown, self.links[id]?.epoch == epoch else { return }
+                        self.processEventOnQueue(.storeFailed("Could not read paired Mac from Keychain"))
+                        self.processEventOnQueue(.link(epoch: epoch, id: id, .opened(.failure(.internalError))))
+                    }
+                    return
+                }
+                guard let peer = loadedPeer else {
+                    enqueueOnRunner { [weak self] in
+                        guard let self, !self.isShutDown, self.links[id]?.epoch == epoch else { return }
+                        self.processEventOnQueue(.link(epoch: epoch, id: id, .opened(.failure(.cancelled))))
+                    }
+                    return
+                }
+                let result = syncSignaling.openSessionSync(peer: peer, localID: self.localID, store: self.store)
+                enqueueOnRunner { [weak self] in
+                    guard let self, !self.isShutDown, var current = self.links[id], current.epoch == epoch else {
+                        if case .success(let ch) = result, let syncCh = ch as? any SyncSenderSignalingChannelHandle {
+                            syncCh.closeSync()
+                        }
+                        return
+                    }
+                    current.openHandle = nil
+                    current.openTask = nil
+                    switch result {
+                    case .success(let channel):
+                        current.channel = channel
+                        self.links[id] = current
+                        self.processEventOnQueue(.link(epoch: epoch, id: id, .opened(.success(channel.boundary))))
+                    case .failure(let failure):
+                        self.links[id] = current
+                        self.processEventOnQueue(.link(epoch: epoch, id: id, .opened(.failure(failure))))
+                    }
+                }
+                return
+            }
+            #endif
+
             // Perform Keychain store read inside the async Task (off runnerQueue and MainActor).
             let signaling = self.signaling
             let localID = self.localID
@@ -807,7 +1435,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
                     let loaded = try store.load()
                     loadedPeer = loaded.active.first { $0.id == device && $0.revision == revision }
                 } catch {
-                    self?.runnerQueue.async {
+                    self?.enqueueOnRunner {
                         guard let self, !self.isShutDown, self.runnerGeneration == gen,
                               self.links[id]?.epoch == epoch
                         else { return }
@@ -818,7 +1446,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
                 }
                 guard !Task.isCancelled else { return }
                 guard let peer = loadedPeer else {
-                    self?.runnerQueue.async {
+                    self?.enqueueOnRunner {
                         guard let self, !self.isShutDown, self.runnerGeneration == gen,
                               self.links[id]?.epoch == epoch
                         else { return }
@@ -826,7 +1454,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
                     }
                     return
                 }
-                self?.runnerQueue.async {
+                self?.enqueueOnRunner {
                     guard let self, !self.isShutDown, self.storeErrorMessage != nil else { return }
                     let lower = self.storeErrorMessage?.lowercased() ?? ""
                     if lower.contains("read") || lower.contains("load") || lower.contains("reload") {
@@ -848,7 +1476,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
                     }
                     return
                 }
-                self.runnerQueue.async {
+                self.enqueueOnRunner {
                     guard !self.isShutDown, var current = self.links[id], current.epoch == epoch else {
                         if case .success(let ch) = result {
                             Task { await ch.close() }
@@ -895,7 +1523,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
                 let rtcLink = try rtcFactory.makeSenderLink(id: id, boundary: boundary)
                 rtcLink.onEvent = { [weak self] linkEvent in
                     guard let self else { return }
-                    self.runnerQueue.async {
+                    self.enqueueOnRunner {
                         guard !self.isShutDown, let current = self.links[id], current.epoch == epoch else { return }
                         #if DEBUG
                         if self.debugSeveredLinks.contains(id) {
@@ -980,10 +1608,19 @@ public final class SenderEffectRunner: @unchecked Sendable {
         case .prepare:
             guard var entry = links[id], entry.epoch == epoch, let rtcLink = entry.rtcLink else { return }
             diagnostics.record(monotonicMs: nowMs, category: "connect", detail: "link=\(linkAlias) prepare")
+            #if DEBUG
+            if let syncLink = rtcLink as? any SyncSenderRTCLinkHandle {
+                let result = syncLink.prepareOfferSync()
+                enqueueOnRunner { [weak self] in
+                    self?.deliverPreparedOnceLocked(epoch: epoch, id: id, result: result)
+                }
+                return
+            }
+            #endif
             let task = Task { [weak self] in
                 let result = await rtcLink.prepareOffer()
                 guard let self else { return }
-                self.runnerQueue.async {
+                self.enqueueOnRunner {
                     self.deliverPreparedOnceLocked(epoch: epoch, id: id, result: result)
                 }
             }
@@ -1004,6 +1641,17 @@ public final class SenderEffectRunner: @unchecked Sendable {
             }
             #endif
             diagnostics.record(monotonicMs: nowMs, category: "connect", detail: "link=\(linkAlias) negotiate offerBytes=\(offer.count)")
+            #if DEBUG
+            if let syncChannel = channel as? any SyncSenderSignalingChannelHandle {
+                links[id] = entry
+                let result = syncChannel.negotiateSync(session: session, offerSDP: offer)
+                enqueueOnRunner { [weak self] in
+                    guard let self, !self.isShutDown, let current = self.links[id], current.epoch == epoch else { return }
+                    self.processEventOnQueue(.link(epoch: epoch, id: id, .negotiated(result)))
+                }
+                return
+            }
+            #endif
             let task = Task { [weak self] in
                 let result = await channel.negotiate(
                     session: session,
@@ -1011,7 +1659,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
                     timeoutMs: Timing.senderNegotiationTimeoutMs
                 )
                 guard let self else { return }
-                self.runnerQueue.async {
+                self.enqueueOnRunner {
                     guard !self.isShutDown, let current = self.links[id], current.epoch == epoch else { return }
                     switch result {
                     case .success(let answer):
@@ -1042,10 +1690,19 @@ public final class SenderEffectRunner: @unchecked Sendable {
         case let .applyAnswer(answerData):
             guard var entry = links[id], entry.epoch == epoch, let rtcLink = entry.rtcLink else { return }
             diagnostics.record(monotonicMs: nowMs, category: "connect", detail: "link=\(linkAlias) apply_answer")
+            #if DEBUG
+            if let syncLink = rtcLink as? any SyncSenderRTCLinkHandle {
+                let result = syncLink.applyAnswerSync(answerData)
+                enqueueOnRunner { [weak self] in
+                    self?.deliverAppliedOnceLocked(epoch: epoch, id: id, result: result)
+                }
+                return
+            }
+            #endif
             let task = Task { [weak self] in
                 let result = await rtcLink.applyAnswer(answerData)
                 guard let self else { return }
-                self.runnerQueue.async {
+                self.enqueueOnRunner {
                     self.deliverAppliedOnceLocked(epoch: epoch, id: id, result: result)
                 }
             }
@@ -1172,7 +1829,15 @@ public final class SenderEffectRunner: @unchecked Sendable {
             task.cancel()
         }
         if let channel = removed.channel {
+            #if DEBUG
+            if let syncCh = channel as? any SyncSenderSignalingChannelHandle {
+                syncCh.closeSync()
+            } else {
+                Task { await channel.close() }
+            }
+            #else
             Task { await channel.close() }
+            #endif
         }
         if let rtcLink = removed.rtcLink {
             #if DEBUG
@@ -1183,6 +1848,16 @@ public final class SenderEffectRunner: @unchecked Sendable {
             }
             #endif
             rtcLink.onEvent = nil
+            #if DEBUG
+            if let syncLink = rtcLink as? any SyncSenderRTCLinkHandle {
+                syncLink.closeSync(reason: reason)
+                if var tracked = debugOutboundAccountingByLink[id] {
+                    tracked.teardownComplete = true
+                    debugOutboundAccountingByLink[id] = tracked
+                }
+                return
+            }
+            #endif
             // Run blocking WebRTC teardown off `runnerQueue` so event serialization never stalls.
             teardownQueue.async { [weak self] in
                 rtcLink.close(reason: reason)
@@ -1192,7 +1867,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
                     pcmDeliveredFrames: rtcLink.deliveredPCMFrames,
                     rtpPacketsSent: rtcLink.outboundRTPPacketsSent
                 )
-                self?.runnerQueue.async {
+                self?.enqueueOnRunner {
                     guard let self, var tracked = self.debugOutboundAccountingByLink[id] else { return }
                     tracked.pcmDeliveredCallbacks = max(tracked.pcmDeliveredCallbacks, postClose.pcmDeliveredCallbacks)
                     tracked.pcmDeliveredFrames = max(tracked.pcmDeliveredFrames, postClose.pcmDeliveredFrames)
@@ -1357,7 +2032,11 @@ public final class SenderEffectRunner: @unchecked Sendable {
             storeErrorMessage: storeErrorMessage,
             networkQuality: stats.quality,
             txAudioPackets: stats.txPackets,
-            inputLevelDBFS: capture.levelDBFS
+            inputLevelDBFS: capture.levelDBFS,
+            requiresTwoTapUnmute: requiresTwoTapUnmute,
+            isAudioInterrupted: isExternalAudioInterrupted || Self.isInterruptedCaptureState(machine.state.capture),
+            captureInterruptionGeneration: captureInterruptionGeneration,
+            muteOrder: muteOrder
         )
     }
 

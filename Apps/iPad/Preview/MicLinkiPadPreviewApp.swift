@@ -65,12 +65,12 @@ final class PreviewSenderStore {
         )
     }
 
-    func toggleMute() {
+    func setMute(_ muted: Bool) {
         model = iPadSenderModel(
             pairedMac: model.pairedMac,
             wanted: model.wanted,
             foreground: model.foreground,
-            muted: !model.muted,
+            muted: muted,
             everConnected: model.everConnected,
             capture: model.capture,
             inputLevelDBFS: model.inputLevelDBFS,
@@ -286,7 +286,7 @@ struct MicLinkiPadPreviewApp: App {
         LinkedSenderActions(
             onStart: { store.start() },
             onStop: { store.stop() },
-            onToggleMute: { store.toggleMute() },
+            onSetMute: { store.setMute($0.targetMuted) },
             onOpenPairing: { store.openPairing() },
             onRemovePairedMac: { store.removePairedMac() },
             onOpenSettings: {

@@ -112,12 +112,69 @@ final class RTAtomicInt64: @unchecked Sendable {
     }
 }
 
+/// Outcome of the single shared control-side quiescence wait (`rtWaitUntilZero`).
+internal enum RTQuiesceWaitOutcome: Equatable, Sendable {
+    case drained(waitedNs: UInt64)
+    case timedOut(waitedNs: UInt64, remaining: Int32)
+    case interrupted(waitedNs: UInt64, remaining: Int32)
+}
+
+/// Single shared control-side wait loop for an atomic in-flight/admitted counter to reach zero.
+/// Used by `RTQuiescableLease`, `LinkAudioAuthorization`, and `CaptureAudioGate` (never called
+/// on a real-time audio thread).
+///
+/// Always reloads `readCount()` AFTER observing deadline expiry or interruption
+/// so a scheduling pause between the initial read and deadline check cannot falsely declare timeout
+/// after the callback has already exited.
+internal func rtWaitUntilZero(
+    readCount: () -> Int32,
+    timeoutNs: UInt64? = nil,
+    isInterrupted: (() -> Bool)? = nil,
+    clockNs: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+    testingHookBetweenCountAndDeadline: (() -> Void)? = nil
+) -> RTQuiesceWaitOutcome {
+    let startNs = clockNs()
+    var spins: UInt32 = 0
+    while true {
+        let remaining = readCount()
+        if remaining <= 0 {
+            return .drained(waitedNs: clockNs() &- startNs)
+        }
+        testingHookBetweenCountAndDeadline?()
+        if isInterrupted?() == true {
+            let recheck = readCount()
+            let elapsed = clockNs() &- startNs
+            if recheck <= 0 {
+                return .drained(waitedNs: elapsed)
+            }
+            return .interrupted(waitedNs: elapsed, remaining: recheck)
+        }
+        if let boundNs = timeoutNs {
+            let elapsed = clockNs() &- startNs
+            if elapsed >= boundNs {
+                let recheck = readCount()
+                if recheck <= 0 {
+                    return .drained(waitedNs: clockNs() &- startNs)
+                }
+                return .timedOut(waitedNs: elapsed, remaining: recheck)
+            }
+        }
+        spins &+= 1
+        if spins < 64 {
+            sched_yield()
+        } else {
+            usleep(100)
+        }
+    }
+}
+
 /// Lock-free, allocation-free real-time callback lease.
 ///
 /// Audio threads call `tryEnter()` / `exit()` with zero locks and zero allocations.
-/// Control threads call `deactivateAndQuiesce()` to atomically close entry and wait
-/// until every in-flight audio callback has exited before mutating or releasing
-/// callback targets (such as WebRTC's `deliverRecordedData` or `getPlayoutData` blocks).
+/// Control threads call `deactivateAndQuiesce(timeoutNs:isInterrupted:)` to atomically close
+/// entry and wait until every in-flight audio callback has exited (or until bounded/interrupted)
+/// before mutating or releasing callback targets (such as WebRTC's `deliverRecordedData` or
+/// `getPlayoutData` blocks).
 final class RTQuiescableLease: @unchecked Sendable {
     private static let activeBit: Int32 = Int32(bitPattern: 0x8000_0000)
     private static let countMask: Int32 = 0x7FFF_FFFF
@@ -138,19 +195,30 @@ final class RTQuiescableLease: @unchecked Sendable {
         word.fetchOr(UInt32(bitPattern: Self.activeBit))
     }
 
-    /// Atomically closes entry and waits until all currently executing callbacks exit.
-    /// Safe to call repeatedly and from any control thread (never from inside an active lease).
-    func deactivateAndQuiesce() {
+    /// Atomically closes entry without waiting for in-flight callbacks to exit.
+    /// Used when failing closed after a quiescence timeout so teardown never deadlocks
+    /// on a stalled callback while still blocking all future entries immediately.
+    func deactivate() {
         word.fetchAnd(~UInt32(bitPattern: Self.activeBit))
-        var spins: UInt32 = 0
-        while (word.load() & Self.countMask) != 0 {
-            spins &+= 1
-            if spins < 64 {
-                sched_yield()
-            } else {
-                usleep(50)
-            }
+    }
+
+    /// Atomically closes entry and waits via `rtWaitUntilZero` until all currently executing
+    /// callbacks exit, `timeoutNs` expires, or `isInterrupted()` becomes true.
+    /// Returns `true` iff `inFlightCount` drained to zero.
+    @discardableResult
+    func deactivateAndQuiesce(
+        timeoutNs: UInt64? = nil,
+        isInterrupted: (() -> Bool)? = nil
+    ) -> Bool {
+        deactivate()
+        if case .drained = rtWaitUntilZero(
+            readCount: { self.inFlightCount },
+            timeoutNs: timeoutNs,
+            isInterrupted: isInterrupted
+        ) {
+            return true
         }
+        return false
     }
 
     /// Real-time thread entry. Returns `true` if a lease was acquired (caller MUST call `exit()`).
@@ -178,6 +246,14 @@ final class RTQuiescableLease: @unchecked Sendable {
     func exit() {
         word.addAndFetch(-1)
     }
+}
+
+/// Explicit R1 lifecycle state for capture and playout adapters/slots:
+/// `.installed` -> `.retired` (one atomic step, no lock/queue) -> `.reclaimed` (background reclaimer).
+internal enum AdapterLifecycleState: Int32, Equatable, Sendable {
+    case installed = 0
+    case retired = 1
+    case reclaimed = 2
 }
 
 /// Transfers non-Sendable Objective-C WebRTC objects across verified serialized/synchronized boundaries.

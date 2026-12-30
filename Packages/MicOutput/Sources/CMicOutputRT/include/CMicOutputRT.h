@@ -82,6 +82,9 @@ void mic_output_rt_reset_gap_anchor(MicOutputRTStateRef _Nonnull state);
 /// Reads a lock-free snapshot of real-time metrics.
 MicOutputRTMetricsSnapshot mic_output_rt_snapshot(MicOutputRTStateRef _Nonnull state);
 
+/// Reads only the atomic render callback counter without touching the render path.
+uint64_t mic_output_rt_callback_count(MicOutputRTStateRef _Nonnull state);
+
 /// Reads the latest audio level in dBFS (-120.0 when silent).
 float mic_output_rt_level_dbfs(MicOutputRTStateRef _Nonnull state);
 

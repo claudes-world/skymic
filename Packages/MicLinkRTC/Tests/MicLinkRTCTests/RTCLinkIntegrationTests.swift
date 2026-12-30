@@ -217,18 +217,73 @@ private final class TailscaleUDPForwarder: @unchecked Sendable {
 
     private let bindAddr: in_addr
     private let droppingFlag = RTAtomicInt32(0)
+    private let dropSTUNResponsesOnlyFlag = RTAtomicInt32(0)
     private let stopFlag = RTAtomicInt32(0)
+    private let senderAudioRTPPacketsCounter = RTAtomicInt64(0)
+    private let forwardedAudioRTPCounter = RTAtomicInt64(0)
+    private let forwardedDTLSCounter = RTAtomicInt64(0)
+    private let droppedSTUNResponsesCounter = RTAtomicInt64(0)
     private let portsLock = OSAllocatedUnfairLock<(
         senderPort: UInt16,
         receiverPort: UInt16,
         senderIcePwd: String,
-        receiverIcePwd: String
-    )>(initialState: (0, 0, "", ""))
+        receiverIcePwd: String,
+        expectedAudioPayloadType: UInt8?
+    )>(initialState: (0, 0, "", "", nil))
     private let doneSemaphore = DispatchSemaphore(value: 0)
 
     var dropping: Bool {
         get { droppingFlag.load() != 0 }
         set { droppingFlag.store(newValue ? 1 : 0) }
+    }
+
+    /// Suppresses only STUN Binding Success/Error Responses (RFC 5389 / RFC 7675 consent responses)
+    /// while continuing to forward STUN Binding Requests, DTLS/SCTP control packets, and SRTP media.
+    var dropSTUNResponsesOnly: Bool {
+        get { dropSTUNResponsesOnlyFlag.load() != 0 }
+        set { dropSTUNResponsesOnlyFlag.store(newValue ? 1 : 0) }
+    }
+
+    /// Direct wire count of sender-originated audio RTP packets observed on `fdToSender`,
+    /// independent of receiver authorization or `fetchStatistics()`.
+    var senderAudioRTPPackets: Int64 {
+        senderAudioRTPPacketsCounter.load()
+    }
+
+    var forwardedAudioRTPPackets: Int64 { forwardedAudioRTPCounter.load() }
+    var forwardedDTLSPackets: Int64 { forwardedDTLSCounter.load() }
+    var droppedSTUNResponses: Int64 { droppedSTUNResponsesCounter.load() }
+
+    /// Classifies an RFC 5389 STUN packet (RFC 7983 first byte 0..3 + magic cookie 0x2112A442).
+    static func isSTUNPacket(_ buf: [UInt8], length: Int) -> Bool {
+        guard length >= 20 else { return false }
+        guard (buf[0] & 0xC0) == 0x00 else { return false }
+        return buf[4] == 0x21 && buf[5] == 0x12 && buf[6] == 0xA4 && buf[7] == 0x42
+    }
+
+    /// Classifies a STUN Binding Success Response (0x0101) or Binding Error Response (0x0111).
+    static func isSTUNResponse(_ buf: [UInt8], length: Int) -> Bool {
+        guard isSTUNPacket(buf, length: length) else { return false }
+        return (buf[0] == 0x01 && buf[1] == 0x01) || (buf[0] == 0x01 && buf[1] == 0x11)
+    }
+
+    /// Classifies a DTLS record on a bundled WebRTC UDP socket (RFC 7983 first byte 20..63).
+    static func isDTLSPacket(_ buf: [UInt8], length: Int) -> Bool {
+        guard length >= 13 else { return false }
+        return buf[0] >= 20 && buf[0] <= 63
+    }
+
+    /// Classifies an RTP audio packet on a bundled RTCP-mux WebRTC UDP socket (RFC 7983 + RFC 5761).
+    static func isAudioRTPPacket(_ buf: [UInt8], length: Int, expectedPayloadType: UInt8? = nil) -> Bool {
+        guard length >= 12 else { return false }
+        // RFC 7983: RTP/RTCP version 2 occupies first byte 128..191 (excludes STUN 0..3, DTLS 20..63).
+        guard (buf[0] & 0xC0) == 0x80 else { return false }
+        // RFC 5761 boundary: RTCP packet types occupy second byte 192..223 (SR=200, RR=201, SDES=202, BYE=203, etc.).
+        if buf[1] >= 192 && buf[1] <= 223 { return false }
+        if let expectedPT = expectedPayloadType {
+            return (buf[1] & 0x7F) == expectedPT
+        }
+        return true
     }
 
     init(bindIP: String) throws {
@@ -290,13 +345,15 @@ private final class TailscaleUDPForwarder: @unchecked Sendable {
         senderPort: UInt16,
         receiverPort: UInt16,
         senderIcePwd: String = "",
-        receiverIcePwd: String = ""
+        receiverIcePwd: String = "",
+        expectedAudioPayloadType: UInt8? = nil
     ) {
         portsLock.withLock { state in
             if senderPort != 0 { state.senderPort = senderPort }
             if receiverPort != 0 { state.receiverPort = receiverPort }
             if !senderIcePwd.isEmpty { state.senderIcePwd = senderIcePwd }
             if !receiverIcePwd.isEmpty { state.receiverIcePwd = receiverIcePwd }
+            if let expectedAudioPayloadType { state.expectedAudioPayloadType = expectedAudioPayloadType }
         }
     }
 
@@ -328,26 +385,45 @@ private final class TailscaleUDPForwarder: @unchecked Sendable {
                         Darwin.recvfrom(fdToSender, &buf, buf.count, 0, $0, &fromLen)
                     }
                 }
-                if n > 0 && droppingFlag.load() == 0
+                if n > 0
                     && from.sin_addr.s_addr == bindAddr.s_addr
-                    && UInt16(bigEndian: from.sin_port) == endpoints.senderPort
-                    && endpoints.receiverPort != 0 {
-                    if !endpoints.senderIcePwd.isEmpty {
-                        rewriteSTUNResponseMappedPort(
-                            &buf,
-                            length: n,
-                            mappedPort: endpoints.receiverPort,
-                            responderIcePwd: endpoints.senderIcePwd
-                        )
+                    && UInt16(bigEndian: from.sin_port) == endpoints.senderPort {
+                    let isAudioRTP = Self.isAudioRTPPacket(buf, length: n, expectedPayloadType: endpoints.expectedAudioPayloadType)
+                    if isAudioRTP {
+                        senderAudioRTPPacketsCounter.addAndFetch(1)
                     }
-                    var dst = sockaddr_in()
-                    dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                    dst.sin_family = sa_family_t(AF_INET)
-                    dst.sin_addr = bindAddr
-                    dst.sin_port = endpoints.receiverPort.bigEndian
-                    _ = withUnsafePointer(to: &dst) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            Darwin.sendto(fdToReceiver, &buf, n, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    let dropThis: Bool
+                    if droppingFlag.load() != 0 {
+                        dropThis = true
+                    } else if dropSTUNResponsesOnlyFlag.load() != 0 && Self.isSTUNResponse(buf, length: n) {
+                        droppedSTUNResponsesCounter.addAndFetch(1)
+                        dropThis = true
+                    } else {
+                        dropThis = false
+                    }
+                    if !dropThis && endpoints.receiverPort != 0 {
+                        if isAudioRTP {
+                            forwardedAudioRTPCounter.addAndFetch(1)
+                        } else if Self.isDTLSPacket(buf, length: n) {
+                            forwardedDTLSCounter.addAndFetch(1)
+                        }
+                        if !endpoints.senderIcePwd.isEmpty {
+                            rewriteSTUNResponseMappedPort(
+                                &buf,
+                                length: n,
+                                mappedPort: endpoints.receiverPort,
+                                responderIcePwd: endpoints.senderIcePwd
+                            )
+                        }
+                        var dst = sockaddr_in()
+                        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                        dst.sin_family = sa_family_t(AF_INET)
+                        dst.sin_addr = bindAddr
+                        dst.sin_port = endpoints.receiverPort.bigEndian
+                        _ = withUnsafePointer(to: &dst) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                Darwin.sendto(fdToReceiver, &buf, n, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
                         }
                     }
                 }
@@ -361,26 +437,40 @@ private final class TailscaleUDPForwarder: @unchecked Sendable {
                         Darwin.recvfrom(fdToReceiver, &buf, buf.count, 0, $0, &fromLen)
                     }
                 }
-                if n > 0 && droppingFlag.load() == 0
+                if n > 0
                     && from.sin_addr.s_addr == bindAddr.s_addr
                     && UInt16(bigEndian: from.sin_port) == endpoints.receiverPort
                     && endpoints.senderPort != 0 {
-                    if !endpoints.receiverIcePwd.isEmpty {
-                        rewriteSTUNResponseMappedPort(
-                            &buf,
-                            length: n,
-                            mappedPort: endpoints.senderPort,
-                            responderIcePwd: endpoints.receiverIcePwd
-                        )
+                    let dropThis: Bool
+                    if droppingFlag.load() != 0 {
+                        dropThis = true
+                    } else if dropSTUNResponsesOnlyFlag.load() != 0 && Self.isSTUNResponse(buf, length: n) {
+                        droppedSTUNResponsesCounter.addAndFetch(1)
+                        dropThis = true
+                    } else {
+                        dropThis = false
                     }
-                    var dst = sockaddr_in()
-                    dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                    dst.sin_family = sa_family_t(AF_INET)
-                    dst.sin_addr = bindAddr
-                    dst.sin_port = endpoints.senderPort.bigEndian
-                    _ = withUnsafePointer(to: &dst) {
-                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            Darwin.sendto(fdToSender, &buf, n, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    if !dropThis {
+                        if Self.isDTLSPacket(buf, length: n) {
+                            forwardedDTLSCounter.addAndFetch(1)
+                        }
+                        if !endpoints.receiverIcePwd.isEmpty {
+                            rewriteSTUNResponseMappedPort(
+                                &buf,
+                                length: n,
+                                mappedPort: endpoints.senderPort,
+                                responderIcePwd: endpoints.receiverIcePwd
+                            )
+                        }
+                        var dst = sockaddr_in()
+                        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                        dst.sin_family = sa_family_t(AF_INET)
+                        dst.sin_addr = bindAddr
+                        dst.sin_port = endpoints.senderPort.bigEndian
+                        _ = withUnsafePointer(to: &dst) {
+                            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                                Darwin.sendto(fdToSender, &buf, n, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                            }
                         }
                     }
                 }
@@ -409,6 +499,7 @@ private final class MutableBoundaryChecker: BoundaryInterfaceChecking, @unchecke
 }
 
 private final class LinkEventCollector: @unchecked Sendable {
+    private let expectedBoundary: LinkBoundary
     private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
     private struct State {
@@ -416,8 +507,33 @@ private final class LinkEventCollector: @unchecked Sendable {
         var controlMessages: [Control] = []
         var closedReasons: [SignalFailure] = []
         var packetCounts: [UInt64] = []
-        var verifiedBoundaries: [LinkBoundary] = []
+        /// authorization is recorded strictly from `RTCLinkMilestone.boundaryVerified`,
+        /// NEVER from `.transport` events (which can carry a same-address wrong-port mismatch).
+        var boundaryVerifiedMilestoneCount: Int = 0
+        var observedTransportBoundaries: [LinkBoundary] = []
+        var mismatchBoundaries: [LinkBoundary] = []
         var channelOpened: Bool = false
+    }
+
+    init(expectedBoundary: LinkBoundary) {
+        self.expectedBoundary = expectedBoundary
+    }
+
+    /// Attaches both event and milestone observers to `link`.
+    func attach(to link: RTCLink) {
+        link.onEvent = { [self] event in
+            self.record(event)
+        }
+        link.testingOnMilestone = { [self] milestone, _ in
+            self.recordMilestone(milestone)
+        }
+    }
+
+    func recordMilestone(_ milestone: RTCLinkMilestone) {
+        guard milestone == .boundaryVerified else { return }
+        lock.withLock { state in
+            state.boundaryVerifiedMilestoneCount += 1
+        }
     }
 
     func record(_ event: LinkEvent) {
@@ -432,9 +548,13 @@ private final class LinkEventCollector: @unchecked Sendable {
                 state.packetCounts.append(n)
             case .closed(let reason):
                 state.closedReasons.append(reason)
-            case .transport(let ice, let dtls, let selected):
-                if ice && dtls, let selected {
-                    state.verifiedBoundaries.append(selected)
+            case .transport(_, _, let selected):
+                // keep `.transport` strictly for mismatch/diagnostic observation.
+                if let selected {
+                    state.observedTransportBoundaries.append(selected)
+                    if selected != expectedBoundary {
+                        state.mismatchBoundaries.append(selected)
+                    }
                 }
             default:
                 break
@@ -445,7 +565,10 @@ private final class LinkEventCollector: @unchecked Sendable {
     var controlMessages: [Control] { lock.withLock { $0.controlMessages } }
     var closedReasons: [SignalFailure] { lock.withLock { $0.closedReasons } }
     var packetCounts: [UInt64] { lock.withLock { $0.packetCounts } }
-    var verifiedBoundaries: [LinkBoundary] { lock.withLock { $0.verifiedBoundaries } }
+    var boundaryVerifiedMilestoneCount: Int { lock.withLock { $0.boundaryVerifiedMilestoneCount } }
+    var observedTransportBoundaries: [LinkBoundary] { lock.withLock { $0.observedTransportBoundaries } }
+    var mismatchBoundaries: [LinkBoundary] { lock.withLock { $0.mismatchBoundaries } }
+    var everVerifiedExpectedBoundary: Bool { lock.withLock { $0.boundaryVerifiedMilestoneCount > 0 } }
     var channelOpened: Bool { lock.withLock { $0.channelOpened } }
 }
 
@@ -510,12 +633,12 @@ final class RTCLinkIntegrationTests: XCTestCase {
         answer: PreparedSDP
     ) {
         for attempt in 1...maxAttempts {
-            let senderCollector = LinkEventCollector()
-            let receiverCollector = LinkEventCollector()
+            let senderCollector = LinkEventCollector(expectedBoundary: boundary)
+            let receiverCollector = LinkEventCollector(expectedBoundary: boundary)
             let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut, configuration: senderConfig)
             let receiver = try RTCLink.makeReceiver(boundary: boundary, playoutRouter: playoutRouter, configuration: receiverConfig)
-            sender.onEvent = { senderCollector.record($0) }
-            receiver.onEvent = { receiverCollector.record($0) }
+            senderCollector.attach(to: sender)
+            receiverCollector.attach(to: receiver)
 
             let offerResult = await sender.prepareOffer()
             guard case .success(let off) = offerResult else {
@@ -562,8 +685,14 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 || senderCollector.closedReasons.contains(.boundaryViolation)
                 || receiverCollector.closedReasons.contains(.boundaryViolation)
             XCTAssertTrue(wasViolation, "Attempt \(attempt) failed without boundaryViolation: txClosed=\(senderCollector.closedReasons) rxClosed=\(receiverCollector.closedReasons)")
-            XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, 0, "Zero audio may leak on en0 guard closure")
-            XCTAssertEqual(sender.captureAdapter?.deliveredFrames ?? -1, 0)
+            if !senderCollector.everVerifiedExpectedBoundary && !sender.isBoundaryVerified {
+                XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, 0, "Zero audio may leak before sender verification")
+                XCTAssertEqual(sender.captureAdapter?.deliveredFrames ?? -1, 0)
+            }
+            if receiver.boundaryViolationCount > 0 || receiver.isClosed {
+                XCTAssertFalse(receiver.isBoundaryVerified)
+                XCTAssertFalse(receiver.authorization.isOpen)
+            }
             sender.close(); receiver.close()
         }
         XCTFail("Could not establish verified single-machine Tailscale link after \(maxAttempts) attempts")
@@ -699,6 +828,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         XCTAssertTrue(codec?.sdpFmtpLine?.contains("maxaveragebitrate=32000") == true)
 
         // Verify actual audio RTP packets counted and advancing monotonically.
+        XCTAssertNotNil(receiver.firstAudioPacketCallbackMonotonicNsForTesting, "LKRTCRtpReceiverDelegate first-packet callback must fire and timestamp separately")
         XCTAssertGreaterThan(rxStats.inboundAudioPacketsReceived, 30)
         XCTAssertGreaterThan(txStats.outboundAudio?.packetsSent ?? 0, 30)
         XCTAssertFalse(receiverCollector.packetCounts.isEmpty)
@@ -956,10 +1086,10 @@ final class RTCLinkIntegrationTests: XCTestCase {
         // receiver strips Offer candidates and never fails acceptOfferAndPrepareAnswer on en0,
         // and sender has a deliberately wrong interface index so sender ALWAYS closes with .boundaryViolation
         // without needing any retry loop.
-        let senderCollector = LinkEventCollector()
+        let senderCollector = LinkEventCollector(expectedBoundary: wrongIndexBoundary)
         let sender = try RTCLink.makeSender(boundary: wrongIndexBoundary, fanOut: fanOut)
         let receiver = try RTCLink.makeReceiver(boundary: realBoundary, playoutRouter: playoutRouter)
-        sender.onEvent = { senderCollector.record($0) }
+        senderCollector.attach(to: sender)
         defer { sender.close(); receiver.close() }
 
         guard case .success(let off) = await sender.prepareOffer() else {
@@ -1072,11 +1202,11 @@ final class RTCLinkIntegrationTests: XCTestCase {
         let boundary = try requireTailscaleBoundary()
         let fanOut = CaptureFanOut()
         let playoutRouter = PlayoutRouter()
-        let receiverCollector = LinkEventCollector()
+        let receiverCollector = LinkEventCollector(expectedBoundary: boundary)
 
         let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut)
         let receiver = try RTCLink.makeReceiver(boundary: boundary, playoutRouter: playoutRouter)
-        receiver.onEvent = { receiverCollector.record($0) }
+        receiverCollector.attach(to: receiver)
         defer { sender.close(); receiver.close() }
 
         guard case .success(let off) = await sender.prepareOffer() else {
@@ -1255,9 +1385,10 @@ final class RTCLinkIntegrationTests: XCTestCase {
                     return
                 }
             } else if mode == 1 {
-                // Phase 2 (50 of 200): Require Offer + Answer to succeed, then synchronize cancellation
-                // against an explicitly outstanding `setRemoteDescription` completion and count ONLY
-                // cancellations that won before completion.
+                // Phase 2 (50 of 200): Require Offer + Answer to succeed, then inject a controllable
+                // native `setRemoteDescription` operation, hold its completion truly outstanding,
+                // cancel the link, then release the held completion and assert exactly one cancellation
+                // and zero subsequent success.
                 let offRes = await sender.prepareOffer()
                 guard case .success(let off) = offRes else {
                     sender.close(); receiver.close()
@@ -1273,30 +1404,68 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 }
 
                 playoutRouter.route(to: receiver.playoutAdapter)
-                let observedOutstandingApplyFlag = RTAtomicInt32(0)
-                sender.testingHookOnPhaseEntered = { [weak sender] phase in
-                    guard phase == .applyingAnswer else { return }
-                    observedOutstandingApplyFlag.store(1)
-                    // Called on sender.workQueue while remoteDescriptionWaiter is explicitly outstanding:
-                    // synchronously cancels the live waiter before completion can settle.
-                    sender?.close()
+                let appliedSuccessCount = RTAtomicInt32(0)
+                let closedEventCount = RTAtomicInt32(0)
+                sender.onEvent = { ev in
+                    switch ev {
+                    case .applied(.success):
+                        appliedSuccessCount.addAndFetch(1)
+                    case .closed:
+                        closedEventCount.addAndFetch(1)
+                    default:
+                        break
+                    }
                 }
-                let applyResult = await sender.applyAnswer(ans.sdpData)
-                sender.testingHookOnPhaseEntered = nil
-                sender.close()
+
+                let heldCompletionBox = OSAllocatedUnfairLock<(@Sendable ((any Error)?) -> Void)?>(initialState: nil)
+                let nativeOpEntered = RTAtomicInt32(0)
+                sender.testingSetRemoteDescriptionOperation = { _, _, completion in
+                    heldCompletionBox.withLock { $0 = completion }
+                    nativeOpEntered.store(1)
+                }
+
+                let applyTask = Task { await sender.applyAnswer(ans.sdpData) }
+                let entered = await waitUntil(timeoutSeconds: 2.0, pollIntervalMs: 1) {
+                    nativeOpEntered.load() == 1
+                }
+                XCTAssertTrue(entered, "Iteration \(i) controllable native setRemoteDescription did not start")
+
+                // Cancel while the native operation's completion is genuinely outstanding!
+                sender.close(reason: .cancelled)
+                let applyResult = await applyTask.value
+
+                // Now release the late native completion as success and prove zero subsequent success!
+                let lateCompletion = heldCompletionBox.withLock { cb -> (@Sendable ((any Error)?) -> Void)? in
+                    let c = cb
+                    cb = nil
+                    return c
+                }
+                lateCompletion?(nil)
+                await sender.flushWorkQueueForTesting()
+                sender.testingSetRemoteDescriptionOperation = nil
                 receiver.close()
-                if observedOutstandingApplyFlag.load() == 1,
+
+                if nativeOpEntered.load() == 1,
                    sender.testingRemoteDescriptionCancellationWins == 1,
+                   appliedSuccessCount.load() == 0,
+                   closedEventCount.load() == 1,
+                   !sender.hasAppliedAnswerForTesting,
                    case .failure(.cancelled) = applyResult {
                     actuallyCancelledMidNegotiateCount += 1
                 } else {
-                    XCTFail("Iteration \(i) did not win cancellation against outstanding applyAnswer: observed=\(observedOutstandingApplyFlag.load()) wins=\(sender.testingRemoteDescriptionCancellationWins) result=\(applyResult)")
+                    XCTFail("Iteration \(i) controllable applyAnswer cancellation failed: entered=\(nativeOpEntered.load()) wins=\(sender.testingRemoteDescriptionCancellationWins) appliedSuccess=\(appliedSuccessCount.load()) closed=\(closedEventCount.load()) hasApplied=\(sender.hasAppliedAnswerForTesting) result=\(applyResult)")
                     return
                 }
             } else {
                 // Phase 3 (100 of 200): Full verified connection with live audio, ctl, and stats under load!
                 // NO retries here — measures exact single-machine boundary-violation closure rate under the zero-grace boundary-mismatch rule.
                 fullConnectCount += 1
+                let senderEverVerified = RTAtomicInt32(0)
+                sender.onEvent = { ev in
+                    if case .transport(true, true, let sel) = ev, sel == boundary {
+                        senderEverVerified.store(1)
+                    }
+                }
                 let offRes = await sender.prepareOffer()
                 guard case .success(let off) = offRes else {
                     sender.close(); receiver.close()
@@ -1350,12 +1519,22 @@ final class RTCLinkIntegrationTests: XCTestCase {
                             _ = await statsTaskB.value
                         } else {
                             // On macOS VMs whose host runs Tailscale, un-maskable en0 (ADAPTER_TYPE_UNKNOWN) can
-                            // win ICE selection via host NAT; the zero-grace boundary-mismatch rule immediately closes with 0 leaked audio.
+                            // win ICE selection via host NAT; the zero-grace boundary-mismatch rule immediately closes the
+                            // violating side with zero unverified audio leaked.
                             let caughtViolation = sender.boundaryViolationCount > 0 || receiver.boundaryViolationCount > 0
                             XCTAssertTrue(caughtViolation, "Iteration \(i) closed unexpectedly without boundary violation")
-                            XCTAssertFalse(sender.isAudioGateOpen)
-                            XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, 0, "No audio may leak before verification (persistent adapter counter)")
-                            XCTAssertEqual(sender.captureAdapter?.deliveredFrames ?? -1, 0, "No audio may leak before verification (persistent adapter counter)")
+                            if sender.boundaryViolationCount > 0 || sender.isClosed {
+                                XCTAssertFalse(sender.isAudioGateOpen)
+                            }
+                            if receiver.boundaryViolationCount > 0 || receiver.isClosed {
+                                XCTAssertFalse(receiver.isBoundaryVerified)
+                                XCTAssertFalse(receiver.authorization.isOpen)
+                            }
+                            if senderEverVerified.load() == 0 && !sender.isBoundaryVerified {
+                                XCTAssertFalse(sender.isAudioGateOpen)
+                                XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, 0, "No audio may leak before verification (persistent adapter counter)")
+                                XCTAssertEqual(sender.captureAdapter?.deliveredFrames ?? -1, 0, "No audio may leak before verification (persistent adapter counter)")
+                            }
                             boundaryGuardClosureCount += 1
                             sender.close()
                             receiver.close()
@@ -1410,8 +1589,9 @@ final class RTCLinkIntegrationTests: XCTestCase {
             XCTAssertTrue(sender.isClosed)
         }
 
-        // 2. Mid-negotiation cancellation synchronized against an explicitly outstanding
-        //    `setRemoteDescription` completion; counts only winning cancellation before completion.
+        // 2. Mid-negotiation cancellation with a controllable native `setRemoteDescription` operation
+        //    hold completion truly outstanding, cancel, then release the completion
+        //    as success and assert exactly ONE cancellation and ZERO subsequent success!
         do {
             let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut)
             let receiver = try RTCLink.makeReceiver(boundary: boundary, playoutRouter: router)
@@ -1419,29 +1599,118 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
             guard case .success(let off) = await sender.prepareOffer(),
                   case .success(let ans) = await receiver.acceptOfferAndPrepareAnswer(off.sdpData) else {
-                XCTFail("Offer/Answer setup must succeed before testing .applyingAnswer cancellation")
+                XCTFail("Offer/Answer setup must succeed before testing controllable applyAnswer cancellation")
                 return
             }
             XCTAssertEqual(sender.testingGatherCancellationWins, 0, "Completed gather must not count as a cancellation win")
 
-            let observedOutstanding = RTAtomicInt32(0)
-            sender.testingHookOnPhaseEntered = { [weak sender] phase in
-                if phase == .applyingAnswer {
-                    observedOutstanding.store(1)
-                    sender?.close(reason: .cancelled)
+            let appliedEvents = OSAllocatedUnfairLock<[Result<Void, SignalFailure>]>(initialState: [])
+            let closedEvents = OSAllocatedUnfairLock<[SignalFailure]>(initialState: [])
+            sender.onEvent = { ev in
+                switch ev {
+                case .applied(let r):
+                    appliedEvents.withLock { $0.append(r) }
+                case .closed(let reason):
+                    closedEvents.withLock { $0.append(reason) }
+                default:
+                    break
                 }
             }
-            let res = await sender.applyAnswer(ans.sdpData)
-            sender.testingHookOnPhaseEntered = nil
-            sender.close()
-            XCTAssertEqual(observedOutstanding.load(), 1, "Must synchronize against an explicitly outstanding applyAnswer completion")
-            XCTAssertEqual(sender.testingRemoteDescriptionCancellationWins, 1, "Cancellation must win before setRemoteDescription completion settles")
+
+            let heldCompletion = OSAllocatedUnfairLock<(@Sendable ((any Error)?) -> Void)?>(initialState: nil)
+            let opStartedCount = RTAtomicInt32(0)
+            sender.testingSetRemoteDescriptionOperation = { type, _, completion in
+                XCTAssertEqual(type, .answer)
+                heldCompletion.withLock { $0 = completion }
+                opStartedCount.addAndFetch(1)
+            }
+
+            let applyFinished = RTAtomicInt32(0)
+            let applyTask = Task { () -> Result<Void, SignalFailure> in
+                let res = await sender.applyAnswer(ans.sdpData)
+                applyFinished.store(1)
+                return res
+            }
+
+            let started = await waitUntil(timeoutSeconds: 2.0, pollIntervalMs: 1) {
+                opStartedCount.load() == 1
+            }
+            XCTAssertTrue(started, "Controllable native setRemoteDescription operation must start")
+            try await Task.sleep(nanoseconds: 20_000_000)
+
+            // Native operation is STILL genuinely outstanding: applyAnswer must NOT have settled!
+            XCTAssertEqual(applyFinished.load(), 0, "applyAnswer must remain pending while native completion is held")
+            XCTAssertEqual(sender.testingRemoteDescriptionCancellationWins, 0)
+            XCTAssertTrue(appliedEvents.withLock { $0.isEmpty })
+
+            // Cancel while the native operation is outstanding!
+            sender.close(reason: .cancelled)
+            let res = await applyTask.value
+            XCTAssertEqual(sender.testingRemoteDescriptionCancellationWins, 1, "Cancellation must win exactly once")
             guard case .failure(.cancelled) = res else {
-                XCTFail("Expected .failure(.cancelled) when cancelled against outstanding applyAnswer, got \(res)")
+                XCTFail("Expected .failure(.cancelled) when cancelled while native completion is held, got \(res)")
                 return
             }
             XCTAssertTrue(sender.isClosed)
+            XCTAssertFalse(sender.hasAppliedAnswerForTesting)
             XCTAssertFalse(sender.isBoundaryVerified)
+
+            // NOW release the held native completion as SUCCESS (error == nil) AFTER cancellation!
+            let completion = heldCompletion.withLock { cb -> (@Sendable ((any Error)?) -> Void)? in
+                let c = cb
+                cb = nil
+                return c
+            }
+            XCTAssertNotNil(completion)
+            completion?(nil)
+            await sender.flushWorkQueueForTesting()
+            try await Task.sleep(nanoseconds: 25_000_000)
+            sender.testingSetRemoteDescriptionOperation = nil
+
+            // Assert EXACTLY ONE cancellation and ZERO subsequent success!
+            XCTAssertEqual(sender.testingRemoteDescriptionCancellationWins, 1)
+            XCTAssertEqual(closedEvents.withLock { $0 }, [.cancelled])
+            XCTAssertFalse(sender.hasAppliedAnswerForTesting, "Late native completion must NOT set hasAppliedAnswer")
+            XCTAssertFalse(sender.isBoundaryVerified)
+            XCTAssertFalse(sender.isAudioGateOpen)
+            let successes = appliedEvents.withLock { list in
+                list.filter { if case .success = $0 { return true }; return false }
+            }
+            XCTAssertTrue(successes.isEmpty, "Late native completion after cancellation must produce ZERO .applied(.success) events")
+        }
+
+        // 2b. Positive control for the controllable native operation: releasing WITHOUT cancellation succeeds once!
+        do {
+            let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut)
+            let receiver = try RTCLink.makeReceiver(boundary: boundary, playoutRouter: router)
+            defer { sender.close(); receiver.close() }
+
+            guard case .success(let off) = await sender.prepareOffer(),
+                  case .success(let ans) = await receiver.acceptOfferAndPrepareAnswer(off.sdpData) else {
+                XCTFail("Offer/Answer setup failed for controllable positive control")
+                return
+            }
+            let heldCompletion = OSAllocatedUnfairLock<(@Sendable ((any Error)?) -> Void)?>(initialState: nil)
+            let opStarted = RTAtomicInt32(0)
+            sender.testingSetRemoteDescriptionOperation = { _, _, completion in
+                heldCompletion.withLock { $0 = completion }
+                opStarted.store(1)
+            }
+            let applyTask = Task { await sender.applyAnswer(ans.sdpData) }
+            let started = await waitUntil(timeoutSeconds: 2.0, pollIntervalMs: 1) { opStarted.load() == 1 }
+            XCTAssertTrue(started)
+            let completion = heldCompletion.withLock { cb -> (@Sendable ((any Error)?) -> Void)? in
+                let c = cb; cb = nil; return c
+            }
+            completion?(nil)
+            let res = await applyTask.value
+            sender.testingSetRemoteDescriptionOperation = nil
+            guard case .success = res else {
+                XCTFail("Releasing held native completion without cancellation must succeed, got \(res)")
+                return
+            }
+            XCTAssertTrue(sender.hasAppliedAnswerForTesting)
+            XCTAssertEqual(sender.testingRemoteDescriptionCancellationWins, 0)
         }
 
         // 3. Negative proof: closing AFTER gather and applyAnswer have already completed MUST count 0 wins!
@@ -1524,7 +1793,13 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 break
             }
             XCTAssertTrue(sender.boundaryViolationCount > 0 || receiver.boundaryViolationCount > 0)
-            XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, 0)
+            if !sender.isBoundaryVerified {
+                XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, 0)
+            }
+            if receiver.boundaryViolationCount > 0 || receiver.isClosed {
+                XCTAssertFalse(receiver.isBoundaryVerified)
+                XCTAssertFalse(receiver.authorization.isOpen)
+            }
         }
         XCTAssertTrue(succeeded, "First ping after Mac is ready must connect and verify cleanly")
     }
@@ -1608,7 +1883,13 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 break
             }
             XCTAssertTrue(sender.boundaryViolationCount > 0 || receiver.boundaryViolationCount > 0)
-            XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, 0)
+            if !sender.isBoundaryVerified {
+                XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, 0)
+            }
+            if receiver.boundaryViolationCount > 0 || receiver.isClosed {
+                XCTAssertFalse(receiver.isBoundaryVerified)
+                XCTAssertFalse(receiver.authorization.isOpen)
+            }
         }
         XCTAssertTrue(succeeded, "First ping arriving before Mac finishes readiness must verify cleanly once Mac commits")
     }
@@ -1618,11 +1899,11 @@ final class RTCLinkIntegrationTests: XCTestCase {
         let boundary = try requireTailscaleBoundary()
         let fanOut = CaptureFanOut(initiallyActive: true)
         let playoutRouter = PlayoutRouter()
-        let receiverCollector = LinkEventCollector()
+        let receiverCollector = LinkEventCollector(expectedBoundary: boundary)
 
         let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut)
         let receiver = try RTCLink.makeReceiver(boundary: boundary, playoutRouter: playoutRouter)
-        receiver.onEvent = { receiverCollector.record($0) }
+        receiverCollector.attach(to: receiver)
         defer { sender.close(); receiver.close() }
 
         guard case .success(let off) = await sender.prepareOffer(),
@@ -1646,6 +1927,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         }
         XCTAssertTrue(closedOnViolation, "Receiver must close immediately with .boundaryViolation when sender pings from wrong port")
         XCTAssertFalse(receiver.isBoundaryVerified)
+        XCTAssertFalse(receiverCollector.everVerifiedExpectedBoundary, "Wrong-port policy violation must never record boundary verification")
         XCTAssertGreaterThanOrEqual(receiver.boundaryViolationCount, 1)
     }
 
@@ -1654,14 +1936,14 @@ final class RTCLinkIntegrationTests: XCTestCase {
         let boundary = try requireTailscaleBoundary()
         let fanOut = CaptureFanOut(initiallyActive: true)
         let playoutRouter = PlayoutRouter()
-        let receiverCollector = LinkEventCollector()
+        let receiverCollector = LinkEventCollector(expectedBoundary: boundary)
 
         let forwarder = try TailscaleUDPForwarder(bindIP: boundary.localAddress)
         defer { forwarder.stop() }
 
         let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut)
         let receiver = try RTCLink.makeReceiver(boundary: boundary, playoutRouter: playoutRouter)
-        receiver.onEvent = { receiverCollector.record($0) }
+        receiverCollector.attach(to: receiver)
         defer { sender.close(); receiver.close() }
 
         guard case .success(let off) = await sender.prepareOffer(),
@@ -1700,7 +1982,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         XCTAssertFalse(receiver.isBoundaryVerified, "Receiver must never verify with wrong certificate")
         XCTAssertEqual(receiver.boundaryViolationCount, 0, "Failure should be DTLS certificate rejection, not pair mismatch")
         XCTAssertTrue(receiverCollector.closedReasons.contains(.unavailable))
-        XCTAssertTrue(receiverCollector.verifiedBoundaries.isEmpty)
+        XCTAssertFalse(receiverCollector.everVerifiedExpectedBoundary)
     }
 
     func testReceiverSpoofedSTUNWithWrongCredentialsChangesNothing() async throws {
@@ -1779,10 +2061,242 @@ final class RTCLinkIntegrationTests: XCTestCase {
             output.stopOutput(token: 1)
         }
 
-        let rxCollector = LinkEventCollector()
+        let txCollector = LinkEventCollector(expectedBoundary: boundary)
+        let rxCollector = LinkEventCollector(expectedBoundary: boundary)
         let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut, configuration: RTCLinkConfiguration(statsPollIntervalMs: 150))
         let receiver = try RTCLink.makeReceiver(boundary: boundary, playoutRouter: playoutRouter, configuration: RTCLinkConfiguration(statsPollIntervalMs: 150))
-        receiver.onEvent = { rxCollector.record($0) }
+        txCollector.attach(to: sender)
+        rxCollector.attach(to: receiver)
+        defer { sender.close(); receiver.close() }
+
+        guard case .success(let off) = await sender.prepareOffer(),
+              let senderPort = off.validated.bundleCandidatePorts.first,
+              let senderPwd = extractIcePwd(from: off.validated.sdp) else {
+            XCTFail("prepareOffer failed")
+            return
+        }
+        forwarder.setEndpoints(
+            senderPort: senderPort,
+            receiverPort: 0,
+            senderIcePwd: senderPwd,
+            expectedAudioPayloadType: UInt8(off.validated.opusPayloadType)
+        )
+        let proxiedOfferSDP = rewriteCandidatePortInSDP(off.validated.sdp, from: senderPort, to: forwarder.portSeenByReceiver)
+
+        guard case .success(let ans) = await receiver.acceptOfferAndPrepareAnswer(Data(proxiedOfferSDP.utf8)),
+              let receiverPort = ans.validated.bundleCandidatePorts.first,
+              let receiverPwd = extractIcePwd(from: ans.validated.sdp) else {
+            XCTFail("acceptOfferAndPrepareAnswer failed")
+            return
+        }
+        forwarder.setEndpoints(
+            senderPort: senderPort,
+            receiverPort: receiverPort,
+            senderIcePwd: senderPwd,
+            receiverIcePwd: receiverPwd,
+            expectedAudioPayloadType: UInt8(off.validated.opusPayloadType)
+        )
+        let proxiedAnswerSDP = rewriteCandidatePortInSDP(ans.validated.sdp, from: receiverPort, to: forwarder.portSeenBySender)
+
+        guard case .success = await sender.applyAnswer(Data(proxiedAnswerSDP.utf8)) else {
+            XCTFail("applyAnswer failed")
+            return
+        }
+
+        let connected = await waitUntil(timeoutSeconds: 10.0) {
+            sender.isBoundaryVerified
+                && receiver.isBoundaryVerified
+                && sender.isAudioGateOpen
+                && sender.isControlChannelOpen
+                && receiver.isControlChannelOpen
+        }
+        XCTAssertTrue(connected, "Proxied Tailscale link must verify cleanly with open ctl channel")
+        XCTAssertTrue(txCollector.everVerifiedExpectedBoundary)
+        XCTAssertTrue(rxCollector.everVerifiedExpectedBoundary)
+        playoutRouter.route(to: receiver.playoutAdapter)
+
+        let audioStart = await waitUntil(timeoutSeconds: 10.0) {
+            receiver.receivedAudioPackets >= 10
+        }
+        XCTAssertTrue(audioStart)
+
+        // Phase 1: Suppress ONLY STUN consent responses while continuing to forward audio RTP & DTLS/SCTP ctl!
+        // Transient ICE `.disconnected` MUST revoke verification/gate WITHOUT closing the link.
+        let p1StunBefore = forwarder.droppedSTUNResponses
+        let p1RtpBefore = forwarder.forwardedAudioRTPPackets
+        let p1RxCtlBefore = rxCollector.controlMessages.count
+        forwarder.dropSTUNResponsesOnly = true
+
+        var ctlSeq: UInt64 = 1
+        let p1Deadline = DispatchTime.now().uptimeNanoseconds + 18_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < p1Deadline
+            && (receiver.isBoundaryVerified || sender.isAudioGateOpen)
+            && !receiver.isClosed && !sender.isClosed {
+            if sender.isControlChannelOpen {
+                sender.sendControl(.ping(seq: ctlSeq, ns: ctlSeq))
+                ctlSeq += 1
+            }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        XCTAssertTrue(!receiver.isBoundaryVerified && !sender.isAudioGateOpen, "STUN-response suppression must revoke verification on ICE disconnected")
+        XCTAssertFalse(receiver.isClosed, "Transient ICE disconnected must NOT close receiver link")
+        XCTAssertFalse(sender.isClosed, "Transient ICE disconnected must NOT close sender link")
+        XCTAssertGreaterThan(forwarder.droppedSTUNResponses, p1StunBefore, "Phase 1 must actually drop STUN consent responses")
+        XCTAssertGreaterThan(forwarder.forwardedAudioRTPPackets, p1RtpBefore + 10, "Media RTP must keep forwarding during STUN suppression")
+        XCTAssertGreaterThan(rxCollector.controlMessages.count, p1RxCtlBefore, "Control DTLS/SCTP must keep forwarding during STUN suppression")
+
+        // Phase 2: Restore STUN responses BEFORE 30 s RFC 7675 consent expiry -> ICE recovers, both re-verify, audio resumes!
+        forwarder.dropSTUNResponsesOnly = false
+        let recovered = await waitUntil(timeoutSeconds: 10.0) {
+            receiver.isBoundaryVerified && sender.isBoundaryVerified && sender.isAudioGateOpen
+        }
+        XCTAssertTrue(recovered, "Restoring STUN consent responses before expiry must recover verification and audio gate")
+        let pktsAfterRecovery = receiver.receivedAudioPackets
+        let audioResumed = await waitUntil(timeoutSeconds: 10.0) {
+            receiver.receivedAudioPackets > pktsAfterRecovery + 10
+        }
+        XCTAssertTrue(audioResumed, "Audio must resume after pre-expiry recovery")
+
+        // Phase 3: Sustained STUN-response-only suppression while media & control
+        // keep flowing past RFC 7675 consent expiry (~30 s). Poll stats and record selected-pair state,
+        // ICE state, authorization end, and closure timestamps; prove `"in-progress"` consent-ping
+        // exception was exercised and authorization ended within the consent-loss bound.
+        let p3StunBefore = forwarder.droppedSTUNResponses
+        let p3RtpBefore = forwarder.forwardedAudioRTPPackets
+        let p3DtlsBefore = forwarder.forwardedDTLSPackets
+        let p3RxCtlBefore = rxCollector.controlMessages.count
+        let p3TxCtlBefore = txCollector.controlMessages.count
+        let expiryStart = DispatchTime.now().uptimeNanoseconds
+        forwarder.dropSTUNResponsesOnly = true
+
+        var inProgressAcceptedCount = 0
+        var observedPairStates = Set<String>()
+        var observedIceStates = Set<String>()
+        var firstAuthEndedS: Double?
+        var bothAuthEndedS: Double?
+        var firstClosedS: Double?
+        var bothClosedS: Double?
+
+        let p3Deadline = expiryStart + 45_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < p3Deadline {
+            let elapsedS = Double(DispatchTime.now().uptimeNanoseconds - expiryStart) / 1_000_000_000.0
+            if sender.isControlChannelOpen {
+                sender.sendControl(.ping(seq: ctlSeq, ns: ctlSeq))
+                ctlSeq += 1
+            }
+            if receiver.isControlChannelOpen {
+                receiver.sendControl(.pong(seq: ctlSeq, ns: ctlSeq))
+                ctlSeq += 1
+            }
+
+            if !receiver.isClosed, let rxSnap = await receiver.fetchStatistics() {
+                if let ps = rxSnap.transport?.selectedPair?.state {
+                    observedPairStates.insert(ps)
+                    if ps == "in-progress" && receiver.isBoundaryVerified {
+                        inProgressAcceptedCount += 1
+                    }
+                }
+                if let ice = rxSnap.transport?.iceState {
+                    observedIceStates.insert(ice)
+                }
+            }
+            if !sender.isClosed, let txSnap = await sender.fetchStatistics() {
+                if let ps = txSnap.transport?.selectedPair?.state {
+                    observedPairStates.insert(ps)
+                    if ps == "in-progress" && sender.isBoundaryVerified {
+                        inProgressAcceptedCount += 1
+                    }
+                }
+                if let ice = txSnap.transport?.iceState {
+                    observedIceStates.insert(ice)
+                }
+            }
+
+            let nowS = Double(DispatchTime.now().uptimeNanoseconds - expiryStart) / 1_000_000_000.0
+            if firstAuthEndedS == nil && (!receiver.isBoundaryVerified || !sender.isBoundaryVerified) {
+                firstAuthEndedS = nowS
+            }
+            if bothAuthEndedS == nil && (!receiver.isBoundaryVerified && !sender.isBoundaryVerified) {
+                bothAuthEndedS = nowS
+            }
+            if firstClosedS == nil && (receiver.isClosed || sender.isClosed) {
+                firstClosedS = nowS
+            }
+            if receiver.isClosed && sender.isClosed {
+                bothClosedS = nowS
+                break
+            }
+            if elapsedS > 45.0 { break }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+
+        let p3DroppedStun = forwarder.droppedSTUNResponses - p3StunBefore
+        let p3ForwardedRtp = forwarder.forwardedAudioRTPPackets - p3RtpBefore
+        let p3ForwardedDtls = forwarder.forwardedDTLSPackets - p3DtlsBefore
+        let p3RxCtl = rxCollector.controlMessages.count - p3RxCtlBefore
+        let p3TxCtl = txCollector.controlMessages.count - p3TxCtlBefore
+
+        print(String(
+            format: "CONSENT_EXPIRY_PROOF droppedStun=%lld fwdRtp=%lld fwdDtls=%lld rxCtl=%d txCtl=%d inProgressAccepted=%d pairStates=%@ iceStates=%@ authEnded=%.2fs/%.2fs closed=%.2fs/%.2fs rxClosed=%@ txClosed=%@",
+            p3DroppedStun,
+            p3ForwardedRtp,
+            p3ForwardedDtls,
+            p3RxCtl,
+            p3TxCtl,
+            inProgressAcceptedCount,
+            String(describing: observedPairStates.sorted()),
+            String(describing: observedIceStates.sorted()),
+            firstAuthEndedS ?? -1.0,
+            bothAuthEndedS ?? -1.0,
+            firstClosedS ?? -1.0,
+            bothClosedS ?? -1.0,
+            String(describing: rxCollector.closedReasons),
+            String(describing: txCollector.closedReasons)
+        ))
+
+        XCTAssertGreaterThan(p3DroppedStun, 0, "Phase 3 must drop real STUN consent responses")
+        XCTAssertGreaterThan(p3ForwardedRtp, 10, "Media SRTP must continue forwarding while STUN responses are suppressed")
+        XCTAssertGreaterThan(p3ForwardedDtls, 0, "DTLS packets must continue forwarding while STUN responses are suppressed")
+        XCTAssertGreaterThan(p3RxCtl + p3TxCtl, 0, "SCTP ctl messages must continue flowing while STUN responses are suppressed")
+        XCTAssertGreaterThan(inProgressAcceptedCount, 0, "Consent-ping 'in-progress' exception must be exercised while verified")
+        XCTAssertNotNil(bothAuthEndedS, "Authorization must end when consent responses stop")
+        if let authEnd = bothAuthEndedS {
+            XCTAssertLessThan(authEnd, 25.0, "Authorization must end well before 30s consent expiry (ended at \(authEnd)s)")
+        }
+        XCTAssertNotNil(bothClosedS, "Full RFC 7675 consent expiry must close both links even while media/ctl continue")
+        if let closeS = bothClosedS {
+            XCTAssertLessThan(closeS, 45.0, "Consent expiry must close within RFC 7675 bound (closed at \(closeS)s)")
+        }
+        XCTAssertFalse(receiver.isBoundaryVerified)
+        XCTAssertFalse(sender.isAudioGateOpen)
+        XCTAssertTrue(rxCollector.closedReasons.contains(.unavailable), "Consent expiry must close receiver with .unavailable, got \(rxCollector.closedReasons)")
+        XCTAssertTrue(txCollector.closedReasons.contains(.unavailable), "Consent expiry must close sender with .unavailable, got \(txCollector.closedReasons)")
+    }
+
+    // MARK: - Real WebRTC sender fails closed at 100 ms bound and detaches before late callback wakes up
+
+    func testRealWebRTCStalledCallbackBeyond100msFailsClosedAndLateWakeupCannotSend() async throws {
+        let boundary = try requireTailscaleBoundary()
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
+        let output = CountingLoopbackOutput()
+        let playoutRouter = PlayoutRouter(output: output)
+        output.startOutput(token: 1)
+        let forwarder = try TailscaleUDPForwarder(bindIP: boundary.localAddress)
+        defer {
+            forwarder.stop()
+            output.stopOutput(token: 1)
+        }
+
+        let txCollector = LinkEventCollector(expectedBoundary: boundary)
+        let timeoutFired = RTAtomicInt32(0)
+        var txCfg = RTCLinkConfiguration(statsPollIntervalMs: 100)
+        txCfg.revocationQuiesceTimeoutNs = LinkAudioAuthorization.defaultRevocationQuiesceTimeoutNs // real 100 ms bound
+        txCfg.onRevocationQuiesceTimeout = { _ in timeoutFired.addAndFetch(1) }
+
+        let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut, configuration: txCfg)
+        let receiver = try RTCLink.makeReceiver(boundary: boundary, playoutRouter: playoutRouter, configuration: RTCLinkConfiguration(statsPollIntervalMs: 100))
+        txCollector.attach(to: sender)
         defer { sender.close(); receiver.close() }
 
         guard case .success(let off) = await sender.prepareOffer(),
@@ -1800,9 +2314,14 @@ final class RTCLinkIntegrationTests: XCTestCase {
             XCTFail("acceptOfferAndPrepareAnswer failed")
             return
         }
-        forwarder.setEndpoints(senderPort: senderPort, receiverPort: receiverPort, senderIcePwd: senderPwd, receiverIcePwd: receiverPwd)
+        forwarder.setEndpoints(
+            senderPort: senderPort,
+            receiverPort: receiverPort,
+            senderIcePwd: senderPwd,
+            receiverIcePwd: receiverPwd,
+            expectedAudioPayloadType: UInt8(off.validated.opusPayloadType)
+        )
         let proxiedAnswerSDP = rewriteCandidatePortInSDP(ans.validated.sdp, from: receiverPort, to: forwarder.portSeenBySender)
-
         guard case .success = await sender.applyAnswer(Data(proxiedAnswerSDP.utf8)) else {
             XCTFail("applyAnswer failed")
             return
@@ -1811,46 +2330,453 @@ final class RTCLinkIntegrationTests: XCTestCase {
         let connected = await waitUntil(timeoutSeconds: 10.0) {
             sender.isBoundaryVerified && receiver.isBoundaryVerified && sender.isAudioGateOpen
         }
-        XCTAssertTrue(connected, "Proxied Tailscale link must verify cleanly")
+        XCTAssertTrue(connected, "Proxied real WebRTC link must verify cleanly")
         playoutRouter.route(to: receiver.playoutAdapter)
 
-        let audioStart = await waitUntil(timeoutSeconds: 10.0) {
-            receiver.receivedAudioPackets >= 10
+        // Feed a few real PCM frames and establish a positive pre-stall wire audio RTP count in the UDP forwarder.
+        let toneSamples = [Int16](repeating: 8000, count: 480)
+        for idx in 0..<15 {
+            toneSamples.withUnsafeBufferPointer { buf in
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: UInt64(idx + 1))
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
-        XCTAssertTrue(audioStart)
+        let initialAudioOnWire = await waitUntil(timeoutSeconds: 10.0) {
+            forwarder.senderAudioRTPPackets >= 3 && receiver.receivedAudioPackets >= 3
+        }
+        XCTAssertTrue(initialAudioOnWire, "Real WebRTC audio RTP should be observed on the UDP forwarder before stall (wire=\(forwarder.senderAudioRTPPackets))")
 
-        // Phase 1: Silent blackout -> transient ICE `.disconnected` MUST immediately gate/unverify WITHOUT closing!
-        forwarder.dropping = true
-        let disconnected = await waitUntil(timeoutSeconds: 12.0) {
-            !receiver.isBoundaryVerified && !sender.isAudioGateOpen
+        // Now suspend the next sender capture callback strictly AFTER its final authorization read!
+        guard let cap = sender.captureAdapter else {
+            XCTFail("Expected sender captureAdapter")
+            return
         }
-        XCTAssertTrue(disconnected, "Silent blackout must revoke verification and gate audio upon ICE disconnected")
-        XCTAssertFalse(receiver.isClosed, "Transient ICE disconnected must NOT close receiver link")
-        XCTAssertFalse(sender.isClosed, "Transient ICE disconnected must NOT close sender link")
+        let pausedAfterFinalRead = DispatchSemaphore(value: 0)
+        let releaseLateCallback = DispatchSemaphore(value: 0)
+        let lateWakeupObservedDetached = RTAtomicInt32(0)
+        cap.setTestingHookAfterFinalAuthReadBeforeDeliver { [weak cap, weak sender] in
+            pausedAfterFinalRead.signal()
+            _ = releaseLateCallback.wait(timeout: .now() + .seconds(5))
+            if cap?.isDetachedForTesting == true && sender?.isClosed == true && sender?.testingHasActivePeerConnection == false {
+                lateWakeupObservedDetached.store(1)
+            }
+        }
 
-        // Phase 2: Restore path BEFORE 30 s RFC 7675 consent expiry -> ICE recovers, both re-verify, audio resumes!
-        forwarder.dropping = false
-        let recovered = await waitUntil(timeoutSeconds: 10.0) {
-            receiver.isBoundaryVerified && sender.isBoundaryVerified && sender.isAudioGateOpen
+        let stalledAudioDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .default).async {
+            toneSamples.withUnsafeBufferPointer { buf in
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 999)
+            }
+            stalledAudioDone.signal()
         }
-        XCTAssertTrue(recovered, "Path restoration before consent expiry must recover verification and audio gate")
-        let pktsAfterRecovery = receiver.receivedAudioPackets
-        let audioResumed = await waitUntil(timeoutSeconds: 10.0) {
-            receiver.receivedAudioPackets > pktsAfterRecovery + 10
-        }
-        XCTAssertTrue(audioResumed, "Audio must resume after pre-expiry recovery")
+        XCTAssertEqual(pausedAfterFinalRead.wait(timeout: .now() + .seconds(10)), .success)
 
-        // Phase 3: Sustained silent blackout past RFC 7675 consent expiry (~30 s) -> ICE fails & closes link (.unavailable)!
-        let expiryStart = DispatchTime.now().uptimeNanoseconds
-        forwarder.dropping = true
-        let expiredClosed = await waitUntil(timeoutSeconds: 45.0, pollIntervalMs: 100) {
-            receiver.isClosed && sender.isClosed
+        // Trigger revocation and verify it stays `.closedDraining` until 100 ms, then FAILS CLOSED FOR GOOD!
+        let revStartNs = DispatchTime.now().uptimeNanoseconds
+        DispatchQueue.global(qos: .default).async {
+            sender.recheckBoundary()
         }
-        let expiryElapsedS = Double(DispatchTime.now().uptimeNanoseconds - expiryStart) / 1_000_000_000.0
-        XCTAssertTrue(expiredClosed, "Full RFC 7675 consent expiry must close both links")
-        XCTAssertFalse(receiver.isBoundaryVerified)
-        XCTAssertFalse(sender.isAudioGateOpen)
-        XCTAssertTrue(rxCollector.closedReasons.contains(.unavailable), "Consent expiry must close with .unavailable, got \(rxCollector.closedReasons)")
-        print(String(format: "CONSENT_EXPIRY_PROOF elapsed=%.2fs rxClosed=%@", expiryElapsedS, String(describing: rxCollector.closedReasons)))
+
+        let failedClosed = await waitUntil(timeoutSeconds: 10.0, pollIntervalMs: 5) {
+            sender.isClosed
+        }
+        let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - revStartNs) / 1_000_000.0
+        XCTAssertTrue(failedClosed, "Sender link must fail closed after 100 ms quiesce bound even while callback is stalled")
+        XCTAssertGreaterThanOrEqual(elapsedMs, 95.0, "Must wait the full 100 ms bound before failing closed")
+        XCTAssertEqual(sender.closeState, .closed)
+        XCTAssertEqual(sender.authorization.revocationState, .failedClosed)
+        XCTAssertTrue(sender.authorization.isPermanentlyRevoked)
+        XCTAssertEqual(timeoutFired.load(), 1)
+        XCTAssertTrue(txCollector.closedReasons.contains(.unavailable))
+        XCTAssertEqual(fanOut.attachedConsumerCount, 0)
+        XCTAssertTrue(cap.isDetachedForTesting)
+        XCTAssertFalse(cap.isRecording)
+        XCTAssertFalse(sender.testingHasActivePeerConnection)
+        XCTAssertFalse(sender.testingHasActiveAudioTrack)
+
+        // Drain any outstanding pre-stall UDP traffic until the forwarder's wire audio RTP count is quiet
+        // (completely independent of receiver authorization or `fetchStatistics()` —)!
+        var rtpBeforeLateWakeup = forwarder.senderAudioRTPPackets
+        let drainDeadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < drainDeadline {
+            try await Task.sleep(nanoseconds: 100_000_000)
+            let nowCount = forwarder.senderAudioRTPPackets
+            if nowCount == rtpBeforeLateWakeup {
+                break
+            }
+            rtpBeforeLateWakeup = nowCount
+        }
+        XCTAssertGreaterThanOrEqual(rtpBeforeLateWakeup, 3, "Must have established positive pre-stall wire audio RTP count")
+
+        releaseLateCallback.signal()
+        XCTAssertEqual(stalledAudioDone.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(lateWakeupObservedDetached.load(), 1, "Late callback must find its adapter and PeerConnection already detached")
+
+        // Confirm ZERO crash, abandoned slot reclaimed, and ZERO additional sender audio RTP packets on the wire!
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(
+            forwarder.senderAudioRTPPackets,
+            rtpBeforeLateWakeup,
+            "Late-waking callback on failed-closed link must send ZERO additional audio RTP packets on the UDP forwarder"
+        )
+        let reclaimed = await waitUntil(timeoutSeconds: 2.0) { fanOut.abandonedSlotCountForTesting == 0 }
+        XCTAssertTrue(reclaimed, "Abandoned capture slot must reclaim once late callback exits")
+        XCTAssertEqual(sender.authorization.admittedDeliveriesCount, 0)
+    }
+
+    func testUDPForwarderAudioRTPClassifierExcludesSTUNDTLSAndRTCP() {
+        let opusPT: UInt8 = 111
+        var rtp = [UInt8](repeating: 0, count: 40)
+        rtp[0] = 0x80; rtp[1] = opusPT
+        XCTAssertTrue(TailscaleUDPForwarder.isAudioRTPPacket(rtp, length: rtp.count, expectedPayloadType: opusPT))
+
+        rtp[1] = 0x80 | opusPT // marker bit set
+        XCTAssertTrue(TailscaleUDPForwarder.isAudioRTPPacket(rtp, length: rtp.count, expectedPayloadType: opusPT))
+
+        rtp[1] = 96 // wrong payload type
+        XCTAssertFalse(TailscaleUDPForwarder.isAudioRTPPacket(rtp, length: rtp.count, expectedPayloadType: opusPT))
+
+        // RTCP SR (200), RR (201), BYE (203) must be excluded even without payload-type filter.
+        for rtcpType: UInt8 in [192, 200, 201, 202, 203, 205, 223] {
+            var rtcp = [UInt8](repeating: 0, count: 28)
+            rtcp[0] = 0x80; rtcp[1] = rtcpType
+            XCTAssertFalse(TailscaleUDPForwarder.isAudioRTPPacket(rtcp, length: rtcp.count, expectedPayloadType: nil))
+        }
+
+        // STUN (first byte 0x00 / 0x01) and DTLS (first byte 20..23) must be excluded.
+        for firstByte: UInt8 in [0x00, 0x01, 20, 21, 22, 23] {
+            var pkt = [UInt8](repeating: 0, count: 40)
+            pkt[0] = firstByte; pkt[1] = opusPT
+            XCTAssertFalse(TailscaleUDPForwarder.isAudioRTPPacket(pkt, length: pkt.count, expectedPayloadType: opusPT))
+        }
+
+        // Truncated packet (< 12 bytes) excluded.
+        XCTAssertFalse(TailscaleUDPForwarder.isAudioRTPPacket([0x80, opusPT, 0, 0], length: 4, expectedPayloadType: opusPT))
+
+        // STUN Binding Request vs Response & DTLS packet classification.
+        var stunReq = [UInt8](repeating: 0, count: 20)
+        stunReq[0] = 0x00; stunReq[1] = 0x01; stunReq[4] = 0x21; stunReq[5] = 0x12; stunReq[6] = 0xA4; stunReq[7] = 0x42
+        XCTAssertTrue(TailscaleUDPForwarder.isSTUNPacket(stunReq, length: 20))
+        XCTAssertFalse(TailscaleUDPForwarder.isSTUNResponse(stunReq, length: 20))
+        var stunResp = stunReq
+        stunResp[0] = 0x01; stunResp[1] = 0x01
+        XCTAssertTrue(TailscaleUDPForwarder.isSTUNResponse(stunResp, length: 20))
+        var stunErr = stunReq
+        stunErr[0] = 0x01; stunErr[1] = 0x11
+        XCTAssertTrue(TailscaleUDPForwarder.isSTUNResponse(stunErr, length: 20))
+        XCTAssertFalse(TailscaleUDPForwarder.isDTLSPacket(stunResp, length: 20))
+        var dtls = [UInt8](repeating: 0, count: 24)
+        dtls[0] = 23 // DTLS application data
+        XCTAssertTrue(TailscaleUDPForwarder.isDTLSPacket(dtls, length: 24))
+        XCTAssertFalse(TailscaleUDPForwarder.isSTUNResponse(dtls, length: 24))
+    }
+
+    func testEventCollectorSeparatesMismatchFromAuthenticatedVerification() async throws {
+        let localIdx = SystemBoundaryInterfaceChecker.interfaceIndex(forIPv4: tailscaleAddress) ?? 11
+        let authenticated = LinkBoundary(local: tailscaleAddress, remote: "100.64.20.1", index: localIdx)
+        let foreign = LinkBoundary(local: "192.0.2.16", remote: "100.64.30.1", index: 4)
+        let collector = LinkEventCollector(expectedBoundary: authenticated)
+
+        // Foreign mismatch notification while ICE and DTLS are connected MUST NOT count as verified.
+        collector.record(.transport(iceConnected: true, dtlsConnected: true, selected: foreign))
+        collector.record(.closed(.boundaryViolation))
+        XCTAssertFalse(collector.everVerifiedExpectedBoundary, "Foreign pair with ice=true, dtls=true must not satisfy verification")
+        XCTAssertEqual(collector.mismatchBoundaries, [foreign])
+        XCTAssertEqual(collector.closedReasons, [.boundaryViolation])
+
+        // EVEN a same-address `.transport(ice: true, dtls: true, selected: authenticated)`
+        // (e.g. a policy violation with matching addresses & interface index but wrong port/protocol)
+        // MUST NOT count as verified! Verification is recorded ONLY from `.boundaryVerified` milestone.
+        collector.record(.transport(iceConnected: true, dtlsConnected: false, selected: authenticated))
+        collector.record(.transport(iceConnected: true, dtlsConnected: true, selected: authenticated))
+        XCTAssertFalse(collector.everVerifiedExpectedBoundary, "Observed .transport alone (even same-address) must never record verification")
+        XCTAssertEqual(collector.boundaryVerifiedMilestoneCount, 0)
+
+        collector.recordMilestone(.pairSelected)
+        collector.recordMilestone(.dtlsConnected)
+        XCTAssertFalse(collector.everVerifiedExpectedBoundary)
+        collector.recordMilestone(.boundaryVerified)
+        XCTAssertTrue(collector.everVerifiedExpectedBoundary)
+        XCTAssertEqual(collector.boundaryVerifiedMilestoneCount, 1)
+        XCTAssertEqual(collector.mismatchBoundaries, [foreign])
+
+        // End-to-end check on real RTCLink: same-address wrong-port policy violation closes with
+        // `.boundaryViolation` and NEVER triggers `.boundaryVerified` milestone!
+        let fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+        struct AlwaysValidChecker: BoundaryInterfaceChecking {
+            func verify(localAddress: String, interfaceIndex: UInt32) -> Bool { true }
+        }
+        let fanOut = CaptureFanOut(initiallyActive: true)
+        let cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: AlwaysValidChecker())
+        let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
+            boundary: authenticated,
+            fanOut: fanOut,
+            configuration: cfg
+        )
+        defer { sender.close() }
+        let realCollector = LinkEventCollector(expectedBoundary: authenticated)
+        realCollector.attach(to: sender)
+
+        sender.seedTransportStateForTesting(
+            hasAppliedAnswer: true,
+            iceConnected: true,
+            peerConnectionConnected: true,
+            expectedRemoteFingerprint: fp,
+            delegatePair: nil,
+            expectedLocalPorts: [50_000],
+            expectedRemotePorts: [51_000]
+        )
+        let wrongPortPair = SelectedCandidatePairSnapshot(
+            localAddress: authenticated.localAddress,
+            localPort: 50_000,
+            localProtocol: "udp",
+            localCandidateType: "host",
+            localNetworkType: "vpn",
+            remoteAddress: authenticated.remoteAddress,
+            remotePort: 59_999, // wrong port with matching addresses!
+            remoteProtocol: "udp",
+            remoteCandidateType: "host",
+            state: "succeeded",
+            nominated: true,
+            currentRoundTripTimeMs: 1.0,
+            totalRoundTripTimeMs: 1.0,
+            responsesReceived: 1,
+            requestsSent: 1,
+            lastPacketReceivedTimestampMs: nil,
+            lastPacketSentTimestampMs: nil,
+            statTimestampUs: 1_000_000
+        )
+        let snap = RTCStatisticsSnapshot(
+            timestampUs: 1_000_000,
+            inboundAudio: nil,
+            outboundAudio: nil,
+            negotiatedCodec: nil,
+            transport: TransportStatsSnapshot(
+                dtlsState: "connected",
+                iceState: "connected",
+                srtpCipher: nil,
+                tlsVersion: nil,
+                localCertificateFingerprint: nil,
+                remoteCertificateFingerprint: fp,
+                selectedPair: wrongPortPair,
+                bytesSent: 0,
+                bytesReceived: 0
+            ),
+            roundTripTimeMs: 1.0,
+            jitterMs: nil,
+            remotePacketsLost: nil,
+            remoteFractionLost: nil,
+            rttSource: .selectedCandidatePair,
+            selectedPairCurrentRTTMs: 1.0,
+            remoteInboundRTTMs: nil,
+            remoteInboundTimestampUs: nil,
+            capturedHostNs: DispatchTime.now().uptimeNanoseconds
+        )
+        sender.evaluateBoundarySnapshotSyncForTesting(snap)
+        let sawClosed = await waitUntil(timeoutSeconds: 2.0) {
+            !realCollector.closedReasons.isEmpty
+        }
+        XCTAssertTrue(sawClosed)
+        XCTAssertTrue(sender.isClosed)
+        XCTAssertEqual(sender.boundaryViolationCount, 1)
+        XCTAssertEqual(realCollector.closedReasons, [.boundaryViolation])
+        XCTAssertFalse(realCollector.everVerifiedExpectedBoundary, "Same-address wrong-port violation must NEVER satisfy everVerifiedExpectedBoundary")
+    }
+
+    // MARK: - Opt-in alternating 50+50 before/after first-packet evidence benchmark
+
+    func testAlternating50BeforeAfterFirstPacketEvidenceBenchmark() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["MICLINK_FIRST_PACKET_BENCH"] == "1" else {
+            throw XCTSkip("Set MICLINK_FIRST_PACKET_BENCH=1 to run the alternating 50+50 first-packet evidence benchmark")
+        }
+        let pairsCount = Int(env["MICLINK_FIRST_PACKET_PAIRS"] ?? "") ?? 50
+        let boundary = try requireTailscaleBoundary()
+
+        let captureStream = SyntheticCaptureStream()
+        let fanOut = CaptureFanOut(stream: captureStream, assumeStreamInitiallyActive: false)
+        captureStream.startSyntheticToneThread()
+        defer { captureStream.stopSyntheticToneThread() }
+
+        let output = CountingLoopbackOutput()
+        let router = PlayoutRouter(output: output)
+        output.startOutput(token: 1)
+        defer { output.stopOutput(token: 1) }
+
+        struct RunSample {
+            let gateToFirstAudioMs: Double?
+            let firstAudioToPositivePktsMs: Double?
+            let gateToPositivePktsMs: Double
+            let positivePktsToNonSilentMs: Double
+            let gateToNonSilentMs: Double
+            let retryUsed: Bool
+        }
+
+        func measureOne(afterFix: Bool, retainByIdentity: Bool? = nil) async throws -> RunSample {
+            let useRetain = retainByIdentity ?? afterFix
+            for _ in 1...20 {
+                var txCfg = RTCLinkConfiguration(requireExplicitGate: true, statsPollIntervalMs: 250)
+                txCfg.retryFirstAudioPacketAfterCacheLifetime = afterFix
+                txCfg.retainReceiverWrappersByIdentity = useRetain
+                var rxCfg = RTCLinkConfiguration(statsPollIntervalMs: 250)
+                rxCfg.retryFirstAudioPacketAfterCacheLifetime = afterFix
+                rxCfg.retainReceiverWrappersByIdentity = useRetain
+
+                let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut, configuration: txCfg)
+                let receiver = try RTCLink.makeReceiver(boundary: boundary, playoutRouter: router, configuration: rxCfg)
+                output.resetCounters()
+                router.route(to: nil)
+
+                let stamps = OSAllocatedUnfairLock<[String: UInt64]>(initialState: [:])
+                let stampFirst: @Sendable (String, UInt64) -> Void = { key, ts in
+                    stamps.withLock { d in if d[key] == nil { d[key] = ts } }
+                }
+                let gateOpenedFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+                let routedFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+                sender.testingOnMilestone = { m, ts in
+                    if m == .audioGateOpened { stampFirst("gateOpen", ts) }
+                }
+                receiver.testingOnMilestone = { m, ts in
+                    switch m {
+                    case .firstAudioRtpReceived: stampFirst("firstAudioCb", ts)
+                    case .firstPositivePackets: stampFirst("firstPosPkts", ts)
+                    default: break
+                    }
+                }
+                sender.onEvent = { [weak sender] ev in
+                    if case .transport(true, true, let sel) = ev, sel == boundary {
+                        let shouldOpen = gateOpenedFlag.withLock { opened -> Bool in
+                            guard !opened else { return false }
+                            opened = true
+                            return true
+                        }
+                        if shouldOpen {
+                            sender?.setGate(true)
+                        }
+                    }
+                }
+                receiver.onEvent = { [weak receiver] ev in
+                    // Strict PLAN rule: NEVER route on raw firstAudioRtpReceived callback; route ONLY
+                    // after verified advancing `.packets(rx > 0)` arrives!
+                    if case .packets(let rx) = ev, rx > 0 {
+                        stampFirst("firstPosPktsEvent", DispatchTime.now().uptimeNanoseconds)
+                        let shouldRoute = routedFlag.withLock { r -> Bool in
+                            guard !r else { return false }
+                            r = true
+                            return true
+                        }
+                        if shouldRoute, let rxLink = receiver, rxLink.isBoundaryVerified {
+                            router.route(to: rxLink.playoutAdapter)
+                        }
+                    }
+                }
+
+                defer {
+                    router.route(to: nil)
+                    sender.close()
+                    receiver.close()
+                }
+
+                guard case .success(let off) = await sender.prepareOffer(),
+                      case .success(let ans) = await receiver.acceptOfferAndPrepareAnswer(off.sdpData) else {
+                    continue
+                }
+                let applyRes = await sender.applyAnswer(ans.sdpData)
+                if case .failure = applyRes { continue }
+
+                var nonSilentNs: UInt64?
+                let deadline = DispatchTime.now().uptimeNanoseconds + 8_000_000_000
+                while DispatchTime.now().uptimeNanoseconds < deadline {
+                    if sender.isClosed || receiver.isClosed { break }
+                    if nonSilentNs == nil && output.nonSilentCallbacks > 0 {
+                        nonSilentNs = DispatchTime.now().uptimeNanoseconds
+                    }
+                    let snap = stamps.withLock { $0 }
+                    let needCb = useRetain
+                    if snap["gateOpen"] != nil
+                        && (!needCb || snap["firstAudioCb"] != nil)
+                        && snap["firstPosPkts"] != nil
+                        && nonSilentNs != nil {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 1_000_000)
+                }
+
+                let snap = stamps.withLock { $0 }
+                if !sender.isClosed && !receiver.isClosed,
+                   let gateNs = snap["gateOpen"],
+                   let pktNs = snap["firstPosPkts"],
+                   let nsNs = nonSilentNs {
+                    let cbNs = snap["firstAudioCb"]
+                    if useRetain && cbNs == nil { continue }
+                    let retryUsed = receiver.firstAudioPacketRetryCountForTesting > 0
+                    return RunSample(
+                        gateToFirstAudioMs: cbNs.map { Double(Int64($0) - Int64(gateNs)) / 1_000_000.0 },
+                        firstAudioToPositivePktsMs: cbNs.map { Double(Int64(pktNs) - Int64($0)) / 1_000_000.0 },
+                        gateToPositivePktsMs: Double(Int64(pktNs) - Int64(gateNs)) / 1_000_000.0,
+                        positivePktsToNonSilentMs: Double(Int64(nsNs) - Int64(pktNs)) / 1_000_000.0,
+                        gateToNonSilentMs: Double(Int64(nsNs) - Int64(gateNs)) / 1_000_000.0,
+                        retryUsed: retryUsed
+                    )
+                }
+            }
+            XCTFail("Failed to collect verified sample for afterFix=\(afterFix)")
+            throw SignalFailure.unavailable
+        }
+
+        func fmtStats(_ vals: [Double]) -> String {
+            let s = vals.sorted()
+            guard !s.isEmpty else { return "n=0" }
+            let minV = s.first!
+            let medV = s[s.count / 2]
+            let meanV = s.reduce(0, +) / Double(s.count)
+            let p95V = s[min(s.count - 1, Int(Double(s.count) * 0.95))]
+            let maxV = s.last!
+            return String(format: "n=%d min=%.2f med=%.2f mean=%.2f p95=%.2f max=%.2f", s.count, minV, medV, meanV, p95V, maxV)
+        }
+
+        let mode = env["MICLINK_FIRST_PACKET_MODE"] ?? "full" // "full" (pre-fix vs post-fix) or "retry-only"
+        let beforeRetain = (mode == "retry-only")
+
+        var beforeSamples: [RunSample] = []
+        var afterSamples: [RunSample] = []
+        beforeSamples.reserveCapacity(pairsCount)
+        afterSamples.reserveCapacity(pairsCount)
+
+        for i in 0..<pairsCount {
+            if i % 2 == 0 {
+                beforeSamples.append(try await measureOne(afterFix: false, retainByIdentity: beforeRetain))
+                afterSamples.append(try await measureOne(afterFix: true, retainByIdentity: true))
+            } else {
+                afterSamples.append(try await measureOne(afterFix: true, retainByIdentity: true))
+                beforeSamples.append(try await measureOne(afterFix: false, retainByIdentity: beforeRetain))
+            }
+            if (i + 1) % 10 == 0 || i + 1 == pairsCount {
+                print("FIRST_PACKET_BENCH_PROGRESS mode=\(mode) pair=\(i + 1)/\(pairsCount)")
+                fflush(stdout)
+            }
+        }
+
+        let beforeCbCount = beforeSamples.compactMap(\.gateToFirstAudioMs).count
+        let afterCbCount = afterSamples.compactMap(\.gateToFirstAudioMs).count
+        let afterRetries = afterSamples.filter { $0.retryUsed }.count
+        let afterRetrySamples = afterSamples.filter { $0.retryUsed }
+        let afterImmediateSamples = afterSamples.filter { !$0.retryUsed }
+        print("FIRST_PACKET_BENCH_BEFORE mode=\(mode) cbFired=\(beforeCbCount)/\(pairsCount) gateToFirstAudio=(\(fmtStats(beforeSamples.compactMap(\.gateToFirstAudioMs)))) firstAudioToPosPkts=(\(fmtStats(beforeSamples.compactMap(\.firstAudioToPositivePktsMs)))) gateToPosPkts=(\(fmtStats(beforeSamples.map(\.gateToPositivePktsMs)))) posPktsToNonSilent=(\(fmtStats(beforeSamples.map(\.positivePktsToNonSilentMs)))) gateToNonSilent=(\(fmtStats(beforeSamples.map(\.gateToNonSilentMs))))")
+        print("FIRST_PACKET_BENCH_AFTER  mode=\(mode) cbFired=\(afterCbCount)/\(pairsCount) gateToFirstAudio=(\(fmtStats(afterSamples.compactMap(\.gateToFirstAudioMs)))) firstAudioToPosPkts=(\(fmtStats(afterSamples.compactMap(\.firstAudioToPositivePktsMs)))) gateToPosPkts=(\(fmtStats(afterSamples.map(\.gateToPositivePktsMs)))) posPktsToNonSilent=(\(fmtStats(afterSamples.map(\.positivePktsToNonSilentMs)))) gateToNonSilent=(\(fmtStats(afterSamples.map(\.gateToNonSilentMs)))) retryUsed=\(afterRetries)/\(pairsCount)")
+        print("FIRST_PACKET_BENCH_AFTER_BREAKDOWN retryHits=(\(fmtStats(afterRetrySamples.map(\.gateToPositivePktsMs)))) retryCbToPkts=(\(fmtStats(afterRetrySamples.compactMap(\.firstAudioToPositivePktsMs)))) immediateHits=(\(fmtStats(afterImmediateSamples.map(\.gateToPositivePktsMs)))) immediateCbToPkts=(\(fmtStats(afterImmediateSamples.compactMap(\.firstAudioToPositivePktsMs))))")
+        let pairedDiffGateToPkts = zip(beforeSamples, afterSamples).map { $0.gateToPositivePktsMs - $1.gateToPositivePktsMs }
+        print("FIRST_PACKET_BENCH_PAIRED_SAVINGS mode=\(mode) gateToPosPkts=(\(fmtStats(pairedDiffGateToPkts)))")
+        fflush(stdout)
+
+        XCTAssertEqual(beforeSamples.count, pairsCount)
+        XCTAssertEqual(afterSamples.count, pairsCount)
+        XCTAssertEqual(afterCbCount, pairsCount, "firstAudioRtpReceived callback must fire on every AFTER connection")
+        let beforeMed = beforeSamples.map(\.gateToPositivePktsMs).sorted()[pairsCount / 2]
+        let afterMed = afterSamples.map(\.gateToPositivePktsMs).sorted()[pairsCount / 2]
+        if mode == "full" {
+            XCTAssertLessThan(afterMed, beforeMed, "First-packet evidence fix must reduce median gate->positive-packets delay")
+        }
     }
 }

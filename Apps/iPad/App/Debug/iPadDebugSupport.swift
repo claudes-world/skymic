@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 #if DEBUG
+import AVFoundation
+import AVKit
 import Darwin
 import Foundation
 import MicCapture
@@ -8,6 +10,7 @@ import MicLinkCore
 import MicLinkRTC
 import MicLinkSignaling
 import os
+import UIKit
 
 // MARK: - DEBUG-Only Blackout Transport, Control Echo Probe & Automation Control Bridge
 // Excluded from Release builds as a whole file in `project.yml`.
@@ -278,6 +281,8 @@ final class iPadDebugState: @unchecked Sendable {
     let snapshotDeliveryDelayMs = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     let pendingPermissionContinuation = OSAllocatedUnfairLock<CheckedContinuation<Bool, Never>?>(initialState: nil)
     var server: DebugUnixControlServer?
+    var debugPiPController: AVPictureInPictureController?
+    var debugPiPDisplayLayer: AVSampleBufferDisplayLayer?
 
     func stop() {
         server?.stop()
@@ -562,6 +567,7 @@ extension iPadAppComposer {
                 "simulatorTone": MicrophoneCapture.isSimulatorToneEnabled,
                 "wanted": st.wanted,
                 "foreground": st.foreground,
+                "uiApplicationState": UIApplication.shared.applicationState.rawValue,
                 "muted": st.muted,
                 "captureMuted": capture.muted,
                 "captureMuteHistory": runner.debugCaptureMuteHistorySnapshot(),
@@ -821,8 +827,9 @@ extension iPadAppComposer {
             return ["ok": true]
 
         case "start":
+            let appState = UIApplication.shared.applicationState.rawValue
             start()
-            return ["ok": true, "hostNs": DebugHostClock.nowNs()]
+            return ["ok": true, "hostNs": DebugHostClock.nowNs(), "uiApplicationState": appState]
 
         case "stop":
             stop()
@@ -834,19 +841,23 @@ extension iPadAppComposer {
 
         case "mute":
             if let explicit = request["muted"] as? Bool {
-                runner.send(.mute(explicit))
+                setMute(explicit, origin: .appButton)
                 return ["ok": true, "muted": explicit]
             } else {
-                toggleMute()
-                return ["ok": true, "toggled": true]
+                let target = !model.muted
+                setMute(target, origin: .appButton)
+                return ["ok": true, "muted": target]
             }
 
         case "toggle_mute":
             let count = max(1, min(10, (request["count"] as? Int) ?? 1))
+            let startMuted = model.muted
+            var nextTarget = !startMuted
             for _ in 0..<count {
-                toggleMute()
+                setMute(nextTarget, origin: .appButton)
+                nextTarget.toggle()
             }
-            return ["ok": true, "toggledCount": count, "uiSnapshotMutedAtTap": model.muted]
+            return ["ok": true, "toggledCount": count, "uiSnapshotMutedAtTap": startMuted]
 
         case "set_snapshot_delay":
             let ms = UInt64(max(0, (request["delayMs"] as? Int) ?? 0))
@@ -889,6 +900,68 @@ extension iPadAppComposer {
             return ["ok": false, "error": "simulator only"]
             #endif
 
+        case "floating_state":
+            return floatingStateDictionary()
+
+        case "floating_enable":
+            let enabled = (request["enabled"] as? Bool) ?? true
+            floatingControlEnabled = enabled
+            if !enabled {
+                debugState.debugPiPController = nil
+                debugState.debugPiPDisplayLayer = nil
+            }
+            return floatingStateDictionary()
+
+        case "floating_open":
+            guard floatingControlEnabled, let floating = floatingControl else {
+                return ["ok": false, "error": "floating control not enabled"]
+            }
+            let useDelegateFallback = (request["delegateFallback"] as? Bool) ?? false
+            if !useDelegateFallback {
+                openFloatingWindow()
+                var d = floatingStateDictionary()
+                d["openMode"] = floating.isWindowOpen ? "real_pip" : "real_open_requested"
+                return d
+            }
+            guard floating.isPictureInPictureSupported else {
+                return ["ok": false, "error": "picture in picture not supported"]
+            }
+            let pip = debugOrCreatePiPController(for: floating)
+            if !floating.isWindowOpen {
+                floating.noteUserInitiatedPiPStartForTesting()
+                floating.pictureInPictureControllerWillStartPictureInPicture(pip)
+                floating.pictureInPictureControllerDidStartPictureInPicture(pip)
+            }
+            var d = floatingStateDictionary()
+            d["openMode"] = "delegate_fallback"
+            return d
+
+        case "floating_set_playing":
+            guard floatingControlEnabled, let floating = floatingControl else {
+                return ["ok": false, "error": "floating control not enabled"]
+            }
+            guard let playing = request["playing"] as? Bool else {
+                return ["ok": false, "error": "missing playing bool"]
+            }
+            guard floating.isPictureInPictureSupported else {
+                return ["ok": false, "error": "picture in picture not supported"]
+            }
+            let pip = debugOrCreatePiPController(for: floating)
+            floating.pictureInPictureController(pip, setPlaying: playing)
+            var d = floatingStateDictionary()
+            d["requestedPlaying"] = playing
+            return d
+
+        case "floating_close":
+            if let floating = floatingControl {
+                closeFloatingWindow()
+                if floating.isWindowOpen, let pip = debugState.debugPiPController {
+                    floating.pictureInPictureControllerWillStopPictureInPicture(pip)
+                    floating.pictureInPictureControllerDidStopPictureInPicture(pip)
+                }
+            }
+            return floatingStateDictionary()
+
         case "ui":
             let screen = request["screen"] as? String ?? "main"
             switch screen {
@@ -916,6 +989,43 @@ extension iPadAppComposer {
         default:
             return ["ok": false, "error": "unknown cmd \(cmd)"]
         }
+    }
+
+    private func debugOrCreatePiPController(for floating: FloatingControlController) -> AVPictureInPictureController {
+        if let existing = debugState.debugPiPController {
+            return existing
+        }
+        let layer = AVSampleBufferDisplayLayer()
+        let contentSource = AVPictureInPictureController.ContentSource(
+            sampleBufferDisplayLayer: layer,
+            playbackDelegate: floating
+        )
+        let ctrl = AVPictureInPictureController(contentSource: contentSource)
+        debugState.debugPiPDisplayLayer = layer
+        debugState.debugPiPController = ctrl
+        return ctrl
+    }
+
+    private func floatingStateDictionary() -> [String: Any] {
+        let fc = floatingControl
+        return [
+            "ok": true,
+            "enabled": floatingControlEnabled,
+            "hasController": fc != nil,
+            "isSupported": fc?.isPictureInPictureSupported ?? AVPictureInPictureController.isPictureInPictureSupported(),
+            "isPossible": fc?.isPictureInPicturePossible ?? false,
+            "windowStatus": fc.map { "\($0.windowStatus)" } ?? "disabled",
+            "isWindowOpen": fc?.isWindowOpen ?? false,
+            "displayState": fc?.displayState.label ?? "OFF",
+            "isPlaybackPaused": fc?.isPlaybackPaused ?? true,
+            "playEligibility": fc.map { "\($0.playEligibility)" } ?? "refusedWindowClosed",
+            "requiresTwoTapUnmute": fc?.requiresTwoTapUnmute ?? false,
+            "renderedFrameCount": fc?.renderedFrameCount ?? 0,
+            "callbackCount": floatingCallbackLog.count,
+            "lastCallback": floatingCallbackLog.last.map { "\($0.kind): \($0.action)" } as Any,
+            "muted": model.muted,
+            "captureMuted": capture.muted,
+        ]
     }
 }
 #endif

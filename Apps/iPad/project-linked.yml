@@ -30,7 +30,8 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).skymic.linkedpreview
-        PRODUCT_NAME: MicLinkPreview
+        PRODUCT_NAME: SkyMicPreview
+        PRODUCT_MODULE_NAME: MicLinkPreview
         TARGETED_DEVICE_FAMILY: "1,2"
         SDKROOT: iphoneos
         SUPPORTED_PLATFORMS: "iphonesimulator iphoneos"
@@ -57,7 +58,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).skymic.linkedtests
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/MicLinkPreview.app/MicLinkPreview"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SkyMicPreview.app/SkyMicPreview"
         BUNDLE_LOADER: "$(TEST_HOST)"
 schemes:
   MicLinkiPadPreview:

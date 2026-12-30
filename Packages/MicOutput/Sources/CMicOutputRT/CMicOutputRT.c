@@ -318,6 +318,10 @@ MicOutputRTMetricsSnapshot mic_output_rt_snapshot(MicOutputRTState *state) {
     return snap;
 }
 
+uint64_t mic_output_rt_callback_count(MicOutputRTState *state) {
+    return atomic_load_explicit(&state->callbackCount, memory_order_acquire);
+}
+
 float mic_output_rt_level_dbfs(MicOutputRTState *state) {
     return bits_to_float(atomic_load_explicit(&state->levelDBFSBits, memory_order_relaxed));
 }

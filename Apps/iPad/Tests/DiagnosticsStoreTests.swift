@@ -691,23 +691,38 @@ final class DiagnosticsStoreTests: XCTestCase {
         XCTAssertEqual(capture.categoryGuardCount, 0)
     }
 
-    // Verify Info.plist AND PrivacyInfo.xcprivacy inside compiled app bundle.
+    // Verify Info.plist AND PrivacyInfo.xcprivacy (app + embedded LiveKitWebRTC) inside compiled app bundle.
     func testInfoPlistAndPrivacyManifestContainRequiredKeys() throws {
         let bundle = Bundle(for: CaptureViewModel.self)
+        XCTAssertEqual(bundle.bundleIdentifier, "do.claude.skymic")
+        XCTAssertEqual(bundle.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, "SkyMic")
         let bgModes = bundle.object(forInfoDictionaryKey: "UIBackgroundModes") as? [String]
         XCTAssertEqual(bgModes, ["audio"])
-        XCTAssertNotNil(bundle.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String)
-        XCTAssertNotNil(bundle.object(forInfoDictionaryKey: "NSCameraUsageDescription") as? String)
-        XCTAssertNotNil(bundle.object(forInfoDictionaryKey: "NSLocalNetworkUsageDescription") as? String)
-        XCTAssertEqual(bundle.object(forInfoDictionaryKey: "ITSAppUsesNonExemptEncryption") as? Bool, false)
-        let urlTypes = bundle.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]]
-        let schemes = urlTypes?.first?["CFBundleURLSchemes"] as? [String]
-        XCTAssertEqual(schemes, ["skymic"])
+        let micText = try XCTUnwrap(bundle.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String)
+        XCTAssertFalse(micText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertTrue(micText.localizedCaseInsensitiveContains("Tailscale"))
+        XCTAssertNil(
+            bundle.object(forInfoDictionaryKey: "NSLocalNetworkUsageDescription"),
+            "Linked app communicates strictly over Tailscale VPN (utun) and must not declare an unused local network prompt"
+        )
+        let cameraText = try XCTUnwrap(
+            bundle.object(forInfoDictionaryKey: "NSCameraUsageDescription") as? String,
+            "Apple requires NSCameraUsageDescription because WebRTC includes camera code"
+        )
+        XCTAssertTrue(cameraText.localizedCaseInsensitiveContains("does not use the camera"))
+        XCTAssertNil(
+            bundle.object(forInfoDictionaryKey: "CFBundleURLTypes"),
+            "Linked app does not register an unused URL scheme"
+        )
+        XCTAssertNil(
+            bundle.object(forInfoDictionaryKey: "ITSAppUsesNonExemptEncryption"),
+            "Export compliance question must be answered by the owner in App Store Connect, not pre-set by build config"
+        )
         let hasIcons = (bundle.object(forInfoDictionaryKey: "CFBundleIcons") != nil)
             || (bundle.object(forInfoDictionaryKey: "CFBundleIcons~ipad") != nil)
         XCTAssertTrue(hasIcons, "Compiled app bundle Info.plist must contain CFBundleIcons for App Store / TestFlight upload")
 
-        // Verify PrivacyInfo.xcprivacy is bundled and declares UserDefaults + SystemBootTime.
+        // Verify app PrivacyInfo.xcprivacy is bundled and declares UserDefaults + SystemBootTime.
         let manifestURL = try XCTUnwrap(bundle.url(forResource: "PrivacyInfo", withExtension: "xcprivacy"))
         let manifestData = try Data(contentsOf: manifestURL)
         let plist = try XCTUnwrap(
@@ -722,6 +737,26 @@ final class DiagnosticsStoreTests: XCTestCase {
         })
         XCTAssertEqual(byType["NSPrivacyAccessedAPICategoryUserDefaults"], ["CA92.1"])
         XCTAssertEqual(byType["NSPrivacyAccessedAPICategorySystemBootTime"], ["35F9.1"])
+
+        // Verify embedded LiveKitWebRTC.framework ships its own PrivacyInfo.xcprivacy covering SystemBootTime + FileTimestamp.
+        let rtcManifestURL = try XCTUnwrap(
+            bundle.privateFrameworksURL?
+                .appendingPathComponent("LiveKitWebRTC.framework/PrivacyInfo.xcprivacy")
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: rtcManifestURL.path))
+        let rtcManifestData = try Data(contentsOf: rtcManifestURL)
+        let rtcPlist = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: rtcManifestData, format: nil) as? [String: Any]
+        )
+        XCTAssertEqual(rtcPlist["NSPrivacyTracking"] as? Bool, false)
+        let rtcApiTypes = try XCTUnwrap(rtcPlist["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        let rtcByType = Dictionary(uniqueKeysWithValues: rtcApiTypes.compactMap { entry -> (String, [String])? in
+            guard let key = entry["NSPrivacyAccessedAPIType"] as? String,
+                  let reasons = entry["NSPrivacyAccessedAPITypeReasons"] as? [String] else { return nil }
+            return (key, reasons)
+        })
+        XCTAssertEqual(rtcByType["NSPrivacyAccessedAPICategorySystemBootTime"], ["35F9.1", "8FFB.1"])
+        XCTAssertEqual(rtcByType["NSPrivacyAccessedAPICategoryFileTimestamp"], ["C617.1"])
     }
 
     // A muted 30-minute background run must not receive Passed,

@@ -17,7 +17,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.3.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
 	<key>LSApplicationCategoryType</key>
@@ -27,8 +27,8 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026 Claude's World.</string>
+	<string>Copyright © 2026 SkyMic.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>SkyMic plays your iPad's audio into BlackHole 2ch and never captures your Mac's microphone. macOS requests microphone access because BlackHole 2ch also includes a virtual input.</string>
+	<string>SkyMic plays your iPhone or iPad's audio into BlackHole 2ch and never captures your Mac's microphone. macOS requests microphone access because BlackHole 2ch also includes a virtual input.</string>
 </dict>
 </plist>

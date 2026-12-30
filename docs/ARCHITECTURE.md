@@ -25,7 +25,9 @@ Apps/
                    latest-snapshot coalescer, diagnostics sanitizer, RTT freshness tracker,
                    DEBUG-only Unix control socket & stage timing recorder
   iPad/            iPad/iPhone SwiftUI sender app, SenderEffectRunner, Keychain credential
-                   coordinator, lifecycle monitor, pairing and diagnostics views
+                   coordinator, MuteStateStore (persisted mute and two-tap state),
+                   FloatingControl (optional video-only PiP floating mute window),
+                   lifecycle monitor, pairing and diagnostics views
   Mac/             macOS MenuBarExtra receiver app, ReceiverEffectRunner, pairing sheet
                    coordinator, bounded termination coordinator, output sample analyzer
 
@@ -92,6 +94,12 @@ mutating func step(_ event: Event, nowMs: UInt64, newID: () -> UUID) -> [Effect]
 - **Recovery (`RestartPolicy`):** Bounded sliding-window restarts (5 restarts per 10 s, exponential backoff starting at 0.1 s), 2-second silent-start check (up to 2 consecutive), 1-second stall detection, 5-second interruption polling, and media services reset handling (`needsUserStart`).
 - **Simulator builds:** Debug iOS Simulator builds compile with `-DMICLINK_SIMULATOR_TONE`, using `SimulatorToneRunner` instead of opening a real microphone.
 
+## Floating window and persistent mute (`Apps/iPad/FloatingControl`, `MuteStateStore`)
+
+- **Video-only Picture-in-Picture floating control (`FloatingControl`):** Built on `AVPictureInPictureController` and `AVSampleBufferDisplayLayer` with a host timebase, bounded `CVPixelBufferPool` rendering, zero audio tracks, and zero `AVAudioSession` interaction so other apps keep playing sound uninterrupted.
+- **Single-owner mute serialization and persistence (`SenderEffectRunner`, `MuteStateStore`):** Every local mute or unmute action (from the in-app button or the floating window) is serialized on `SenderEffectRunner`'s `runnerQueue`. The authoritative `(muted, requiresTwoTapUnmute)` state is written via `MuteStateStore` before confirmation snapshots are published, restored across Stop and app restarts, and applied to `MicrophoneCapture` before capture starts so SkyMic never leaks unmuted audio on relaunch.
+- **Close-mutes and accidental-unmute guards:** Every Pause from the floating window mutes unconditionally in every state. Closing the floating window via `×` delivers an AVKit Pause and therefore mutes the microphone and keeps it muted while capture stays running. Unmuting from the floating window is guarded for 1,500 ms after the window opens and requires two taps (`TAP AGAIN TO UNMUTE`) after an audio interruption, media services reset, or floating-window suspension. See [Apps/iPad/FloatingControl/README.md](../Apps/iPad/FloatingControl/README.md).
+
 ## WebRTC transport and custom audio devices (`MicLinkRTC`)
 
 SkyMic uses `livekit/webrtc-xcframework` (`150.7871.10`) with custom `LKRTCAudioDevice` implementations on both platforms:
@@ -117,5 +125,5 @@ SkyMic uses `livekit/webrtc-xcframework` (`150.7871.10`) with custom `LKRTCAudio
 ## Diagnostics and release boundaries
 
 - In-memory diagnostics (`SenderDiagnostics`, `ReceiverDiagnostics`, `LinkedCaptureDiagnostics`) pass through `DiagnosticsSanitizer`, replacing link UUIDs with per-report opaque aliases (`link-1`, `link-2`) and restricting failure reporting to fixed categories and allowlisted `(domain, code)` pairs.
-- `Apps/iPad/App/PrivacyInfo.xcprivacy` declares zero tracking, zero collected data types, and reasons for `UserDefaults` (`CA92.1`) and system boot time (`35F9.1`).
+- `Apps/iPad/App/PrivacyInfo.xcprivacy` declares zero tracking, zero collected data types, and reasons for `UserDefaults` (`CA92.1`) and system boot time (`35F9.1`); embedded `LiveKitWebRTC.framework` ships its own `PrivacyInfo.xcprivacy`. `Apps/iPad/Info.plist` omits unused local-network and URL-scheme keys and leaves `ITSAppUsesNonExemptEncryption` unset so export compliance is answered directly in App Store Connect.
 - Debug helpers (`DebugUnixControlServer`, `DebugStageTimingRecorder`, `iPadDebugSupport`, `MacDebugSupport`, `DebugChirpDetector`, `DebugOutputProbe`) are excluded from Release builds in `project.yml`.

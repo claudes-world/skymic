@@ -105,6 +105,9 @@ private final class FakeSenderAlarmScheduler: SenderAlarmScheduling, @unchecked 
 private final class FakeSenderCapture: SenderCaptureDriving, @unchecked Sendable {
     private let lock = NSLock()
     var onState: (@MainActor @Sendable (CaptureState) -> Void)?
+    var onInterruptionOnset: (@Sendable (UInt64) -> Void)?
+    var onCaptureRecovered: (@Sendable (UInt64) -> Void)?
+    private var interruptionGen: UInt64 = 0
     private var _muted: Bool = false
     private var _muteHistory: [Bool] = []
     var muted: Bool {
@@ -174,6 +177,21 @@ private final class FakeSenderCapture: SenderCaptureDriving, @unchecked Sendable
                 cb(state)
             }
         }
+    }
+
+    @discardableResult
+    func emitInterruptionOnset() -> UInt64 {
+        let (cb, gen) = lock.withLock { () -> ((@Sendable (UInt64) -> Void)?, UInt64) in
+            interruptionGen &+= 1
+            return (onInterruptionOnset, interruptionGen)
+        }
+        cb?(gen)
+        return gen
+    }
+
+    func emitCaptureRecovered(gen: UInt64? = nil) {
+        let (cb, resolvedGen) = lock.withLock { (onCaptureRecovered, gen ?? interruptionGen) }
+        cb?(resolvedGen)
     }
 }
 
@@ -668,7 +686,7 @@ final class SenderEffectRunnerTests: XCTestCase {
         // and contents and prove the full running -> diagnostics -> dismiss -> stop lifecycle
         // leaves it completely untouched.
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let resultsFile = appSupport.appendingPathComponent("MicLink/capture-results.json")
+        let resultsFile = appSupport.appendingPathComponent("SkyMic/capture-results.json")
         let existedBefore = FileManager.default.fileExists(atPath: resultsFile.path)
         let contentsBefore: Data? = existedBefore ? try Data(contentsOf: resultsFile) : nil
 
@@ -1543,9 +1561,9 @@ final class SenderEffectRunnerTests: XCTestCase {
         snapshotGate.withLock { $0.suspended = true }
         let appliedCountBeforeTaps = appliedSnapshots.count
 
-        // Two rapid mute taps while snapshot delivery is suspended (true -> false -> true).
-        runner.toggleMute()
-        runner.toggleMute()
+        // Two rapid explicit mute commands while snapshot delivery is suspended (true -> false -> true).
+        runner.setMute(false)
+        runner.setMute(true)
 
         let runnerSettled = await waitUntil {
             // Runner has processed both toggles and returned to muted == true.
@@ -2965,4 +2983,446 @@ final class SenderEffectRunnerTests: XCTestCase {
         XCTAssertEqual(postDealloc.rtpPacketsSent, 89)
     }
     #endif
+
+    // MARK: - Island-Compatible Session-Scoped Epoch-Checked Mute
+
+    func testSessionScopedUnmuteQueuedBehindStopDoesNothingAndPreservesMuteForNextStart() async throws {
+        let store = InMemoryPairingStore()
+        let peer = makePeer()
+        try store.replaceLocal(peer)
+
+        let clock = FakeSenderClock(startMs: 50_000)
+        let alarms = FakeSenderAlarmScheduler()
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let signaling = FakeSenderSignaling(boundary: boundary)
+        let rtcFactory = FakeSenderRTCLinkFactory()
+
+        let runner = SenderEffectRunner(
+            localID: localID,
+            store: store,
+            capture: capture,
+            signaling: signaling,
+            rtcFactory: rtcFactory,
+            clock: clock,
+            alarmScheduler: alarms
+        )
+        defer { runner.shutdown() }
+
+        runner.sendSync(.credential(active: peer.revision))
+        runner.sendSync(.foreground(true))
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+
+        let running = await waitUntil {
+            let st = runner.currentSnapshot().machine.state
+            return st.wanted && st.captureStarted && st.capture == .running
+        }
+        XCTAssertTrue(running)
+        let session1Epoch = runner.currentSnapshot().machine.state.epoch
+
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: session1Epoch, muted: true))
+        XCTAssertTrue(capture.muted)
+        XCTAssertTrue(runner.currentSnapshot().machine.state.muted)
+
+        let unmuteAccepted = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        runner.send(.stop)
+        runner.setMuteIfCurrentSession(expectedEpoch: session1Epoch, muted: false) { accepted in
+            unmuteAccepted.withLock { $0 = accepted }
+        }
+
+        let resolved = await waitUntil { unmuteAccepted.withLock { $0 != nil } }
+        XCTAssertTrue(resolved)
+        XCTAssertEqual(unmuteAccepted.withLock { $0 }, false)
+        XCTAssertTrue(runner.currentSnapshot().machine.state.muted)
+
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let restarted = await waitUntil {
+            let st = runner.currentSnapshot().machine.state
+            return st.wanted && st.captureStarted && st.capture == .running
+        }
+        XCTAssertTrue(restarted)
+        XCTAssertEqual(capture.mutedAtStart.last, true)
+        XCTAssertTrue(capture.muted)
+        XCTAssertTrue(runner.currentSnapshot().machine.state.muted)
+    }
+
+    func testSessionScopedMuteRequiresCurrentSessionAndUnmuteRequiresRunningCaptureAndActualCaptureMuted() async throws {
+        let store = InMemoryPairingStore()
+        let peer = makePeer()
+        try store.replaceLocal(peer)
+
+        let clock = FakeSenderClock(startMs: 70_000)
+        let alarms = FakeSenderAlarmScheduler()
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let signaling = FakeSenderSignaling(boundary: boundary)
+        let rtcFactory = FakeSenderRTCLinkFactory()
+
+        let runner = SenderEffectRunner(
+            localID: localID,
+            store: store,
+            capture: capture,
+            signaling: signaling,
+            rtcFactory: rtcFactory,
+            clock: clock,
+            alarmScheduler: alarms
+        )
+        defer { runner.shutdown() }
+
+        runner.sendSync(.credential(active: peer.revision))
+        runner.sendSync(.foreground(true))
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let running = await waitUntil {
+            let st = runner.currentSnapshot().machine.state
+            return st.wanted && st.captureStarted && st.capture == .running
+        }
+        XCTAssertTrue(running)
+        let epoch = runner.currentSnapshot().machine.state.epoch
+
+        // Old/wrong epoch does nothing for both mute and unmute.
+        XCTAssertFalse(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch + 99, muted: true))
+        XCTAssertFalse(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch, muted: false))
+
+        // Current epoch mute acts immediately; cover interruption rejects unmute.
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch, muted: true))
+        capture.emitState(.microphoneCoveredOrMuted("Smart Folio cover closed"))
+        let covered = await waitUntil { runner.currentSnapshot().machine.state.capture != .running }
+        XCTAssertTrue(covered)
+        XCTAssertTrue(runner.currentSnapshot().requiresTwoTapUnmute)
+        XCTAssertFalse(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch, muted: false))
+        XCTAssertTrue(capture.muted)
+
+        // Resume capture: unmute requires actual capture.muted == true.
+        capture.emitState(.running)
+        let resumed = await waitUntil { runner.currentSnapshot().machine.state.capture == .running }
+        XCTAssertTrue(resumed)
+        capture.muted = false
+        XCTAssertFalse(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch, muted: false))
+
+        capture.muted = true
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch, muted: false))
+        XCTAssertFalse(capture.muted)
+        XCTAssertFalse(runner.currentSnapshot().machine.state.muted)
+    }
+
+    // MARK: - Island-Compatible expectedMuteOrder
+
+    func testSessionScopedUnmuteChecksExpectedMuteOrderDirectlyOnRunnerQueue() async throws {
+        let store = InMemoryPairingStore()
+        let peer = makePeer()
+        try store.replaceLocal(peer)
+
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let runner = SenderEffectRunner(
+            localID: localID,
+            store: store,
+            capture: capture,
+            signaling: FakeSenderSignaling(boundary: boundary),
+            rtcFactory: FakeSenderRTCLinkFactory(),
+            clock: FakeSenderClock(startMs: 80_000),
+            alarmScheduler: FakeSenderAlarmScheduler()
+        )
+        defer { runner.shutdown() }
+
+        runner.sendSync(.credential(active: peer.revision))
+        runner.sendSync(.foreground(true))
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let running = await waitUntil {
+            let st = runner.currentSnapshot().machine.state
+            return st.wanted && st.captureStarted && st.capture == .running
+        }
+        XCTAssertTrue(running)
+        let epoch = runner.currentSnapshot().machine.state.epoch
+
+        // Mute -> muteOrder advances to order1.
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch, muted: true))
+        let order1 = runner.currentSnapshot().muteOrder
+        XCTAssertGreaterThan(order1, 0)
+
+        // Newer unmute + mute in same epoch -> muteOrder advances to order3.
+        runner.sendSync(.mute(false))
+        runner.sendSync(.mute(true))
+        let order3 = runner.currentSnapshot().muteOrder
+        XCTAssertGreaterThan(order3, order1)
+        XCTAssertTrue(capture.muted)
+
+        // Stale unmute carrying order1 MUST be rejected on runnerQueue (both sync and async!).
+        XCTAssertFalse(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: epoch,
+                muted: false,
+                expectedMuteOrder: order1
+            )
+        )
+        let asyncRejected = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        runner.setMuteIfCurrentSession(
+            expectedEpoch: epoch,
+            muted: false,
+            expectedMuteOrder: order1
+        ) { accepted in
+            asyncRejected.withLock { $0 = accepted }
+        }
+        let resolvedReject = await waitUntil { asyncRejected.withLock { $0 != nil } }
+        XCTAssertTrue(resolvedReject)
+        XCTAssertEqual(asyncRejected.withLock { $0 }, false)
+        XCTAssertTrue(capture.muted)
+        XCTAssertTrue(runner.currentSnapshot().machine.state.muted)
+
+        // Another explicit Mute while already muted advances muteOrder to order4.
+        runner.sendSync(.mute(true))
+        let order4 = runner.currentSnapshot().muteOrder
+        XCTAssertGreaterThan(order4, order3)
+
+        // Stale unmute carrying order3 is rejected; matching order4 is accepted!
+        XCTAssertFalse(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: epoch,
+                muted: false,
+                expectedMuteOrder: order3
+            )
+        )
+        XCTAssertTrue(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: epoch,
+                muted: false,
+                expectedMuteOrder: order4
+            )
+        )
+        XCTAssertFalse(capture.muted)
+        XCTAssertFalse(runner.currentSnapshot().machine.state.muted)
+
+        // Mute never checks expectedMuteOrder (acts immediately even with nil or old order).
+        XCTAssertTrue(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: epoch,
+                muted: true,
+                expectedMuteOrder: order1
+            )
+        )
+        XCTAssertTrue(capture.muted)
+        XCTAssertTrue(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: epoch,
+                muted: true,
+                expectedMuteOrder: nil
+            )
+        )
+    }
+
+    // MARK: - Interruption Latch Clearing Without .ended Notification
+
+    func testInterruptionLatchClearsOnCaptureRecoveryWithoutEndedAndAcrossStopStartWhileKeepingTwoTap() async throws {
+        let store = InMemoryPairingStore()
+        let peer = makePeer()
+        try store.replaceLocal(peer)
+
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let runner = SenderEffectRunner(
+            localID: localID,
+            store: store,
+            capture: capture,
+            signaling: FakeSenderSignaling(boundary: boundary),
+            rtcFactory: FakeSenderRTCLinkFactory(),
+            clock: FakeSenderClock(startMs: 90_000),
+            alarmScheduler: FakeSenderAlarmScheduler()
+        )
+        defer { runner.shutdown() }
+
+        runner.sendSync(.credential(active: peer.revision))
+        runner.sendSync(.foreground(true))
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let running = await waitUntil {
+            let st = runner.currentSnapshot().machine.state
+            return st.wanted && st.captureStarted && st.capture == .running
+        }
+        XCTAssertTrue(running)
+        let epoch1 = runner.currentSnapshot().machine.state.epoch
+
+        // 1. Mute, then interruption begins (external audio session + capture onset + state).
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: true))
+        runner.recordAudioInterruptionBegan()
+        capture.emitInterruptionOnset()
+        capture.emitState(.interrupted("Phone call"))
+        let interrupted1 = await waitUntil {
+            let snap = runner.currentSnapshot()
+            return snap.isAudioInterrupted && snap.requiresTwoTapUnmute && snap.machine.state.capture != .running
+        }
+        XCTAssertTrue(interrupted1)
+
+        // While interrupted, unmute is rejected.
+        XCTAssertFalse(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: false))
+
+        // 2. Capture recovers via generation-bearing callback + `.running` WITHOUT `recordAudioInterruptionEnded()`!
+        capture.emitCaptureRecovered()
+        capture.emitState(.running)
+        let recovered1 = await waitUntil {
+            let snap = runner.currentSnapshot()
+            return snap.machine.state.capture == .running && !snap.isAudioInterrupted
+        }
+        XCTAssertTrue(recovered1, "Authoritative capture recovery must clear external interruption latch without .ended")
+        let snapRecovered1 = runner.currentSnapshot()
+        XCTAssertTrue(snapRecovered1.requiresTwoTapUnmute, "Two-tap requirement must stay after recovery")
+
+        // Single-tap PiP Play is still blocked (two-tap stays!), while deliberate App Unmute succeeds!
+        XCTAssertFalse(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: epoch1,
+                muted: false,
+                expectedMuteOrder: snapRecovered1.muteOrder,
+                origin: .floatingWindowPlay(
+                    twoTapConfirmed: false,
+                    knownCaptureInterruptionGeneration: snapRecovered1.captureInterruptionGeneration
+                )
+            )
+        )
+        XCTAssertTrue(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: epoch1,
+                muted: false,
+                expectedMuteOrder: snapRecovered1.muteOrder,
+                origin: .appButton
+            )
+        )
+        XCTAssertFalse(capture.muted)
+        XCTAssertFalse(runner.currentSnapshot().requiresTwoTapUnmute)
+
+        // 3. Generation-matched capture recovery when `.interrupted` state delivery was coalesced:
+        //    stale/wrong captureGen must NOT clear latch; matching captureGen MUST clear latch!
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: true))
+        runner.recordAudioInterruptionBegan()
+        runner.recordCaptureInterruptionOnset(epoch: epoch1, captureGen: 5)
+        let latchedCoalesced = await waitUntil { runner.currentSnapshot().isAudioInterrupted }
+        XCTAssertTrue(latchedCoalesced)
+
+        // Wrong generation (0 and 4) must NOT clear the latch.
+        runner.recordCaptureRecovered(epoch: epoch1, captureGen: 0)
+        runner.recordCaptureRecovered(epoch: epoch1, captureGen: 4)
+        XCTAssertTrue(runner.currentSnapshot().isAudioInterrupted)
+        XCTAssertFalse(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: false))
+
+        // Matching generation (5) clears the latch while keeping two-tap!
+        runner.recordCaptureRecovered(epoch: epoch1, captureGen: 5)
+        let clearedMatching = await waitUntil { !runner.currentSnapshot().isAudioInterrupted }
+        XCTAssertTrue(clearedMatching)
+        XCTAssertTrue(runner.currentSnapshot().requiresTwoTapUnmute)
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: false))
+        XCTAssertFalse(capture.muted)
+
+        // 4. Interruption without `.ended` across Stop -> Start: new successful start clears latch,
+        //    keeps two-tap requirement, and deliberate unmute works!
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: true))
+        runner.recordAudioInterruptionBegan()
+        capture.emitState(.interrupted("Siri"))
+        let interrupted2 = await waitUntil { runner.currentSnapshot().isAudioInterrupted }
+        XCTAssertTrue(interrupted2)
+
+        runner.sendSync(.stop)
+        XCTAssertFalse(runner.currentSnapshot().machine.state.wanted)
+        XCTAssertTrue(runner.currentSnapshot().requiresTwoTapUnmute)
+
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let restarted = await waitUntil {
+            let snap = runner.currentSnapshot()
+            return snap.machine.state.wanted
+                && snap.machine.state.captureStarted
+                && snap.machine.state.capture == .running
+                && !snap.isAudioInterrupted
+        }
+        XCTAssertTrue(restarted, "New successful start must clear stale external interruption latch without .ended")
+        let snap2 = runner.currentSnapshot()
+        XCTAssertTrue(snap2.requiresTwoTapUnmute, "Two-tap requirement must survive Stop + Start")
+        XCTAssertTrue(capture.muted)
+        XCTAssertTrue(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: snap2.machine.state.epoch,
+                muted: false,
+                expectedMuteOrder: snap2.muteOrder,
+                origin: .appButton
+            )
+        )
+        XCTAssertFalse(capture.muted)
+        XCTAssertFalse(runner.currentSnapshot().machine.state.muted)
+    }
+
+    /// Step 1c: An ordinary `.running` callback in the same session must NOT clear the external
+    /// interruption latch; only the generation-matched recovery callback or a new start clears it.
+    func testStep1cOrdinaryRunningCallbackDoesNotClearSameSessionInterruptionLatch() async throws {
+        let store = InMemoryPairingStore()
+        let peer = makePeer()
+        try store.replaceLocal(peer)
+
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let runner = SenderEffectRunner(
+            localID: localID,
+            store: store,
+            capture: capture,
+            signaling: FakeSenderSignaling(boundary: boundary),
+            rtcFactory: FakeSenderRTCLinkFactory(),
+            clock: FakeSenderClock(startMs: 95_000),
+            alarmScheduler: FakeSenderAlarmScheduler()
+        )
+        defer { runner.shutdown() }
+
+        runner.sendSync(.credential(active: peer.revision))
+        runner.sendSync(.foreground(true))
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let running = await waitUntil {
+            let st = runner.currentSnapshot().machine.state
+            return st.wanted && st.captureStarted && st.capture == .running
+        }
+        XCTAssertTrue(running)
+        let epoch1 = runner.currentSnapshot().machine.state.epoch
+
+        // Mute and latch an external audio interruption + capture interruption onset in epoch1.
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: true))
+        runner.recordAudioInterruptionBegan()
+        let onsetGen = capture.emitInterruptionOnset()
+        capture.emitState(.interrupted("Phone call"))
+        let interrupted = await waitUntil {
+            let snap = runner.currentSnapshot()
+            return snap.isAudioInterrupted && snap.machine.state.capture != .running
+        }
+        XCTAssertTrue(interrupted)
+
+        // Ordinary `.running` callback WITHOUT generation-bearing `onCaptureRecovered` must NOT clear latch!
+        capture.emitState(.running)
+        let captureRunningAgain = await waitUntil {
+            runner.currentSnapshot().machine.state.capture == .running
+        }
+        XCTAssertTrue(captureRunningAgain)
+        XCTAssertTrue(
+            runner.currentSnapshot().isAudioInterrupted,
+            "Ordinary .running callback must not clear same-session interruption latch"
+        )
+        XCTAssertFalse(
+            runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: false, origin: .appButton),
+            "Unmute must remain blocked until generation-matched recovery or new start"
+        )
+
+        // Generation-matched `onCaptureRecovered` clears the latch cleanly while preserving two-tap.
+        capture.emitCaptureRecovered(gen: onsetGen)
+        let clearedByGeneration = await waitUntil { !runner.currentSnapshot().isAudioInterrupted }
+        XCTAssertTrue(clearedByGeneration)
+        XCTAssertTrue(runner.currentSnapshot().requiresTwoTapUnmute)
+        XCTAssertTrue(
+            runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: false, origin: .appButton)
+        )
+        XCTAssertFalse(capture.muted)
+
+        // New start (different epoch) still clears a latched interruption on `.running` without `.ended`.
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: true))
+        runner.recordAudioInterruptionBegan()
+        capture.emitState(.interrupted("Siri"))
+        let latchedAgain = await waitUntil { runner.currentSnapshot().isAudioInterrupted }
+        XCTAssertTrue(latchedAgain)
+
+        runner.sendSync(.stop)
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let clearedByNewStart = await waitUntil {
+            let snap = runner.currentSnapshot()
+            return snap.machine.state.wanted
+                && snap.machine.state.epoch > epoch1
+                && snap.machine.state.capture == .running
+                && !snap.isAudioInterrupted
+        }
+        XCTAssertTrue(clearedByNewStart)
+    }
 }

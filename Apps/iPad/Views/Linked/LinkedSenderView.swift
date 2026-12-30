@@ -3,6 +3,127 @@
 import MicLinkCore
 import SwiftUI
 
+/// Tracks the explicit mute request (`targetMuted`, `captureEpoch`, `muteOrder`, `wasRunning`)
+/// captured strictly from the rendered button's immutable state at press time (or at activation
+/// without a press for VoiceOver/keyboard). Never reads or inverts live mutable state at release.
+@MainActor
+public final class MuteButtonPressTracker {
+    private var capturedRequest: MuteButtonRequest?
+    private var pressToken: UInt64 = 0
+
+    public init() {}
+
+    #if DEBUG
+    public var capturedTargetForTesting: Bool? {
+        capturedRequest?.targetMuted
+    }
+
+    public var capturedRequestForTesting: MuteButtonRequest? {
+        capturedRequest
+    }
+    #endif
+
+    @discardableResult
+    public func beginPress(renderedRequest: MuteButtonRequest) -> MuteButtonRequest {
+        pressToken &+= 1
+        capturedRequest = renderedRequest
+        return renderedRequest
+    }
+
+    public func activate(renderedRequest: MuteButtonRequest) -> MuteButtonRequest {
+        pressToken &+= 1
+        let request = capturedRequest ?? renderedRequest
+        capturedRequest = nil
+        return request
+    }
+
+    public func cancelPress() {
+        pressToken &+= 1
+        capturedRequest = nil
+    }
+
+    public func endPressDeferred() {
+        let token = pressToken
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.pressToken == token else { return }
+            self.capturedRequest = nil
+        }
+    }
+}
+
+/// Immutable binding captured when the Mute/Unmute button is rendered.
+/// Both press observation and press-less activation (VoiceOver, keyboard) commit the exact
+/// `MuteButtonRequest` captured from the rendered button state and never read live model fields at release.
+public struct RenderedMuteButtonBinding {
+    public let renderedMuted: Bool
+    public let targetMuted: Bool
+    public let renderedRequest: MuteButtonRequest
+    public let title: String
+    public let systemImage: String
+    public let handlePressChanged: @MainActor (Bool) -> Void
+    public let activate: @MainActor () -> Void
+
+    public init(
+        renderedMuted: Bool,
+        captureEpoch: UInt64 = 0,
+        muteOrder: UInt64 = 0,
+        wasRunning: Bool = false,
+        tracker: MuteButtonPressTracker,
+        setMute: @escaping @MainActor (MuteButtonRequest) -> Void
+    ) {
+        let target = !renderedMuted
+        let request = MuteButtonRequest(
+            targetMuted: target,
+            captureEpoch: captureEpoch,
+            muteOrder: muteOrder,
+            wasRunning: wasRunning
+        )
+        self.renderedMuted = renderedMuted
+        self.targetMuted = target
+        self.renderedRequest = request
+        self.title = renderedMuted ? "Unmute" : "Mute"
+        self.systemImage = renderedMuted ? "mic.slash.fill" : "mic.slash"
+        self.handlePressChanged = { isPressed in
+            if isPressed {
+                tracker.beginPress(renderedRequest: request)
+            } else {
+                tracker.endPressDeferred()
+            }
+        }
+        self.activate = {
+            let explicitRequest = tracker.activate(renderedRequest: request)
+            setMute(explicitRequest)
+        }
+    }
+}
+
+private struct PressCapturingMuteButtonStyle: ButtonStyle {
+    let isProminent: Bool
+    let tint: Color?
+    let onPressChanged: (Bool) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        let effectiveColor = tint ?? .accentColor
+        configuration.label
+            .font(.body)
+            .padding(.vertical, 7)
+            .padding(.horizontal, 12)
+            .foregroundStyle(isProminent ? Color.white : effectiveColor)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(
+                        isProminent
+                            ? effectiveColor.opacity(configuration.isPressed ? 0.78 : 1.0)
+                            : effectiveColor.opacity(configuration.isPressed ? 0.28 : 0.15)
+                    )
+            )
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .onChange(of: configuration.isPressed) { _, isPressed in
+                onPressChanged(isPressed)
+            }
+    }
+}
+
 /// Primary linked iPad/iPhone sender screen.
 /// Uses stock SwiftUI `NavigationStack` and `Form` so it fits naturally beside other apps
 /// in full screen, Split View, Slide Over, portrait, landscape, dark mode, large text, and on iPhone.
@@ -13,18 +134,42 @@ public struct LinkedSenderView: View {
 
     public let model: iPadSenderModel
     public let actions: LinkedSenderActions
+    public let floatingHostView: (() -> AnyView)?
 
     @State private var showRemoveConfirmation = false
+    @State private var mutePressTracker = MuteButtonPressTracker()
 
-    public init(model: iPadSenderModel, actions: LinkedSenderActions = .noop) {
+    public init(
+        model: iPadSenderModel,
+        actions: LinkedSenderActions = .noop,
+        floatingHostView: (() -> AnyView)? = nil
+    ) {
         self.model = model
         self.actions = actions
+        self.floatingHostView = floatingHostView
+    }
+
+    @MainActor
+    public static func makeMuteButtonBinding(
+        model: iPadSenderModel,
+        tracker: MuteButtonPressTracker,
+        onSetMute: @escaping @MainActor (MuteButtonRequest) -> Void
+    ) -> RenderedMuteButtonBinding {
+        RenderedMuteButtonBinding(
+            renderedMuted: model.muted,
+            captureEpoch: model.captureEpoch,
+            muteOrder: model.muteOrder,
+            wasRunning: model.wanted,
+            tracker: tracker,
+            setMute: onSetMute
+        )
     }
 
     public var body: some View {
         NavigationStack {
             Form {
                 controlSection
+                floatingControlSection
                 indicatorsSection
                 pairedMacSection
                 audioSettingsSection
@@ -32,6 +177,13 @@ public struct LinkedSenderView: View {
             }
             .navigationTitle("SkyMic")
             .navigationBarTitleDisplayMode(horizontalSizeClass == .compact ? .inline : .large)
+            .safeAreaInset(edge: .bottom) {
+                if model.floatingControl.isEnabled && model.floatingControl.isSupported,
+                   let floatingHostView
+                {
+                    floatingControlDockBar(hostView: floatingHostView())
+                }
+            }
             .confirmationDialog(
                 removeDialogTitle,
                 isPresented: $showRemoveConfirmation,
@@ -150,31 +302,138 @@ public struct LinkedSenderView: View {
         }
     }
 
-    @ViewBuilder
     private var muteButton: some View {
-        if model.muted {
-            Button {
-                actions.onToggleMute()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "mic.slash.fill")
-                    Text("Unmute")
-                }
-                .frame(maxWidth: .infinity)
+        let muteBinding = Self.makeMuteButtonBinding(
+            model: model,
+            tracker: mutePressTracker,
+            onSetMute: actions.onSetMute
+        )
+        return Button(action: muteBinding.activate) {
+            HStack(spacing: 6) {
+                Image(systemName: muteBinding.systemImage)
+                Text(muteBinding.title)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.orange)
-        } else {
-            Button {
-                actions.onToggleMute()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "mic.slash")
-                    Text("Mute")
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(
+            PressCapturingMuteButtonStyle(
+                isProminent: muteBinding.renderedMuted,
+                tint: muteBinding.renderedMuted ? .orange : nil,
+                onPressChanged: muteBinding.handlePressChanged
+            )
+        )
+    }
+
+    // MARK: - Section 1b: Optional Floating Control (Picture in Picture)
+
+    private var floatingControlSection: some View {
+        let fc = model.floatingControl
+        return Section {
+            Toggle(
+                "Floating Control",
+                isOn: Binding(
+                    get: { fc.isEnabled },
+                    set: { actions.onSetFloatingControlEnabled($0) }
+                )
+            )
+            .accessibilityIdentifier("floatingControlToggle")
+
+            if fc.isEnabled {
+                LabeledContent("Window") {
+                    Text(fc.statusText)
+                        .foregroundStyle(floatingWindowStatusColor(fc.statusTone))
+                        .multilineTextAlignment(.trailing)
                 }
-                .frame(maxWidth: .infinity)
+
+                if fc.isSupported {
+                    Button {
+                        if fc.isWindowOpen {
+                            actions.onCloseFloatingWindow()
+                        } else {
+                            actions.onOpenFloatingWindow()
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: fc.isWindowOpen ? "pip.exit" : "pip.enter")
+                            Text(fc.isWindowOpen ? "Close Floating Window" : "Open Floating Window")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!fc.isWindowOpen && !fc.isPictureInPicturePossible)
+                    .accessibilityIdentifier(
+                        fc.isWindowOpen
+                            ? "closeFloatingWindowButton"
+                            : "openFloatingWindowButton"
+                    )
+                }
             }
-            .buttonStyle(.bordered)
+        } header: {
+            Text("Floating Control")
+        } footer: {
+            Text(fc.footerText)
+        }
+    }
+
+    private func floatingControlDockBar(hostView: AnyView) -> some View {
+        let fc = model.floatingControl
+        let isCompact = (horizontalSizeClass == .compact)
+        let previewWidth: CGFloat = isCompact ? 180 : 240
+        let previewHeight: CGFloat = isCompact ? 60 : 80
+
+        return VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: isCompact ? 12 : 16) {
+                hostView
+                    .frame(width: previewWidth, height: previewHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(.separator, lineWidth: 1)
+                    )
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Floating Window")
+                        .font(.subheadline.weight(.semibold))
+                    Text(fc.statusText)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        if fc.isWindowOpen {
+                            actions.onCloseFloatingWindow()
+                        } else {
+                            actions.onOpenFloatingWindow()
+                        }
+                    } label: {
+                        Label(
+                            fc.isWindowOpen ? "Close" : "Open",
+                            systemImage: fc.isWindowOpen ? "pip.exit" : "pip.enter"
+                        )
+                        .font(.subheadline.weight(.medium))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(!fc.isWindowOpen && !fc.isPictureInPicturePossible)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial)
+        }
+    }
+
+    private func floatingWindowStatusColor(_ tone: FloatingControlStatusTone) -> Color {
+        switch tone {
+        case .open:
+            return .green
+        case .suspended:
+            return .orange
+        case .unavailable:
+            return .red
+        case .neutral:
+            return .secondary
         }
     }
 

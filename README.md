@@ -2,7 +2,7 @@
 
 SkyMic sends the microphone from an iPad or iPhone to a Mac over Tailscale. The Mac menu bar app plays the audio into BlackHole 2ch so any Mac app can select BlackHole 2ch as its audio input.
 
-Status: early development, not yet released.
+Status: 0.3.0 — early development, built from source; not yet on the App Store.
 
 ## Screenshots
 
@@ -94,7 +94,7 @@ xcodebuild -project SkyMic.xcodeproj -scheme iPadMic -configuration Debug \
 
 ### Changing the bundle identifier prefix
 
-The default bundle identifiers are `do.claude.skymic`, `do.claude.skymic.mac`, `do.claude.skymic.tests`, and `do.claude.skymic.mac.tests`. All four targets and the iPad URL type name derive from one setting in `project.yml` under `settings.base`:
+The default bundle identifiers are `do.claude.skymic`, `do.claude.skymic.mac`, `do.claude.skymic.tests`, and `do.claude.skymic.mac.tests`. All four targets derive from one setting in `project.yml` under `settings.base`:
 
 ```yaml
 BUNDLE_ID_PREFIX: do.claude
@@ -113,7 +113,8 @@ To sign and run on your own device with your Apple Developer team, change `BUNDL
 
 Notes on controls:
 
-- **Mute** zeros audio samples on the iPad before encoding while keeping the link alive.
+- **Mute** zeros audio samples on the iPad or iPhone before encoding while keeping the link alive. The mute state is **saved across Stop and app restarts** and applied before capture starts, so SkyMic never unmutes by itself after a restart.
+- **Floating Control** (optional Picture-in-Picture floating window on iPad and iPhone) shows live status (`MIC ON` / `MUTED`) and lets you mute or unmute while using other apps without affecting other apps' audio. **Closing the floating window (`×`) mutes the microphone** and keeps it muted while capture stays running. Unmuting from the floating window is briefly guarded right after it opens (1.5 s), and requires two taps (`TAP AGAIN TO UNMUTE`) after an audio interruption, media services reset, or floating-window suspension. See [Apps/iPad/FloatingControl/README.md](Apps/iPad/FloatingControl/README.md) for details.
 - **Voice Processing** is off by default; turning it on enables echo cancellation with minimum ducking of other apps.
 - **Bluetooth Microphone** is opt-in.
 - Only one iPad or iPhone can be paired with a Mac at a time. Pairing a new device replaces the previous one after key confirmation.
@@ -132,13 +133,13 @@ Implemented and covered by automated tests in this tree today:
 - Core protocol, pairing, key schedule, and pure sender/receiver state machines (`Packages/MicLinkCore`) with unit, invariant, mutation, and two-machine simulation tests.
 - Raw Core Audio iPad capture (`Packages/MicAudio`) with bounded restart policy, real-time mute, simulator tone source, and iOS Simulator unit/lifecycle tests.
 - Tailscale-only TCP signalling and WebRTC media/control transport (`Packages/MicLinkRTC`) with custom `LKRTCAudioDevice` adapters and unit/integration/stress tests.
-- Output-only BlackHole 2ch Core Audio driver (`Packages/MicOutput`) tested with unit/stress suites and offline AUConverter verification at 44.1, 48, and 96 kHz (including live sample-rate changes) without modifying macOS default audio devices.
-- SwiftUI iPad/iPhone sender app (`Apps/iPad`) and Mac menu bar receiver app (`Apps/Mac`) with typed and pasted pairing, diagnostics views, state-render tests, and effect-runner unit tests.
+- Output-only BlackHole 2ch Core Audio driver (`Packages/MicOutput`) with single-owner level-triggered device reconcile and a render-callback watchdog, tested with unit/stress suites and offline AUConverter verification at 44.1, 48, and 96 kHz (including live sample-rate changes) without modifying macOS default audio devices.
+- SwiftUI iPad/iPhone sender app (`Apps/iPad`) and Mac menu bar receiver app (`Apps/Mac`) with typed and pasted pairing, optional video-only Picture-in-Picture floating mute control (`Apps/iPad/FloatingControl`), persisted mute state across Stop and app restarts (`MuteStateStore`), diagnostics views, state-render tests, effect-runner unit tests, floating-control tests, and mute-safety property tests.
 
 Known issues and work not done yet:
 
-- **Known open defects are being worked on**, including short sound gaps or silence after some connection changes.
-- No signed release builds, no App Store or TestFlight distribution, and no Mac installer shipping SkyMic's own BlackHole-based audio driver yet (today the Mac app plays into BlackHole 2ch installed separately).
+- See [docs/KNOWN-LIMITS.md](docs/KNOWN-LIMITS.md) for current implementation limits.
+- No public App Store release or Mac installer shipping SkyMic's own BlackHole-based audio driver yet (today the Mac app plays into BlackHole 2ch installed separately).
 - QR code scanning UI and camera pairing flow are not implemented yet.
 - Long-duration real-iPad hardware testing (real-device background continuity, acoustic latency, voice-processing attenuation, and impaired-network listening tests) has not been completed.
 

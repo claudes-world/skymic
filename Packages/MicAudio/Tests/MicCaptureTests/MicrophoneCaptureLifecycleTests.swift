@@ -1182,14 +1182,32 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             capture.runWatchdogTickForTesting()
             XCTAssertEqual(capture.state, .running)
 
+            var onsetCount = 0
+            var lastOnsetGen: UInt64 = 0
+            var recoveredGens: [UInt64] = []
+            let onsetLock = NSLock()
+            capture.onInterruptionOnset = { gen in
+                onsetLock.withLock {
+                    onsetCount += 1
+                    lastOnsetGen = gen
+                }
+            }
+            capture.onCaptureRecovered = { gen in
+                onsetLock.withLock { recoveredGens.append(gen) }
+            }
+
             capture.handleSystemInputMuteChangedEvent(true)
             capture.flushQueueForTesting()
             if case .microphoneCoveredOrMuted = capture.state {} else {
                 XCTFail("Expected .microphoneCoveredOrMuted on system input mute, got \(capture.state)")
             }
+            XCTAssertGreaterThanOrEqual(onsetLock.withLock { onsetCount }, 1)
+            let afterSystemMuteCount = onsetLock.withLock { onsetCount }
+            let genAfterSystemMute = onsetLock.withLock { lastOnsetGen }
             capture.handleSystemInputMuteChangedEvent(false)
             capture.flushQueueForTesting()
             XCTAssertEqual(capture.state, .running)
+            XCTAssertEqual(onsetLock.withLock { recoveredGens.last }, genAfterSystemMute)
 
             capture.handleInterruptionEvent(type: .began, reason: .builtInMicMuted)
             capture.flushQueueForTesting()
@@ -1198,6 +1216,8 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             } else {
                 XCTFail("Expected .microphoneCoveredOrMuted for builtInMicMuted, got \(capture.state)")
             }
+            XCTAssertGreaterThan(onsetLock.withLock { onsetCount }, afterSystemMuteCount)
+            let afterBuiltInMutedCount = onsetLock.withLock { onsetCount }
 
             capture.handleInterruptionEvent(type: .ended, reason: nil, shouldResume: true)
             capture.flushQueueForTesting()
@@ -1208,6 +1228,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             capture.handleInterruptionEvent(type: .began, reason: .default)
             capture.flushQueueForTesting()
             XCTAssertEqual(capture.state, .interrupted("Another app or call"))
+            XCTAssertGreaterThan(onsetLock.withLock { onsetCount }, afterBuiltInMutedCount)
 
             session.isInputAvailable = false
             capture.handleRouteChangeEvent(reason: .oldDeviceUnavailable)
@@ -1295,9 +1316,21 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             AudioUnitRunnerError.osStatus(step: "start", status: -10851),
         ]
 
+        let genLock = NSLock()
+        var lastOnsetGen: UInt64 = 0
+        var lastRecoveredGen: UInt64?
+        capture.onInterruptionOnset = { gen in
+            genLock.withLock { lastOnsetGen = gen }
+        }
+        capture.onCaptureRecovered = { gen in
+            genLock.withLock { lastRecoveredGen = gen }
+        }
+
         capture.handleInterruptionEvent(type: .began, reason: .default)
         capture.flushQueueForTesting()
         XCTAssertEqual(capture.state, .interrupted("Another app or call"))
+        let initialOnsetGen = genLock.withLock { lastOnsetGen }
+        XCTAssertGreaterThan(initialOnsetGen, 0)
 
         let deadline = Date().addingTimeInterval(2.0)
         while Date() < deadline {
@@ -1315,6 +1348,13 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         capture.injectCallbackForTesting(samples: &live)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .running)
+        let latestOnsetGen = genLock.withLock { lastOnsetGen }
+        XCTAssertGreaterThanOrEqual(latestOnsetGen, initialOnsetGen)
+        XCTAssertEqual(
+            genLock.withLock { lastRecoveredGen },
+            latestOnsetGen,
+            "Authoritative poll recovery without .ended must emit matching latest interruption generation"
+        )
         capture.stop()
     }
 

@@ -4,332 +4,198 @@ import CoreAudio
 import Foundation
 import os
 
-/// Owns Core Audio HAL device-listener registration (`DeviceIsAlive`, `NominalSampleRate`,
-/// `BufferFrameSize`) independently of the `openQueue` worker that opens/starts audio units.
+/// Identifies a unique Core Audio device listener target scoped to a specific daemon generation.
+internal struct WatchTarget: Hashable, Sendable {
+    let deviceID: AudioObjectID
+    let serviceGeneration: UInt64
+}
+
+/// Owned resource representing a single backend `DeviceListenerRegistration`.
 ///
-/// Invariants:
-/// - Owned by `BlackHoleOutput`, never by an individual worker attempt.
-/// - As soon as a device is chosen or reported as returned, `watch(...)` installs listeners
-///   on it (moving the watch off any previous device) and reads `isDeviceAlive` once
-///   immediately after installation.
-/// - The watch moves only when another device is chosen (or cleared on stop, dead-device
-///   loss without replacement, Core Audio service restart, or teardown).
-/// - Every `installDeviceListeners` call is matched by at most one `removeDeviceListeners`
-///   call (and exactly one by stop/teardown), with zero duplicate installs or removals.
-internal final class DeviceWatch: @unchecked Sendable {
-    struct Target: Equatable, Sendable {
-        let deviceID: AudioObjectID
-        let serviceGeneration: UInt64
-    }
-
-    enum WatchOutcome: Equatable, Sendable {
-        /// Listeners are active on the target device and liveness was read after installation
-        /// (or re-read when already watching this exact device and service generation).
-        case watching(alive: Bool)
-        /// The watch was closed, cleared, moved elsewhere, or the caller declined adoption
-        /// while installation was in flight; any freshly installed listener was removed.
-        case superseded
-    }
-
-    private struct DesiredWatch: Equatable {
-        let target: Target
-        let epoch: UInt64
-    }
-
-    private struct InstalledWatch {
-        let target: Target
-        let registration: DeviceListenerRegistration
-        let installID: UInt64
-    }
-
-    private struct InFlightInstall {
-        let installID: UInt64
-        let desired: DesiredWatch
-        let revision: UInt64
-    }
-
-    private struct State {
-        var closed: Bool = false
-        var latestServiceGeneration: UInt64 = 0
-        var revision: UInt64 = 0
-        var nextEpoch: UInt64 = 0
-        var nextInstallID: UInt64 = 0
-        var desired: DesiredWatch? = nil
-        var installed: InstalledWatch? = nil
-        var inFlight: [UInt64: InFlightInstall] = [:]
-    }
+/// Invariants (R3):
+/// - Identified by its own unique `DeviceListenerRegistration`, never by `deviceID` alone.
+/// - Removed through one idempotent path (`remove()`), with a `deinit` safety net so an
+///   orphaned registration cannot leak even across abrupt owner teardown.
+internal final class ListenerResource: @unchecked Sendable {
+    let target: WatchTarget
+    let registration: DeviceListenerRegistration
 
     private let backend: any OutputBackend
-    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let forwardingEnabled: OSAllocatedUnfairLock<Bool>
+    private let removed = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-    init(backend: any OutputBackend) {
+    init(
+        target: WatchTarget,
+        registration: DeviceListenerRegistration,
+        backend: any OutputBackend,
+        forwardingEnabled: OSAllocatedUnfairLock<Bool>
+    ) {
+        self.target = target
+        self.registration = registration
         self.backend = backend
+        self.forwardingEnabled = forwardingEnabled
     }
 
-    var currentTarget: Target? {
-        lock.withLock { state in
-            guard !state.closed else { return nil }
-            if let installed = state.installed,
-               installed.target.serviceGeneration >= state.latestServiceGeneration {
-                return installed.target
-            }
-            if let desired = state.desired,
-               desired.target.serviceGeneration >= state.latestServiceGeneration,
-               state.inFlight.values.contains(where: { $0.desired == desired }) {
-                return desired.target
-            }
+    func remove() {
+        forwardingEnabled.withLock { $0 = false }
+        let shouldRemove: Bool = removed.withLock { alreadyRemoved in
+            guard !alreadyRemoved else { return false }
+            alreadyRemoved = true
+            return true
+        }
+        if shouldRemove {
+            backend.removeDeviceListeners(registration)
+        }
+    }
+
+    deinit {
+        remove()
+    }
+}
+
+/// Single-owner (`controlQueue`-confined) manager of Core Audio HAL device-listener
+/// registrations (`DeviceIsAlive`, `NominalSampleRate`, `BufferFrameSize`).
+///
+/// Invariants (R1 + R3):
+/// - Mutated exclusively by `controlQueue` (and on teardown after `controlQueue` serialization).
+/// - Workers never mutate watch state; they install via `OutputBackend` and return a
+///   `ListenerResource` to `controlQueue`, which either adopts it (matching current attempt ID
+///   and service generation) or cleans it up via `ListenerResource.remove()`.
+/// - Tracks every in-flight installation by `WatchTarget(deviceID, serviceGeneration)` until
+///   the worker finishes and either adopts or removes its registration, guaranteeing at most
+///   one installation per target in flight—including across `stop` followed by `start`.
+internal final class DeviceWatch {
+    private struct InFlightInstall {
+        let attemptID: UInt64
+        let target: WatchTarget
+        let forwardingEnabled: OSAllocatedUnfairLock<Bool>
+    }
+
+    private(set) var installed: ListenerResource? = nil
+    private var inFlightByTarget: [WatchTarget: InFlightInstall] = [:]
+    private(set) var serviceGeneration: UInt64 = 0
+    private(set) var closed: Bool = false
+
+    var currentTarget: WatchTarget? {
+        guard !closed else { return nil }
+        guard let installed, installed.target.serviceGeneration >= serviceGeneration else {
             return nil
         }
+        return installed.target
     }
 
     var watchedDeviceID: AudioObjectID? {
         currentTarget?.deviceID
     }
 
+    var watchedRegistrationID: UInt64? {
+        guard !closed else { return nil }
+        guard let installed, installed.target.serviceGeneration >= serviceGeneration else {
+            return nil
+        }
+        return installed.registration.id
+    }
+
     func isWatching(deviceID: AudioObjectID, serviceGeneration: UInt64) -> Bool {
-        lock.withLock { state in
-            guard !state.closed, serviceGeneration >= state.latestServiceGeneration else {
-                return false
-            }
-            let target = Target(deviceID: deviceID, serviceGeneration: serviceGeneration)
-            if state.installed?.target == target {
-                return true
-            }
-            if let desired = state.desired,
-               desired.target == target,
-               state.inFlight.values.contains(where: { $0.desired == desired }) {
-                return true
-            }
+        guard !closed, serviceGeneration >= self.serviceGeneration else {
             return false
         }
+        return installed?.target == WatchTarget(deviceID: deviceID, serviceGeneration: serviceGeneration)
     }
 
-    /// Advances the minimum accepted audio service generation so stale installations are
-    /// rejected before installing and any in-flight older-generation listener stops forwarding.
-    func advanceServiceGeneration(_ serviceGeneration: UInt64) {
-        lock.withLock { state in
-            if serviceGeneration > state.latestServiceGeneration {
-                state.latestServiceGeneration = serviceGeneration
-            }
-        }
+    func hasInFlightInstall(for target: WatchTarget) -> Bool {
+        inFlightByTarget[target] != nil
     }
 
-    /// Ensures `deviceID` (for `serviceGeneration`) is watched and reads its liveness once
-    /// immediately after installation.
-    func watch(
-        deviceID: AudioObjectID,
-        serviceGeneration: UInt64,
-        handler: @escaping @Sendable (BackendEvent) -> Void,
-        shouldAdopt: () -> Bool
-    ) throws -> WatchOutcome {
-        guard shouldAdopt() else { return .superseded }
-
-        let target = Target(deviceID: deviceID, serviceGeneration: serviceGeneration)
-
-        enum Plan {
-            case closed
-            case staleGeneration
-            case alreadyInstalled
-            case alreadyInFlight
-            case install(installID: UInt64, desired: DesiredWatch, revision: UInt64)
+    /// Advances the accepted audio service generation, immediately silencing any older-generation
+    /// in-flight installations and removing any older-generation installed watch.
+    func advanceServiceGeneration(_ newGeneration: UInt64) {
+        guard newGeneration > serviceGeneration else { return }
+        serviceGeneration = newGeneration
+        for (_, flight) in inFlightByTarget where flight.target.serviceGeneration < newGeneration {
+            flight.forwardingEnabled.withLock { $0 = false }
         }
-
-        let plan: Plan = lock.withLock { state in
-            guard !state.closed else { return .closed }
-            guard serviceGeneration >= state.latestServiceGeneration else {
-                return .staleGeneration
-            }
-            if serviceGeneration > state.latestServiceGeneration {
-                state.latestServiceGeneration = serviceGeneration
-            }
-            if state.installed?.target == target {
-                state.revision &+= 1
-                if state.desired?.target != target {
-                    state.nextEpoch &+= 1
-                    state.desired = DesiredWatch(target: target, epoch: state.nextEpoch)
-                }
-                return .alreadyInstalled
-            }
-            if let activeDesired = state.desired,
-               activeDesired.target == target,
-               state.inFlight.values.contains(where: { $0.desired == activeDesired }) {
-                state.revision &+= 1
-                return .alreadyInFlight
-            }
-            state.revision &+= 1
-            let rev = state.revision
-            state.nextEpoch &+= 1
-            let myDesired = DesiredWatch(target: target, epoch: state.nextEpoch)
-            state.nextInstallID &+= 1
-            let myInstallID = state.nextInstallID
-            state.desired = myDesired
-            state.inFlight[myInstallID] = InFlightInstall(
-                installID: myInstallID,
-                desired: myDesired,
-                revision: rev
-            )
-            return .install(installID: myInstallID, desired: myDesired, revision: rev)
-        }
-
-        switch plan {
-        case .closed, .staleGeneration:
-            return .superseded
-
-        case .alreadyInstalled, .alreadyInFlight:
-            guard shouldAdopt() else { return .superseded }
-            let alive = backend.isDeviceAlive(deviceID: deviceID)
-            return .watching(alive: alive)
-
-        case .install(let myInstallID, let myDesired, let myRevision):
-            let guardedHandler: @Sendable (BackendEvent) -> Void = { [weak self] event in
-                guard let self else { return }
-                let shouldDeliver: Bool = self.lock.withLock { state in
-                    guard !state.closed,
-                          serviceGeneration >= state.latestServiceGeneration else {
-                        return false
-                    }
-                    if state.installed?.installID == myInstallID {
-                        return true
-                    }
-                    if state.inFlight[myInstallID] != nil, state.desired == myDesired {
-                        return true
-                    }
-                    return false
-                }
-                if shouldDeliver {
-                    handler(event)
-                }
-            }
-
-            let registration: DeviceListenerRegistration
-            do {
-                registration = try backend.installDeviceListeners(
-                    deviceID: deviceID,
-                    serviceGeneration: serviceGeneration,
-                    handler: guardedHandler
-                )
-            } catch {
-                let notifyCoalescedCaller: Bool = lock.withLock { state in
-                    state.inFlight.removeValue(forKey: myInstallID)
-                    guard state.desired == myDesired, state.installed?.target != target else {
-                        return false
-                    }
-                    let coalesced = (state.revision != myRevision)
-                    state.desired = nil
-                    return coalesced
-                }
-                if notifyCoalescedCaller {
-                    handler(.deviceIsAliveChanged(deviceID))
-                }
-                throw error
-            }
-
-            let callerStillWants = shouldAdopt()
-
-            enum CommitAction {
-                case adopted(previousToRemove: DeviceListenerRegistration?, adoptedForNewerCaller: Bool)
-                case removeFresh
-            }
-
-            let commitAction: CommitAction = lock.withLock { state in
-                state.inFlight.removeValue(forKey: myInstallID)
-
-                guard !state.closed,
-                      serviceGeneration >= state.latestServiceGeneration,
-                      state.desired == myDesired else {
-                    return .removeFresh
-                }
-
-                let newerCallerCoalesced = (state.revision != myRevision)
-                if !newerCallerCoalesced && !callerStillWants {
-                    state.desired = nil
-                    return .removeFresh
-                }
-
-                let prevRegistration = state.installed?.registration
-                state.installed = InstalledWatch(
-                    target: target,
-                    registration: registration,
-                    installID: myInstallID
-                )
-                return .adopted(
-                    previousToRemove: prevRegistration,
-                    adoptedForNewerCaller: newerCallerCoalesced
-                )
-            }
-
-            switch commitAction {
-            case .removeFresh:
-                backend.removeDeviceListeners(registration)
-                return .superseded
-
-            case .adopted(let previousToRemove, let adoptedForNewerCaller):
-                if let prevRegistration = previousToRemove {
-                    backend.removeDeviceListeners(prevRegistration)
-                }
-                // Read liveness once immediately after installing the alive listener so any
-                // loss that occurred just before installation is caught immediately.
-                let alive = backend.isDeviceAlive(deviceID: deviceID)
-                if adoptedForNewerCaller && !alive {
-                    handler(.deviceIsAliveChanged(deviceID))
-                }
-                if !callerStillWants {
-                    return .superseded
-                }
-                return .watching(alive: alive)
-            }
+        if let cur = installed, cur.target.serviceGeneration < newGeneration {
+            installed = nil
+            cur.remove()
         }
     }
 
-    /// Moves off any watched device and removes its HAL listeners.
-    func clear() {
-        let toRemove: DeviceListenerRegistration? = lock.withLock { state in
-            state.revision &+= 1
-            state.desired = nil
-            let existing = state.installed?.registration
-            state.installed = nil
-            return existing
+    /// Reserves the single in-flight installation slot for `target`.
+    /// Returns the forwarding gate flag to capture in the backend listener handler, or `nil` if
+    /// closed, stale generation, already installed on `target`, or another install for `target`
+    /// is already in flight.
+    func beginInstall(
+        attemptID: UInt64,
+        target: WatchTarget
+    ) -> OSAllocatedUnfairLock<Bool>? {
+        guard !closed,
+              target.serviceGeneration == serviceGeneration,
+              installed?.target != target,
+              inFlightByTarget[target] == nil else {
+            return nil
         }
-        if let registration = toRemove {
-            backend.removeDeviceListeners(registration)
+        let forwardingEnabled = OSAllocatedUnfairLock<Bool>(initialState: true)
+        inFlightByTarget[target] = InFlightInstall(
+            attemptID: attemptID,
+            target: target,
+            forwardingEnabled: forwardingEnabled
+        )
+        return forwardingEnabled
+    }
+
+    /// Completes an in-flight installation.
+    ///
+    /// Releases `target`'s in-flight slot (when matching `attemptID`), and adopts `resource` ONLY
+    /// when `adopt == true`, `!closed`, and `target.serviceGeneration == serviceGeneration`.
+    /// Otherwise `resource` is strictly cleaned up via `resource.remove()` without touching any
+    /// currently installed watch (R3).
+    @discardableResult
+    func finishInstall(
+        attemptID: UInt64,
+        target: WatchTarget,
+        resource: ListenerResource?,
+        adopt: Bool
+    ) -> Bool {
+        if let existing = inFlightByTarget[target], existing.attemptID == attemptID {
+            inFlightByTarget.removeValue(forKey: target)
+        }
+        guard let resource else { return false }
+        guard adopt,
+              !closed,
+              target.serviceGeneration == serviceGeneration else {
+            resource.remove()
+            return false
+        }
+        if let prev = installed, prev.registration != resource.registration {
+            installed = nil
+            prev.remove()
+        }
+        installed = resource
+        return true
+    }
+
+    /// Disables event forwarding on in-flight installations whose attempt ID is superseded while
+    /// preserving their `inFlightByTarget` reservations until their workers finish cleanup.
+    func silenceInFlight(notMatchingAttemptID currentAttemptID: UInt64?) {
+        for (_, flight) in inFlightByTarget where flight.attemptID != currentAttemptID {
+            flight.forwardingEnabled.withLock { $0 = false }
         }
     }
 
-    /// Removes HAL listeners only if `deviceID` is the currently watched device.
-    func clearIfWatching(_ deviceID: AudioObjectID) {
-        let toRemove: DeviceListenerRegistration? = lock.withLock { state in
-            guard let installed = state.installed, installed.target.deviceID == deviceID else {
-                if state.desired?.target.deviceID == deviceID {
-                    state.revision &+= 1
-                    state.desired = nil
-                }
-                return nil
-            }
-            state.revision &+= 1
-            if state.desired?.target == installed.target {
-                state.desired = nil
-            }
-            state.installed = nil
-            return installed.registration
-        }
-        if let registration = toRemove {
-            backend.removeDeviceListeners(registration)
+    /// Removes the currently installed watch resource (if any) and silences all in-flight
+    /// installations while keeping `inFlightByTarget` intact until their workers complete cleanup.
+    func clearInstalled() {
+        silenceInFlight(notMatchingAttemptID: nil)
+        if let cur = installed {
+            installed = nil
+            cur.remove()
         }
     }
 
-    /// Permanently closes the watch on teardown/deinit, removing any installed listeners
-    /// and guaranteeing any concurrent in-flight installation removes itself on return.
+    /// Permanently closes the watch on teardown/deinit.
     func close() {
-        let toRemove: DeviceListenerRegistration? = lock.withLock { state in
-            state.closed = true
-            state.revision &+= 1
-            state.desired = nil
-            let existing = state.installed?.registration
-            state.installed = nil
-            return existing
-        }
-        if let registration = toRemove {
-            backend.removeDeviceListeners(registration)
-        }
+        closed = true
+        clearInstalled()
     }
 }

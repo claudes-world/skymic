@@ -221,33 +221,16 @@ final class ProductionReceiverSignalingDriver: ReceiverSignalingDriving, @unchec
 
 final class ProductionReceiverRTCLink: ReceiverRTCLinkHandle, @unchecked Sendable {
     let link: RTCLink
-    private let lock = NSLock()
-    private var downstreamOnEvent: (@Sendable (LinkEvent) -> Void)?
-    private var closed: Bool = false
-    private var sawPositivePackets: Bool = false
-    private var startupStatsTask: Task<Void, Never>?
 
     init(link: RTCLink) {
         self.link = link
-        link.onEvent = { [weak self] event in
-            self?.handleLinkEvent(event)
-        }
-    }
-
-    deinit {
-        stopStartupStatsPolling()
     }
 
     var id: UUID { link.id }
 
     var onEvent: (@Sendable (LinkEvent) -> Void)? {
-        get { lock.withLock { downstreamOnEvent } }
-        set {
-            lock.withLock { downstreamOnEvent = newValue }
-            if newValue == nil {
-                stopStartupStatsPolling()
-            }
-        }
+        get { link.onEvent }
+        set { link.onEvent = newValue }
     }
 
     var lastStatistics: RTCStatisticsSnapshot? { link.lastStatistics }
@@ -269,74 +252,7 @@ final class ProductionReceiverRTCLink: ReceiverRTCLinkHandle, @unchecked Sendabl
     }
 
     func close(reason: SignalFailure) {
-        stopStartupStatsPolling()
         link.close(reason: reason)
-    }
-
-    private func handleLinkEvent(_ event: LinkEvent) {
-        var shouldStartStartupPoll = false
-        var shouldStopStartupPoll = false
-        let handler: (@Sendable (LinkEvent) -> Void)? = lock.withLock {
-            switch event {
-            case .packets(let count) where count > 0:
-                sawPositivePackets = true
-                shouldStopStartupPoll = true
-            case .closed:
-                closed = true
-                shouldStopStartupPoll = true
-            case .transport(let ice, let dtls, let selected) where ice && dtls && selected != nil:
-                if !closed && !sawPositivePackets && startupStatsTask == nil && link.receivedAudioPackets == 0 {
-                    shouldStartStartupPoll = true
-                }
-            default:
-                break
-            }
-            return downstreamOnEvent
-        }
-        if shouldStopStartupPoll {
-            stopStartupStatsPolling()
-        } else if shouldStartStartupPoll {
-            startStartupStatsPollingIfNeeded()
-        }
-        handler?(event)
-    }
-
-    /// Once boundary verification succeeds and before the
-    /// first verified `.packets(rx > 0)` arrives, request fresh statistics via `link.fetchStatistics()`
-    /// just past WebRTC's 60 ms stats cache lifetime so startup does not wait for the 250 ms periodic
-    /// poll. All existing `RTCLink` epoch, cache-lifetime, boundary, and certificate checks remain
-    /// intact; polling stops immediately as soon as advancing verified packet counts arrive.
-    private func startStartupStatsPollingIfNeeded() {
-        let linkRef = self.link
-        let task = Task { [weak self] in
-            for _ in 0..<30 {
-                try? await Task.sleep(for: .milliseconds(65))
-                guard !Task.isCancelled, let self else { return }
-                let stillWaiting = self.lock.withLock { !(self.closed || self.sawPositivePackets) }
-                guard stillWaiting, linkRef.receivedAudioPackets == 0 else { return }
-                _ = await linkRef.fetchStatistics()
-                if linkRef.receivedAudioPackets > 0 {
-                    return
-                }
-            }
-        }
-        let installed = lock.withLock { () -> Bool in
-            guard !closed, !sawPositivePackets, startupStatsTask == nil else { return false }
-            startupStatsTask = task
-            return true
-        }
-        if !installed {
-            task.cancel()
-        }
-    }
-
-    private func stopStartupStatsPolling() {
-        let task = lock.withLock { () -> Task<Void, Never>? in
-            let t = startupStatsTask
-            startupStatsTask = nil
-            return t
-        }
-        task?.cancel()
     }
 }
 

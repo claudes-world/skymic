@@ -19,7 +19,7 @@ final class DiagnosticsStore {
         } else {
             let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
-            let directory = appSupport.appendingPathComponent("MicLink", isDirectory: true)
+            let directory = appSupport.appendingPathComponent("SkyMic", isDirectory: true)
             self.fileURL = directory.appendingPathComponent("capture-results.json")
         }
     }

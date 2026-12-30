@@ -257,6 +257,9 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
     private var _onFormatChange: (@Sendable (PCMFormat) -> Void)?
     private var _onStreamEvent: (@Sendable (StreamEvent) -> Void)?
     private var _onInterruption: (@MainActor @Sendable (InterruptionEvent) -> Void)?
+    private var _onInterruptionOnset: (@Sendable (UInt64) -> Void)?
+    private var _onCaptureRecovered: (@Sendable (UInt64) -> Void)?
+    private var interruptionGeneration: UInt64 = 0
     private var _onSessionSnapshot: (@MainActor @Sendable (AudioSessionSnapshot) -> Void)?
     private var _onNeedsForeground: (@MainActor @Sendable (@escaping @Sendable () -> Void) -> Void)?
     private var _onNeedsUserStart: (@MainActor @Sendable (@escaping @Sendable () -> Void) -> Void)?
@@ -523,6 +526,23 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
     public var onInterruption: (@MainActor @Sendable (InterruptionEvent) -> Void)? {
         get { performOnQueueSync { _onInterruption } }
         set { performOnQueueSync { _onInterruption = newValue } }
+    }
+
+    /// Invoked on the capture control queue (never on the audio render thread and never dropped by
+    /// MainActor state-delivery coalescing) at the onset of every audio interruption, including
+    /// `.builtInMicMuted` / `.microphoneCoveredOrMuted` and media services reset, carrying the
+    /// monotonic capture interruption generation.
+    public var onInterruptionOnset: (@Sendable (UInt64) -> Void)? {
+        get { performOnQueueSync { _onInterruptionOnset } }
+        set { performOnQueueSync { _onInterruptionOnset = newValue } }
+    }
+
+    /// Invoked on the capture control queue when capture authoritatively transitions to `.running`,
+    /// carrying the current `interruptionGeneration` so the runner can clear a stuck external
+    /// interruption latch without an `.ended` notification while rejecting stale callbacks.
+    public var onCaptureRecovered: (@Sendable (UInt64) -> Void)? {
+        get { performOnQueueSync { _onCaptureRecovered } }
+        set { performOnQueueSync { _onCaptureRecovered = newValue } }
     }
 
     public var onSessionSnapshot: (@MainActor @Sendable (AudioSessionSnapshot) -> Void)? {
@@ -2074,6 +2094,7 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
             let expectedCancel = self.currentCancelEpoch()
             switch type {
             case .began:
+                self.notifyInterruptionOnsetLocked()
                 self.emitInterruptionLocked(
                     InterruptionEvent(timestamp: Date(), reason: resolvedText),
                     expectedCancel: expectedCancel
@@ -2323,6 +2344,7 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
 
             self.finalizeMetricsLocked()
             self._mediaResetCount += 1
+            self.notifyInterruptionOnsetLocked()
             self.recordSessionSnapshotLocked(trigger: "Media services reset", expectedCancel: expectedCancel)
             self.emitInterruptionLocked(
                 InterruptionEvent(timestamp: Date(), reason: "Audio service restarted — tap Start to resume"),
@@ -2535,9 +2557,22 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
         stateDeliveryEpochLock.withLock { $0 }
     }
 
+    private func notifyInterruptionOnsetLocked() {
+        interruptionGeneration &+= 1
+        _onInterruptionOnset?(interruptionGeneration)
+    }
+
     private func transitionStateLocked(_ newState: CaptureState) {
         guard _state != newState else { return }
         _state = newState
+        switch newState {
+        case .interrupted, .microphoneCoveredOrMuted, .needsUserStart:
+            notifyInterruptionOnsetLocked()
+        case .running:
+            _onCaptureRecovered?(interruptionGeneration)
+        default:
+            break
+        }
         let epoch = bumpStateDeliveryEpoch()
         if let onState = _onState {
             Task { @MainActor [weak self] in

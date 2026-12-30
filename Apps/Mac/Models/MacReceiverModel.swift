@@ -72,9 +72,9 @@ public enum MenuBarIconState: String, CaseIterable, Equatable, Sendable {
         case .receiving:
             return "SkyMic: Receiving audio into BlackHole 2ch"
         case .senderMuted:
-            return "SkyMic: Connected, muted on iPad"
+            return "SkyMic: Connected, muted on device"
         case .paused:
-            return "SkyMic: Connected, paused on iPad"
+            return "SkyMic: Connected, paused on device"
         case .stalled:
             return "SkyMic: Connection stalled"
         case .attention:
@@ -147,40 +147,40 @@ public enum SenderPauseReason: Equatable, Sendable {
     public var headline: String {
         switch self {
         case .starting:
-            return "Starting Microphone on iPad"
+            return "Starting Microphone"
         case .recovering:
-            return "Restarting Microphone on iPad"
+            return "Restarting Microphone"
         case .interrupted:
-            return "Paused on iPad"
+            return "Paused on Device"
         case .noInputAvailable:
-            return "No Microphone on iPad"
+            return "No Microphone Available"
         case .microphoneCoveredOrMuted:
-            return "iPad Microphone Covered"
+            return "Microphone Covered or Muted"
         case .needsForeground:
-            return "Open SkyMic on iPad"
+            return "Open SkyMic on Device"
         }
     }
 
     public var detailText: String {
         switch self {
         case .starting:
-            return "The iPad is starting microphone capture. Output stays silent until audio arrives."
+            return "Your device is starting microphone capture. Output stays silent until audio arrives."
         case .recovering:
-            return "The iPad is restarting microphone capture. Output stays silent until audio arrives."
+            return "Your device is restarting microphone capture. Output stays silent until audio arrives."
         case .interrupted(let detail):
             if let detail, !detail.isEmpty {
-                return "Interrupted on iPad (\(detail)). Audio resumes automatically when the interruption ends."
+                return "Interrupted on your device (\(detail)). Audio resumes automatically when the interruption ends."
             }
-            return "Interrupted by a call, Siri, or another app on the iPad. Audio resumes automatically when it ends."
+            return "Interrupted by a call, Siri, or another app on your device. Audio resumes automatically when it ends."
         case .noInputAvailable:
-            return "No microphone input is available on the iPad. Audio resumes automatically when one is connected."
+            return "No microphone input is available on your device. Audio resumes automatically when one is connected."
         case .microphoneCoveredOrMuted(let detail):
             if let detail, !detail.isEmpty {
                 return "\(detail). Audio resumes automatically when uncovered."
             }
-            return "The iPad cover is closed or its hardware microphone switch is muted."
+            return "Your device's cover is closed or its hardware microphone switch is muted."
         case .needsForeground:
-            return "iPadOS paused background recording. Open SkyMic on your iPad to resume."
+            return "iOS paused background recording. Open SkyMic on your device to resume."
         }
     }
 }
@@ -203,9 +203,9 @@ public enum StallCause: Equatable, Sendable {
         let cause: String
         switch self {
         case .missingAudio:
-            cause = "No audio packets have arrived from the iPad."
+            cause = "No audio packets have arrived from your device."
         case .missingControl:
-            cause = "No status updates have arrived from the iPad."
+            cause = "No status updates have arrived from your device."
         }
         if recovering {
             return "\(cause) Verifying a replacement connection."
@@ -653,7 +653,7 @@ public struct MacReceiverModel: Equatable, Sendable {
         case .receiving(senderMuted: false):
             return "Receiving Audio"
         case .receiving(senderMuted: true):
-            return "Muted on iPad"
+            return "Muted on Device"
         case .paused(let reason):
             return reason.headline
         case .stalled(let cause, _):
@@ -669,7 +669,7 @@ public struct MacReceiverModel: Equatable, Sendable {
             if case .stopped = listener {
                 return "Starting Listener…"
             }
-            return pairedDevice == nil ? "Not Paired" : "Waiting for iPad"
+            return pairedDevice == nil ? "Not Paired" : "Waiting for Device"
         }
     }
 
@@ -737,7 +737,7 @@ public struct MacReceiverModel: Equatable, Sendable {
         }
         if isOutputProblem {
             if hasCommittedLink {
-                return "Connected to your iPad, but audio is discarded until BlackHole 2ch is available."
+                return "Connected to your device, but audio is discarded until BlackHole 2ch is available."
             }
             return nil
         }
@@ -750,14 +750,14 @@ public struct MacReceiverModel: Equatable, Sendable {
                 return note
             }
             if controlDelayed {
-                return "Playing into BlackHole 2ch. Status updates from your iPad are delayed."
+                return "Playing into BlackHole 2ch. Status updates from your device are delayed."
             }
             return "Playing into BlackHole 2ch."
         case .receiving(senderMuted: true):
             if controlDelayed {
-                return "Connection is active, but status updates from your iPad are delayed. Your iPad microphone is muted."
+                return "Connection is active, but status updates from your device are delayed. Your device's microphone is muted."
             }
-            return "Connection is active. Your iPad microphone is muted."
+            return "Connection is active. Your device's microphone is muted."
         case .paused(let reason):
             return reason.detailText
         case .stalled(let cause, let dropSeconds):
@@ -768,7 +768,7 @@ public struct MacReceiverModel: Equatable, Sendable {
         case .verifying:
             return "Checking Tailscale route and waiting for first audio packets."
         case .answering:
-            return "Negotiating encrypted media link with your paired iPad."
+            return "Negotiating encrypted media link with your paired device."
         case .idle:
             if boundaryViolations > 0 {
                 return nil

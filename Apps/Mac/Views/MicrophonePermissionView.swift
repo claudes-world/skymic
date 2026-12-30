@@ -35,7 +35,7 @@ public struct MicrophonePermissionView: View {
             }
 
             VStack(alignment: .leading, spacing: 9) {
-                Text("SkyMic only plays your iPad's audio into BlackHole 2ch and never listens to or records your Mac's microphone.")
+                Text("SkyMic only plays your iPhone or iPad's audio into BlackHole 2ch and never listens to or records your Mac's microphone.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)

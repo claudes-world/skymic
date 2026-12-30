@@ -931,12 +931,12 @@ final class NetworkImpairmentBenchmarkTests: XCTestCase {
             case .dtlsConnected: recordFirst("txDtlsConnected", ts)
             case .boundaryVerified: recordFirst("txVerified", ts)
             case .ctlOpen: recordFirst("txCtlOpen", ts)
-            case .firstAudioRtpReceived: break
+            case .answerApplied, .statsDispatched, .statsCompleted, .audioGateOpened, .firstAudioRtpReceived, .firstPositivePackets: break
             }
         }
         receiver.testingOnMilestone = { m, ts in
             switch m {
-            case .remoteDescriptionSet: break
+            case .remoteDescriptionSet, .answerApplied, .statsDispatched, .statsCompleted, .audioGateOpened, .firstPositivePackets: break
             case .pairSelected: recordFirst("rxPairSelected", ts)
             case .dtlsConnected: recordFirst("rxDtlsConnected", ts)
             case .boundaryVerified:

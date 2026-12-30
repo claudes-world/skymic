@@ -10,6 +10,8 @@ import MicLinkSignaling
 
 public protocol SenderCaptureDriving: AnyObject, Sendable {
     var onState: (@MainActor @Sendable (CaptureState) -> Void)? { get set }
+    var onInterruptionOnset: (@Sendable (UInt64) -> Void)? { get set }
+    var onCaptureRecovered: (@Sendable (UInt64) -> Void)? { get set }
     var muted: Bool { get set }
     var levelDBFS: Float { get }
     var isSimulatorToneEnabled: Bool { get }
@@ -23,6 +25,14 @@ public protocol SenderCaptureDriving: AnyObject, Sendable {
 }
 
 public extension SenderCaptureDriving {
+    var onInterruptionOnset: (@Sendable (UInt64) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onCaptureRecovered: (@Sendable (UInt64) -> Void)? {
+        get { nil }
+        set {}
+    }
     var runningCaptureUnitCount: Int { 0 }
     var maxRunningCaptureUnitCount: Int { 0 }
 }
@@ -107,6 +117,16 @@ final class ProductionSenderCaptureDriver: SenderCaptureDriving, @unchecked Send
     var onState: (@MainActor @Sendable (CaptureState) -> Void)? {
         get { capture.onState }
         set { capture.onState = newValue }
+    }
+
+    var onInterruptionOnset: (@Sendable (UInt64) -> Void)? {
+        get { capture.onInterruptionOnset }
+        set { capture.onInterruptionOnset = newValue }
+    }
+
+    var onCaptureRecovered: (@Sendable (UInt64) -> Void)? {
+        get { capture.onCaptureRecovered }
+        set { capture.onCaptureRecovered = newValue }
     }
 
     var muted: Bool {

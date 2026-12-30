@@ -13,6 +13,7 @@ final class TwoNodeRunnerTests: XCTestCase {
     private final class ReceiverSession: @unchecked Sendable {
         let id: String
         let link: RTCLink
+        let createdUptimeNs: UInt64
         private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
         private struct State {
@@ -21,11 +22,72 @@ final class TwoNodeRunnerTests: XCTestCase {
             var ctlReceivedCount: Int = 0
             var routed: Bool = false
             var ctlSeqSent: UInt64 = 0
+            var answerAppliedNs: UInt64?
+            var pairSelectedNs: UInt64?
+            var dtlsConnectedNs: UInt64?
+            var firstStatsDispatchedNs: UInt64?
+            var firstStatsCompletedNs: UInt64?
+            var lastStatsDispatchedNs: UInt64?
+            var lastStatsCompletedNs: UInt64?
+            var verifyingStatsDispatchedNs: UInt64?
+            var verifyingStatsCompletedNs: UInt64?
+            var boundaryVerifiedNs: UInt64?
+            var ctlOpenNs: UInt64?
+            var firstAudioRtpReceivedNs: UInt64?
+            var firstPositivePacketsNs: UInt64?
+            var statsDispatchCount: Int = 0
+            var statsCompleteCount: Int = 0
+            var maxStatsDurationMs: Double = 0
         }
 
-        init(id: String, link: RTCLink) {
+        init(id: String, link: RTCLink, createdUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds) {
             self.id = id
             self.link = link
+            self.createdUptimeNs = createdUptimeNs
+        }
+
+        func recordMilestone(_ milestone: RTCLinkMilestone, uptimeNs: UInt64) {
+            lock.withLock { state in
+                switch milestone {
+                case .answerApplied:
+                    if state.answerAppliedNs == nil { state.answerAppliedNs = uptimeNs }
+                case .pairSelected:
+                    if state.pairSelectedNs == nil { state.pairSelectedNs = uptimeNs }
+                case .dtlsConnected:
+                    if state.dtlsConnectedNs == nil { state.dtlsConnectedNs = uptimeNs }
+                case .statsDispatched:
+                    state.statsDispatchCount += 1
+                    if state.firstStatsDispatchedNs == nil { state.firstStatsDispatchedNs = uptimeNs }
+                    state.lastStatsDispatchedNs = uptimeNs
+                case .statsCompleted:
+                    state.statsCompleteCount += 1
+                    if state.firstStatsCompletedNs == nil { state.firstStatsCompletedNs = uptimeNs }
+                    state.lastStatsCompletedNs = uptimeNs
+                    if let disp = state.lastStatsDispatchedNs, uptimeNs >= disp {
+                        let durMs = Double(uptimeNs - disp) / 1_000_000.0
+                        if durMs > state.maxStatsDurationMs { state.maxStatsDurationMs = durMs }
+                    }
+                case .boundaryVerified:
+                    if state.boundaryVerifiedNs == nil {
+                        state.boundaryVerifiedNs = uptimeNs
+                        state.verifyingStatsDispatchedNs = state.lastStatsDispatchedNs
+                        state.verifyingStatsCompletedNs = state.lastStatsCompletedNs
+                    }
+                case .ctlOpen:
+                    if state.ctlOpenNs == nil { state.ctlOpenNs = uptimeNs }
+                case .firstAudioRtpReceived:
+                    if state.firstAudioRtpReceivedNs == nil { state.firstAudioRtpReceivedNs = uptimeNs }
+                case .firstPositivePackets:
+                    if state.firstPositivePacketsNs == nil { state.firstPositivePacketsNs = uptimeNs }
+                case .remoteDescriptionSet, .audioGateOpened:
+                    break
+                }
+            }
+        }
+
+        private func msSinceCreated(_ ns: UInt64?) -> Double {
+            guard let ns, ns >= createdUptimeNs else { return -1.0 }
+            return (Double(ns - createdUptimeNs) / 1_000_000.0 * 100.0).rounded() / 100.0
         }
 
         func handleEvent(_ event: LinkEvent, router: PlayoutRouter) {
@@ -75,7 +137,7 @@ final class TwoNodeRunnerTests: XCTestCase {
         }
 
         func statusDict(output: CountingLoopbackOutput) -> [String: Any] {
-            let snap = lock.withLock { ($0.closedReasons, $0.mismatchPairs, $0.ctlReceivedCount) }
+            let snap = lock.withLock { $0 }
             let pair = link.lastStatistics?.transport?.selectedPair
             var pairInfo: [String: Any] = [:]
             if let pair {
@@ -92,6 +154,31 @@ final class TwoNodeRunnerTests: XCTestCase {
                     "rttMs": pair.currentRoundTripTimeMs ?? -1.0,
                 ]
             }
+            let firstStatsDurMs: Double = {
+                if let d = snap.firstStatsDispatchedNs, let c = snap.firstStatsCompletedNs, c >= d {
+                    return (Double(c - d) / 1_000_000.0 * 100.0).rounded() / 100.0
+                }
+                return -1.0
+            }()
+            let timings: [String: Any] = [
+                "answerAppliedMs": msSinceCreated(snap.answerAppliedNs),
+                "pairSelectedMs": msSinceCreated(snap.pairSelectedNs),
+                "dtlsConnectedMs": msSinceCreated(snap.dtlsConnectedNs),
+                "firstStatsDispatchedMs": msSinceCreated(snap.firstStatsDispatchedNs),
+                "firstStatsCompletedMs": msSinceCreated(snap.firstStatsCompletedNs),
+                "verifyingStatsDispatchedMs": msSinceCreated(snap.verifyingStatsDispatchedNs),
+                "verifyingStatsCompletedMs": msSinceCreated(snap.verifyingStatsCompletedNs),
+                "boundaryVerifiedMs": msSinceCreated(snap.boundaryVerifiedNs),
+                "ctlOpenMs": msSinceCreated(snap.ctlOpenNs),
+                "firstAudioRtpReceivedMs": msSinceCreated(snap.firstAudioRtpReceivedNs),
+                "firstPositivePacketsMs": msSinceCreated(snap.firstPositivePacketsNs),
+                "firstStatsDurationMs": firstStatsDurMs,
+                "maxStatsDurationMs": (snap.maxStatsDurationMs * 100.0).rounded() / 100.0,
+                "statsDispatchCount": snap.statsDispatchCount,
+                "statsCompleteCount": snap.statsCompleteCount,
+                "staleCacheRejectCount": link.staleCacheRejectCountForTesting,
+                "staleEpochDiscardCount": link.staleEpochDiscardCountForTesting,
+            ]
             return [
                 "ok": true,
                 "id": id,
@@ -102,10 +189,11 @@ final class TwoNodeRunnerTests: XCTestCase {
                 "rxPackets": link.receivedAudioPackets,
                 "nonSilentCallbacks": output.nonSilentCallbacks,
                 "peakAbsSample": output.peakAbsSample,
-                "ctlReceived": snap.2,
-                "closedReasons": snap.0,
-                "mismatchPairs": snap.1,
+                "ctlReceived": snap.ctlReceivedCount,
+                "closedReasons": snap.closedReasons,
+                "mismatchPairs": snap.mismatchPairs,
                 "selectedPair": pairInfo,
+                "timings": timings,
             ]
         }
     }
@@ -308,6 +396,7 @@ final class TwoNodeRunnerTests: XCTestCase {
                 case "offer":
                     let id = (obj["id"] as? String) ?? UUID().uuidString
                     let offerSDP = (obj["sdp"] as? String) ?? ""
+                    let offerStartNs = DispatchTime.now().uptimeNanoseconds
                     output.resetCounters()
                     do {
                         let cfg = RTCLinkConfiguration(statsPollIntervalMs: 100)
@@ -316,7 +405,10 @@ final class TwoNodeRunnerTests: XCTestCase {
                             playoutRouter: router,
                             configuration: cfg
                         )
-                        let session = ReceiverSession(id: id, link: receiver)
+                        let session = ReceiverSession(id: id, link: receiver, createdUptimeNs: offerStartNs)
+                        receiver.testingOnMilestone = { [weak session] milestone, uptimeNs in
+                            session?.recordMilestone(milestone, uptimeNs: uptimeNs)
+                        }
                         receiver.onEvent = { [weak session] ev in
                             session?.handleEvent(ev, router: router)
                         }
