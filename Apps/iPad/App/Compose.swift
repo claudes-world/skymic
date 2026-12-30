@@ -387,7 +387,7 @@ final class iPadAppComposer {
         lastAppliedSnapshotGeneration = snapshot.generation
         lastRunnerSnapshot = snapshot
         if snapshot.machine.isConnected {
-            pairingController.clearPendingMacConfirmationIfConnected()
+            pairingController.clearPendingMacConfirmationIfConnected(revision: snapshot.machine.state.revision)
         }
         rebuildModel()
         #if DEBUG

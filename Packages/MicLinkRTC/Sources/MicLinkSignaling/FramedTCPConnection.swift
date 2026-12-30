@@ -6,10 +6,13 @@ import MicLinkCore
 import os
 
 /// One-shot async waiter for a synchronously enqueued framed write.
+/// Cancelling a caller's `wait()` cancels ONLY the caller's wait; it does NOT overwrite or
+/// cancel the underlying transport write's own resolution.
 public final class EnqueuedWriteWaiter: Sendable {
     private struct State {
         var result: Result<Void, SignalFailure>?
         var continuation: CheckedContinuation<Result<Void, SignalFailure>, Never>?
+        var callerCancelled = false
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -28,15 +31,29 @@ public final class EnqueuedWriteWaiter: Sendable {
     }
 
     public func wait() async -> Result<Void, SignalFailure> {
-        await withCheckedContinuation { cont in
-            let immediate: Result<Void, SignalFailure>? = state.withLock { s in
-                if let r = s.result { return r }
-                s.continuation = cont
-                return nil
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let immediate: Result<Void, SignalFailure>? = state.withLock { s in
+                    if let r = s.result { return r }
+                    if s.callerCancelled || Task.isCancelled {
+                        s.callerCancelled = true
+                        return .failure(.cancelled)
+                    }
+                    s.continuation = cont
+                    return nil
+                }
+                if let immediate {
+                    cont.resume(returning: immediate)
+                }
             }
-            if let immediate {
-                cont.resume(returning: immediate)
+        } onCancel: {
+            let cont: CheckedContinuation<Result<Void, SignalFailure>, Never>? = self.state.withLock { s in
+                s.callerCancelled = true
+                let c = s.continuation
+                s.continuation = nil
+                return c
             }
+            cont?.resume(returning: .failure(.cancelled))
         }
     }
 }
@@ -427,6 +444,12 @@ internal struct BSDSocketOps: Sendable {
     var connectRemote: @Sendable (Int32, sockaddr_in) -> (rc: Int32, err: Int32)
     var readSOError: @Sendable (Int32) -> (rc: Int32, soError: Int32)
     var verifyBoundary: @Sendable (Int32, String, String?, String, UInt32, any LocalInterfaceProvider) -> Result<LinkBoundary, SignalFailure>
+    var sendBytes: @Sendable (Int32, UnsafeRawPointer, Int) -> (sent: Int, err: Int32) = BSDSocketOps.liveSendBytes
+
+    static let liveSendBytes: @Sendable (Int32, UnsafeRawPointer, Int) -> (sent: Int, err: Int32) = { fd, ptr, len in
+        let n = Darwin.send(fd, ptr, len, 0)
+        return (n, n < 0 ? errno : 0)
+    }
 
     static let live = BSDSocketOps(
         makeSocket: {
@@ -491,13 +514,36 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
     }
 
     /// Wraps an already-accepted non-blocking TCP socket descriptor. Takes ownership of `acceptedFD`.
-    public init(
+    public convenience init(
         acceptedFD: Int32,
         expectedLocalAddress: String,
         expectedInterfaceName: String,
         expectedInterfaceIndex: UInt32,
         remoteIPv4Hint: String?,
         connectionID: UUID = UUID()
+    ) {
+        self.init(
+            acceptedFD: acceptedFD,
+            expectedLocalAddress: expectedLocalAddress,
+            expectedInterfaceName: expectedInterfaceName,
+            expectedInterfaceIndex: expectedInterfaceIndex,
+            remoteIPv4Hint: remoteIPv4Hint,
+            connectionID: connectionID,
+            socketOps: .live,
+            queue: nil
+        )
+    }
+
+    internal init(
+        acceptedFD: Int32,
+        expectedLocalAddress: String,
+        expectedInterfaceName: String,
+        expectedInterfaceIndex: UInt32,
+        remoteIPv4Hint: String?,
+        connectionID: UUID = UUID(),
+        socketOps: BSDSocketOps,
+        queue: DispatchQueue? = nil,
+        clock: any SignalingClock = ContinuousSignalingClock()
     ) {
         self.connectionID = connectionID
         self.remoteIPv4Hint = remoteIPv4Hint
@@ -508,7 +554,9 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
             expectedInterfaceIndex: expectedInterfaceIndex,
             initialMode: .accepted(fd: acceptedFD),
             ownedFD: acceptedFD >= 0 ? OwnedSocketFD(acceptedFD) : nil,
-            socketOps: .live
+            socketOps: socketOps,
+            queue: queue,
+            clock: clock
         )
     }
 
@@ -629,6 +677,7 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
             let token: UInt64
             var phase: ReadPhase
             var buffer: Data
+            let deadlineMs: UInt64
         }
 
         private struct WriteState {
@@ -636,6 +685,13 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
             let data: Data
             var offset: Int
             let isFinal: Bool
+            let deadlineMs: UInt64
+        }
+
+        private static func computeDeadlineMs(clock: any SignalingClock, timeoutMs: UInt64) -> UInt64 {
+            let clamped = min(timeoutMs, 86_400_000)
+            let (sum, overflow) = clock.nowMs().addingReportingOverflow(clamped)
+            return overflow ? UInt64.max : sum
         }
 
         private let expectedLocalAddress: String
@@ -644,10 +700,20 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
         private let initialMode: Mode
         private let socketOps: BSDSocketOps
         private let queue: DispatchQueue
+        private let clock: any SignalingClock
         private let closedFlag = OSAllocatedUnfairLock(initialState: false)
+        private let writePermitLock = OSAllocatedUnfairLock(initialState: true)
 
         var isClosedSnapshot: Bool {
             closedFlag.withLock { $0 }
+        }
+
+        private var hasWritePermit: Bool {
+            writePermitLock.withLock { $0 }
+        }
+
+        private func revokeWritePermit() {
+            writePermitLock.withLock { $0 = false }
         }
 
         // State below is accessed exclusively on `queue`.
@@ -666,17 +732,17 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
         private var nextToken: UInt64 = 0
 
         private var connectToken: UInt64?
-        private var connectTimer: DispatchSourceTimer?
+        private var connectDeadlineTask: Task<Void, Never>?
         private var connectContinuation: CheckedContinuation<SignalingConnectResult, Never>?
         private var connectInterfaceProvider: (any LocalInterfaceProvider)?
         private var connectExpectedRemote: String?
 
         private var readState: ReadState?
-        private var readTimer: DispatchSourceTimer?
+        private var readDeadlineTask: Task<Void, Never>?
         private var readContinuation: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?
 
         private var writeState: WriteState?
-        private var writeTimer: DispatchSourceTimer?
+        private var writeDeadlineTask: Task<Void, Never>?
         private var writeCompletion: (@Sendable (Result<Void, SignalFailure>) -> Void)?
 
         private var watchToken: UInt64?
@@ -689,7 +755,9 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
             expectedInterfaceIndex: UInt32,
             initialMode: Mode,
             ownedFD: OwnedSocketFD?,
-            socketOps: BSDSocketOps
+            socketOps: BSDSocketOps,
+            queue: DispatchQueue? = nil,
+            clock: any SignalingClock = ContinuousSignalingClock()
         ) {
             self.expectedLocalAddress = expectedLocalAddress
             self.expectedInterfaceName = expectedInterfaceName
@@ -697,7 +765,8 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
             self.initialMode = initialMode
             self.ownedFD = ownedFD
             self.socketOps = socketOps
-            self.queue = DispatchQueue(label: "MicLinkSignaling.BSDConn.\(connectionID.uuidString)")
+            self.queue = queue ?? DispatchQueue(label: "MicLinkSignaling.BSDConn.\(connectionID.uuidString)")
+            self.clock = clock
         }
 
         func connectAndResolveBoundary(
@@ -761,28 +830,35 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
         }
 
         func readFrame(timeoutMs: UInt64) async -> Result<WireFrame, SignalFailure> {
-            await withTaskCancellationHandler {
+            let deadlineMs = Self.computeDeadlineMs(clock: clock, timeoutMs: timeoutMs)
+            return await withTaskCancellationHandler {
                 await withCheckedContinuation { continuation in
                     queue.async {
                         guard !self.isClosed, self.isStarted, self.fd >= 0, self.readContinuation == nil else {
                             continuation.resume(returning: .failure(.cancelled))
                             return
                         }
+                        guard self.clock.nowMs() < deadlineMs else {
+                            self.closeOnQueue(failure: .cancelled)
+                            continuation.resume(returning: .failure(.timeout))
+                            return
+                        }
                         self.stopDisconnectWatchOnQueue()
 
                         self.nextToken &+= 1
                         let token = self.nextToken
-                        self.readState = ReadState(token: token, phase: .header, buffer: Data(capacity: 4))
+                        self.readState = ReadState(token: token, phase: .header, buffer: Data(capacity: 4), deadlineMs: deadlineMs)
                         self.readContinuation = continuation
 
-                        let timer = DispatchSource.makeTimerSource(queue: self.queue)
-                        timer.schedule(deadline: .now() + .milliseconds(Int(clamping: timeoutMs)))
-                        timer.setEventHandler { [weak self] in
-                            guard let self, self.readState?.token == token, !self.isClosed else { return }
-                            self.finishReadOnQueue(token: token, result: .failure(.timeout), closeAfter: true)
+                        let clockRef = self.clock
+                        self.readDeadlineTask = Task<Void, Never> { [weak self] in
+                            do { try await clockRef.sleep(untilMs: deadlineMs) } catch { return }
+                            guard let self else { return }
+                            self.queue.async {
+                                guard self.readState?.token == token, !self.isClosed else { return }
+                                self.finishReadOnQueue(token: token, result: .failure(.timeout), closeAfter: true)
+                            }
                         }
-                        self.readTimer = timer
-                        timer.resume()
 
                         self.drainReadOnQueue()
                     }
@@ -821,25 +897,36 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
                 completion(.failure(.malformed))
                 return
             }
+            guard hasWritePermit else {
+                completion(.failure(.cancelled))
+                return
+            }
+            let deadlineMs = Self.computeDeadlineMs(clock: clock, timeoutMs: timeoutMs)
             queue.async {
-                guard !self.isClosed, self.isStarted, self.fd >= 0, self.writeCompletion == nil else {
+                guard self.hasWritePermit, !self.isClosed, self.isStarted, self.fd >= 0, self.writeCompletion == nil else {
                     completion(.failure(.cancelled))
+                    return
+                }
+                guard self.clock.nowMs() < deadlineMs else {
+                    self.closeOnQueue(failure: .cancelled)
+                    completion(.failure(.timeout))
                     return
                 }
                 self.stopDisconnectWatchOnQueue()
                 self.nextToken &+= 1
                 let token = self.nextToken
-                self.writeState = WriteState(token: token, data: wireData, offset: 0, isFinal: isFinal)
+                self.writeState = WriteState(token: token, data: wireData, offset: 0, isFinal: isFinal, deadlineMs: deadlineMs)
                 self.writeCompletion = completion
 
-                let timer = DispatchSource.makeTimerSource(queue: self.queue)
-                timer.schedule(deadline: .now() + .milliseconds(Int(clamping: timeoutMs)))
-                timer.setEventHandler { [weak self] in
-                    guard let self, self.writeState?.token == token, !self.isClosed else { return }
-                    self.finishWriteOnQueue(token: token, result: .failure(.timeout), closeAfter: true)
+                let clockRef = self.clock
+                self.writeDeadlineTask = Task<Void, Never> { [weak self] in
+                    do { try await clockRef.sleep(untilMs: deadlineMs) } catch { return }
+                    guard let self else { return }
+                    self.queue.async {
+                        guard self.writeState?.token == token, !self.isClosed else { return }
+                        self.finishWriteOnQueue(token: token, result: .failure(.timeout), closeAfter: true)
+                    }
                 }
-                self.writeTimer = timer
-                timer.resume()
 
                 self.drainWriteOnQueue()
             }
@@ -874,12 +961,16 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
         }
 
         func close() {
+            closedFlag.withLock { $0 = true }
+            revokeWritePermit()
             queue.async {
                 self.closeOnQueue(failure: .cancelled)
             }
         }
 
         func closeAndWaitForDescriptorClosed() async {
+            closedFlag.withLock { $0 = true }
+            revokeWritePermit()
             await withCheckedContinuation { continuation in
                 queue.async {
                     self.closeAndNotifyOnQueue(failure: .cancelled) {
@@ -967,18 +1058,20 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
             return
         }
 
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(Int(clamping: timeoutMs)))
-        timer.setEventHandler { [weak self] in
-            guard let self, self.connectToken == token, !self.isClosed else { return }
-            self.finishConnectOnQueue(
-                token: token,
-                result: .transient(connectStarted: self.didStartConnect, failure: .timeout),
-                closeAfter: true
-            )
+        let deadlineMs = Self.computeDeadlineMs(clock: clock, timeoutMs: timeoutMs)
+        let clockRef = self.clock
+        connectDeadlineTask = Task<Void, Never> { [weak self] in
+            do { try await clockRef.sleep(untilMs: deadlineMs) } catch { return }
+            guard let self else { return }
+            self.queue.async {
+                guard self.connectToken == token, !self.isClosed else { return }
+                self.finishConnectOnQueue(
+                    token: token,
+                    result: .transient(connectStarted: self.didStartConnect, failure: .timeout),
+                    closeAfter: true
+                )
+            }
         }
-        connectTimer = timer
-        timer.resume()
 
         didStartConnect = true
         let (connectRC, connectErr) = socketOps.connectRemote(sock, remoteSin)
@@ -1052,6 +1145,12 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
 
         var scratch = [UInt8](repeating: 0, count: 16_384)
         while true {
+            guard clock.nowMs() < current.deadlineMs else {
+                readState = current
+                suspendReadSource()
+                finishReadOnQueue(token: current.token, result: .failure(.timeout), closeAfter: true)
+                return
+            }
             let target: Int
             switch current.phase {
             case .header:
@@ -1164,21 +1263,50 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
             return
         }
 
-        while current.offset < current.data.count {
-            let sent = current.data.withUnsafeBytes { raw in
-                Darwin.send(
-                    fd,
-                    raw.baseAddress!.advanced(by: current.offset),
-                    current.data.count - current.offset,
-                    0
-                )
+        enum SendAttempt {
+            case revoked
+            case sent(Int)
+            case failed(Int32)
+        }
+
+        let data = current.data
+        let isFinal = current.isFinal
+        let deadlineMs = current.deadlineMs
+        let fdSnapshot = fd
+        let sendBytes = socketOps.sendBytes
+
+        while current.offset < data.count {
+            guard clock.nowMs() < deadlineMs else {
+                writeState = current
+                suspendWriteSource()
+                finishWriteOnQueue(token: current.token, result: .failure(.timeout), closeAfter: true)
+                return
             }
-            if sent > 0 {
+            let offset = current.offset
+            let attempt: SendAttempt = writePermitLock.withLock { permitted in
+                guard permitted, !closedFlag.withLock({ $0 }) else { return .revoked }
+                let (sent, err) = data.withUnsafeBytes { raw in
+                    sendBytes(
+                        fdSnapshot,
+                        raw.baseAddress!.advanced(by: offset),
+                        data.count - offset
+                    )
+                }
+                if sent > 0 {
+                    return .sent(sent)
+                }
+                return .failed(sent < 0 ? err : EIO)
+            }
+            switch attempt {
+            case .revoked:
+                writeState = current
+                suspendWriteSource()
+                finishWriteOnQueue(token: current.token, result: .failure(.cancelled), closeAfter: true)
+                return
+            case .sent(let sent):
                 current.offset += sent
                 continue
-            }
-            if sent < 0 {
-                let err = errno
+            case .failed(let err):
                 if err == EINTR {
                     continue
                 }
@@ -1187,17 +1315,31 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
                     ensureWriteSourceListening()
                     return
                 }
+                writeState = current
+                suspendWriteSource()
+                finishWriteOnQueue(token: current.token, result: .failure(.unavailable), closeAfter: true)
+                return
             }
-            writeState = current
-            suspendWriteSource()
-            finishWriteOnQueue(token: current.token, result: .failure(.unavailable), closeAfter: true)
-            return
         }
 
-        if current.isFinal {
-            _ = Darwin.shutdown(fd, SHUT_WR)
+        guard clock.nowMs() < deadlineMs else {
+            writeState = current
+            suspendWriteSource()
+            finishWriteOnQueue(token: current.token, result: .failure(.timeout), closeAfter: true)
+            return
+        }
+        let stillPermitted = writePermitLock.withLock { permitted -> Bool in
+            guard permitted, !closedFlag.withLock({ $0 }) else { return false }
+            if isFinal {
+                _ = Darwin.shutdown(fdSnapshot, SHUT_WR)
+            }
+            return true
         }
         suspendWriteSource()
+        if !stillPermitted {
+            finishWriteOnQueue(token: current.token, result: .failure(.cancelled), closeAfter: true)
+            return
+        }
         finishWriteOnQueue(token: current.token, result: .success(()), closeAfter: false)
     }
 
@@ -1339,8 +1481,8 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
     ) {
         guard connectToken == token else { return }
         connectToken = nil
-        connectTimer?.cancel()
-        connectTimer = nil
+        connectDeadlineTask?.cancel()
+        connectDeadlineTask = nil
         connectInterfaceProvider = nil
         connectExpectedRemote = nil
         let cont = connectContinuation
@@ -1361,8 +1503,8 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
     ) {
         guard readState?.token == token else { return }
         readState = nil
-        readTimer?.cancel()
-        readTimer = nil
+        readDeadlineTask?.cancel()
+        readDeadlineTask = nil
         let cont = readContinuation
         readContinuation = nil
         if closeAfter {
@@ -1378,8 +1520,8 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
     ) {
         guard writeState?.token == token else { return }
         writeState = nil
-        writeTimer?.cancel()
-        writeTimer = nil
+        writeDeadlineTask?.cancel()
+        writeDeadlineTask = nil
         let completion = writeCompletion
         writeCompletion = nil
         if closeAfter {
@@ -1390,25 +1532,26 @@ public final class BSDFramedConnection: SignalingConnection, @unchecked Sendable
 
     private func closeOnQueue(failure: SignalFailure) {
         guard !isClosed else { return }
+        revokeWritePermit()
         isClosed = true
         closedFlag.withLock { $0 = true }
 
-        connectTimer?.cancel()
-        connectTimer = nil
+        connectDeadlineTask?.cancel()
+        connectDeadlineTask = nil
         connectToken = nil
         connectInterfaceProvider = nil
         connectExpectedRemote = nil
         let pendingConnect = connectContinuation
         connectContinuation = nil
 
-        readTimer?.cancel()
-        readTimer = nil
+        readDeadlineTask?.cancel()
+        readDeadlineTask = nil
         readState = nil
         let pendingRead = readContinuation
         readContinuation = nil
 
-        writeTimer?.cancel()
-        writeTimer = nil
+        writeDeadlineTask?.cancel()
+        writeDeadlineTask = nil
         writeState = nil
         let pendingWrite = writeCompletion
         writeCompletion = nil

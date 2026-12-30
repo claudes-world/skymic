@@ -630,7 +630,12 @@ public actor SignalingSessionChannel {
             await codec.handleWaitTimeout(waitToken: outbound.wait.token, deadlineMs: outbound.wait.deadlineMs)
             return .failure(.timeout)
         }
-        let sendResult = await connection.writeFrame(outbound.frame, isFinal: false, timeoutMs: sendTimeout)
+        let conn = connection
+        let sendResult = await withTaskCancellationHandler {
+            await conn.writeFrame(outbound.frame, isFinal: false, timeoutMs: sendTimeout)
+        } onCancel: {
+            conn.close()
+        }
         guard state == .negotiating, !Task.isCancelled else { return .failure(.cancelled) }
         if case .failure(let err) = sendResult {
             if err == .timeout {
@@ -644,7 +649,12 @@ public actor SignalingSessionChannel {
             return .failure(.timeout)
         }
         let replyFrame: WireFrame
-        switch await connection.readFrame(timeoutMs: readTimeout) {
+        let readResult = await withTaskCancellationHandler {
+            await conn.readFrame(timeoutMs: readTimeout)
+        } onCancel: {
+            conn.close()
+        }
+        switch readResult {
         case .success(let frame):
             guard state == .negotiating, !Task.isCancelled else { return .failure(.cancelled) }
             guard clock.nowMs() < stepDeadlineMs else {
@@ -1327,7 +1337,9 @@ public struct SignalingClient: Sendable {
                 do {
                     try await clk.sleep(untilMs: connectDeadlineMs)
                 } catch {
-                    return
+                    if Task.isCancelled {
+                        return
+                    }
                 }
                 guard !Task.isCancelled else { return }
                 attempt.handleDeadlineExpired()

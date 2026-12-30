@@ -423,9 +423,19 @@ final class MacAppComposer {
         openPairingWindowHandler?()
     }
 
+    /// True only when the coordinator has already finished/hidden the pairing session, so a
+    /// deferred SwiftUI `.onChange(of: pairingWindowDismissToken)` firing upon window reopen
+    /// can never dismiss a newly opened pairing window.
+    var shouldDismissPairingWindowOnTokenChange: Bool {
+        !pairingCoordinator.isSheetVisible
+    }
+
     func dismissPairingWindow() {
-        pairingWindowDismissToken &+= 1
-        dismissPairingWindowHandler?()
+        if let dismiss = dismissPairingWindowHandler {
+            dismiss()
+        } else {
+            pairingWindowDismissToken &+= 1
+        }
         if let observed = observedPairingWindow, observed.isVisible {
             observed.close()
         }

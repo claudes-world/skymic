@@ -2180,6 +2180,209 @@ final class SenderEffectRunnerTests: XCTestCase {
         XCTAssertTrue(recoveredC, "Foreground wake retry must recover surviving peerC after failed metadata read")
     }
 
+    /// Closing or swiping away the pairing sheet BEFORE Keychain metadata
+    /// recovery must preserve pending Mac confirmation keyed by committed revision, so once automatic
+    /// recovery restores Start the main screen STILL displays the Mac confirmation warning.
+    @MainActor
+    func testClosingSheetBeforeMetadataRecoveryPreservesPendingMacConfirmation() async throws {
+        let store = FaultInjectablePairingStore()
+        let peerA = makePeer()
+        let peerBID = DeviceID(bytes: Array(UInt8(0x66)...UInt8(0x75)))!
+        let peerB = PeerRecord(
+            id: peerBID,
+            revision: UUID(),
+            name: "Mac-B-Dismissed",
+            key: Data(repeating: 0xCE, count: 32),
+            endpoint: "100.64.10.66:47611"
+        )!
+        let peerCID = DeviceID(bytes: Array(UInt8(0x67)...UInt8(0x76)))!
+        let peerC = PeerRecord(
+            id: peerCID,
+            revision: UUID(),
+            name: "Mac-C-Confirmed",
+            key: Data(repeating: 0xCF, count: 32),
+            endpoint: "100.64.10.67:47611"
+        )!
+        try store.replaceLocal(peerA)
+
+        let runner = SenderEffectRunner(
+            localID: localID,
+            store: store,
+            capture: FakeSenderCapture(isSimulatorToneEnabled: true),
+            signaling: FakeSenderSignaling(boundary: boundary),
+            rtcFactory: FakeSenderRTCLinkFactory(),
+            clock: FakeSenderClock(startMs: 6_000),
+            alarmScheduler: FakeSenderAlarmScheduler()
+        )
+        defer { runner.shutdown() }
+
+        let signaling = FakeSenderSignaling(boundary: boundary)
+        let coord = iPadCredentialCoordinator(
+            store: store,
+            onCredentialChanged: { [weak runner] rev in runner?.sendSync(.credential(active: rev)) },
+            onStoreFailed: { [weak runner] msg in runner?.send(.storeFailed(msg)) }
+        )
+        var latestPublished: (peer: PeerRecord?, pending: Bool) = (nil, false)
+        let controller = iPadPairingController(
+            localID: localID,
+            localName: "iPad",
+            credentialCoordinator: coord,
+            signalingDriver: signaling,
+            onPairingModelChanged: { _ in },
+            onPeerUpdated: { peer, pending in
+                latestPublished = (peer, pending)
+            },
+            onDismissRequested: {},
+            onMetadataRecovered: { [weak runner] in runner?.dismissStoreError() },
+            metadataRetryBaseDelayMs: 30
+        )
+        defer { controller.shutdown() }
+
+        controller.loadInitialCredential()
+        let loadedA = await waitUntilMain { controller.currentPeer?.revision == peerA.revision }
+        XCTAssertTrue(loadedA)
+
+        // 1. PairDone delivery fails AND subsequent Keychain read fails transiently.
+        let pairBoundary = LinkBoundary(local: "100.64.10.1", remote: "100.64.10.66", index: 11)
+        signaling.pairHandler = { _, _, coordinatedStore, _ in
+            try? coordinatedStore.replaceLocal(peerB)
+            store.setFailLoads(true)
+            return .completedUnconfirmedPairDone(revision: peerB.revision, boundary: pairBoundary, deliveryFailure: .timeout)
+        }
+        controller.openPairing()
+        controller.submitEntry(address: "100.64.10.66:47611", code: "2345-6789-ABCD")
+        if case .confirmingDestination(let ep, _) = controller.pairingModel.step {
+            controller.confirmDestination(ep)
+        } else {
+            XCTFail("Expected confirmingDestination")
+        }
+        let expectedUnavail = PairingResult.pairedMetadataUnavailable(
+            endpoint: "100.64.10.66:47611",
+            pendingMacConfirmation: true
+        )
+        let gotUnavail = await waitUntilMain { controller.pairingModel.step == .result(expectedUnavail) }
+        XCTAssertTrue(gotUnavail)
+        XCTAssertTrue(controller.needsMetadataRecovery)
+        XCTAssertNil(controller.currentPeer)
+
+        // 2. User closes the pairing sheet BEFORE metadata recovery succeeds!
+        //    Also let an additional transient Keychain failure happen while closed.
+        controller.closePairing()
+        controller.retryMetadataRefresh()
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(controller.needsMetadataRecovery)
+        XCTAssertNil(controller.currentPeer)
+
+        // 3. Keychain becomes readable: automatic retry restores Start AND preserves the
+        //    pending Mac confirmation warning keyed by peerB.revision!
+        store.setFailLoads(false)
+        let autoRecovered = await waitUntilMain(timeoutSeconds: 2.0) {
+            controller.currentPeer?.revision == peerB.revision && !controller.needsMetadataRecovery
+        }
+        XCTAssertTrue(autoRecovered, "Automatic metadata recovery must restore peerB after sheet dismissal")
+        XCTAssertTrue(
+            controller.pendingMacConfirmation,
+            "Pending Mac confirmation MUST survive sheet dismissal before metadata recovery"
+        )
+        XCTAssertEqual(latestPublished.peer?.revision, peerB.revision)
+        XCTAssertTrue(latestPublished.pending)
+
+        let mainModel = iPadSenderModel.from(
+            machineState: runner.currentSnapshot().machine.state,
+            pairedMac: latestPublished.peer.map {
+                PairedMacSummary(
+                    revision: $0.revision,
+                    name: $0.name,
+                    endpoint: $0.endpoint ?? "",
+                    pendingMacConfirmation: latestPublished.pending
+                )
+            },
+            inputLevelDBFS: nil,
+            networkQuality: .empty,
+            settings: CaptureSettings(),
+            nowMs: 6_200,
+            storeErrorMessage: runner.currentSnapshot().storeErrorMessage,
+            credentialMetadataUnavailable: controller.needsMetadataRecovery
+        )
+        XCTAssertTrue(mainModel.canStart, "Start must be usable once peerB metadata recovers")
+        XCTAssertEqual(mainModel.pairedMac?.pendingMacConfirmation, true)
+        XCTAssertEqual(mainModel.guidanceBanner?.action, .pairAgain)
+        XCTAssertTrue(mainModel.guidanceBanner?.message.contains("Keep the app open on your Mac") ?? false)
+        XCTAssertTrue(mainModel.guidanceBanner?.message.contains("Pair Device on your Mac") ?? false)
+
+        // 4. Stale connection snapshot from superseded peerA MUST NOT clear peerB's warning;
+        //    only connecting under peerB.revision clears it!
+        controller.clearPendingMacConfirmationIfConnected(revision: peerA.revision)
+        XCTAssertTrue(controller.pendingMacConfirmation, "Old peerA revision must not clear peerB confirmation warning")
+        controller.clearPendingMacConfirmationIfConnected(revision: peerB.revision)
+        XCTAssertFalse(controller.pendingMacConfirmation, "Connecting under peerB revision must clear confirmation warning")
+        XCTAssertFalse(latestPublished.pending)
+
+        // 5. Swipe-dismissal WHILE unconfirmed PairDone is still in flight + failed Keychain read
+        //    must ALSO preserve pending Mac confirmation until metadata recovers, and superseding
+        //    with a confirmed peerC must clear it cleanly.
+        let peerB2 = PeerRecord(
+            id: peerBID,
+            revision: UUID(),
+            name: "Mac-B2-Swiped",
+            key: Data(repeating: 0xCA, count: 32),
+            endpoint: "100.64.10.66:47611"
+        )!
+        let releasePairDone = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+        let committedSignal = OSAllocatedUnfairLock<Bool>(initialState: false)
+        signaling.pairHandler = { _, _, coordinatedStore, _ in
+            try? coordinatedStore.replaceLocal(peerB2)
+            store.setFailLoads(true)
+            committedSignal.withLock { $0 = true }
+            await withCheckedContinuation { cont in
+                releasePairDone.withLock { $0 = cont }
+            }
+            return .completedUnconfirmedPairDone(revision: peerB2.revision, boundary: pairBoundary, deliveryFailure: .cancelled)
+        }
+        controller.openPairing()
+        controller.submitEntry(address: "100.64.10.66:47611", code: "2345-6789-ABCD")
+        if case .confirmingDestination(let ep, _) = controller.pairingModel.step {
+            controller.confirmDestination(ep)
+        } else {
+            XCTFail("Expected confirmingDestination")
+        }
+        let committedB2 = await waitUntil { committedSignal.withLock { $0 } }
+        XCTAssertTrue(committedB2)
+        // Dismiss sheet interactively BEFORE PairDone / reconcileCommitted even completes!
+        controller.handleSheetDismissed()
+        releasePairDone.withLock { c -> CheckedContinuation<Void, Never>? in let v = c; c = nil; return v }?.resume()
+
+        let recoveringB2 = await waitUntilMain(timeoutSeconds: 2.0) {
+            controller.needsMetadataRecovery && controller.currentPeer == nil
+        }
+        XCTAssertTrue(recoveringB2)
+
+        store.setFailLoads(false)
+        let recoveredB2 = await waitUntilMain(timeoutSeconds: 2.0) {
+            controller.currentPeer?.revision == peerB2.revision && !controller.needsMetadataRecovery
+        }
+        XCTAssertTrue(recoveredB2)
+        XCTAssertTrue(controller.pendingMacConfirmation, "Warning must survive swipe dismissal before reconcileCommitted")
+
+        // Superseding peerB2 with confirmed peerC clears pendingMacConfirmation cleanly.
+        signaling.pairHandler = { _, _, coordinatedStore, _ in
+            try? coordinatedStore.replaceLocal(peerC)
+            return .completed(revision: peerC.revision, boundary: pairBoundary)
+        }
+        controller.openPairing()
+        controller.submitEntry(address: "100.64.10.67:47611", code: "2345-6789-ABCD")
+        if case .confirmingDestination(let ep, _) = controller.pairingModel.step {
+            controller.confirmDestination(ep)
+        } else {
+            XCTFail("Expected confirmingDestination")
+        }
+        let confirmedC = await waitUntilMain(timeoutSeconds: 2.0) {
+            controller.currentPeer?.revision == peerC.revision
+        }
+        XCTAssertTrue(confirmedC)
+        XCTAssertFalse(controller.pendingMacConfirmation, "Confirmed peerC must clear earlier peerB2 warning")
+    }
+
     @MainActor
     func testStaleRemovalWithFailingMetadataRefreshPreservesSurvivingCurrentPeer() async throws {
         let store = FaultInjectablePairingStore()
@@ -2739,14 +2942,17 @@ final class SenderEffectRunnerTests: XCTestCase {
         XCTAssertTrue(post1.teardownComplete)
         XCTAssertFalse(post1.linkDeallocated, "Link is still strongly held by test to simulate a leaked link")
 
-        // Simulate a leaked discarded link continuing to deliver PCM and send RTP after revoke!
+        // Simulate a leaked discarded link continuing to deliver live atomic PCM callbacks after revoke.
+        // Note: `rtpPacketsSent` on `ProductionSenderRTCLink` is wrapper-cached `lastStatistics` (which stops
+        // updating when `RTCLink.close()` cancels its stats timer); independent post-revoke outbound packet
+        // quiescence is proven at the OS UDP socket layer (`nettop`) in `verify_link_checks.py` / `verify-link.sh`.
         heldLink?.deliveredPCMCallbacks = 123
         heldLink?.deliveredPCMFrames = 59_040
         heldLink?.outboundRTPPacketsSent = 89
         let postLeak = try XCTUnwrap(runner.debugPerLinkOutboundAccounting().first(where: { $0.linkID == linkID }))
         XCTAssertEqual(postLeak.pcmDeliveredCallbacks, 123, "Retained accounting must catch post-revoke PCM delivery on a leaked link")
         XCTAssertEqual(postLeak.pcmDeliveredFrames, 59_040)
-        XCTAssertEqual(postLeak.rtpPacketsSent, 89, "Retained accounting must catch post-revoke RTP transmission on a leaked link")
+        XCTAssertEqual(postLeak.rtpPacketsSent, 89, "Fake link updates retained cached counter when readable")
 
         // Release all strong references to the link so it deallocates cleanly; accounting must
         // report linkDeallocated == true while STILL preserving final non-zero counts!

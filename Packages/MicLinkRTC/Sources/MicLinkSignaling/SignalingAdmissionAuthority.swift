@@ -186,6 +186,7 @@ internal struct AdmissionAuthorityListenerHooks: Sendable {
         _ sdp: Data
     ) -> Void)?
     let onTicketCancelled: (@Sendable (_ linkID: UUID, _ ticket: UUID) -> Void)?
+    let onReplied: (@Sendable (_ linkID: UUID, _ ticket: UUID, _ result: Result<Void, SignalFailure>) -> Void)?
     let onConnectionReleased: @Sendable (_ connectionID: UUID) -> Void
     let onEvictConnection: @Sendable (_ connectionID: UUID) -> Void
     let onAuthorityStopped: (@Sendable (_ stoppedGeneration: UInt64) -> Void)?
@@ -193,12 +194,14 @@ internal struct AdmissionAuthorityListenerHooks: Sendable {
     init(
         onOffer: (@Sendable (UUID, UUID, DeviceID, UUID, UUID, LinkBoundary, Data) -> Void)? = nil,
         onTicketCancelled: (@Sendable (UUID, UUID) -> Void)? = nil,
+        onReplied: (@Sendable (UUID, UUID, Result<Void, SignalFailure>) -> Void)? = nil,
         onConnectionReleased: @escaping @Sendable (UUID) -> Void,
         onEvictConnection: @escaping @Sendable (UUID) -> Void,
         onAuthorityStopped: (@Sendable (UInt64) -> Void)? = nil
     ) {
         self.onOffer = onOffer
         self.onTicketCancelled = onTicketCancelled
+        self.onReplied = onReplied
         self.onConnectionReleased = onConnectionReleased
         self.onEvictConnection = onEvictConnection
         self.onAuthorityStopped = onAuthorityStopped
@@ -215,10 +218,237 @@ internal enum AdmissionFailureInstallOutcome: Sendable {
     case superseded(currentIdentity: TailscaleIdentity?)
 }
 
+internal enum IdentityWaitOutcome: Sendable {
+    case completed(Result<TailscaleIdentity, Error>)
+    case timedOut
+    case cancelled
+
+    var isTimedOut: Bool {
+        if case .timedOut = self { return true }
+        return false
+    }
+}
+
+/// Single deadline-owned identity query with removable subscribers and zero per-subscriber
+/// forwarding tasks. Completion, timeout, or cancellation is published directly to all currently
+/// attached subscriber continuations while cancelling the underlying provider task on timeout,
+/// explicit cancellation, or when the last reserved subscriber cancels.
+internal final class BoundedIdentityRequest: Sendable {
+    private struct State {
+        var resolvedOutcome: IdentityWaitOutcome?
+        var nextSubscriberID: UInt64 = 1
+        var reservedSubscribers: Set<UInt64> = []
+        var continuations: [UInt64: CheckedContinuation<IdentityWaitOutcome, Never>] = [:]
+        var deadlineTask: Task<Void, Never>?
+        var task: Task<Void, Never>?
+    }
+
+    let generation: UInt64
+    private let clock: any SignalingClock
+    private let deadlineMs: UInt64
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    private init(generation: UInt64, clock: any SignalingClock, deadlineMs: UInt64) {
+        self.generation = generation
+        self.clock = clock
+        self.deadlineMs = deadlineMs
+    }
+
+    static func start(
+        generation: UInt64,
+        timeoutMs: UInt64,
+        provider: any TailscaleIdentityProvider,
+        clock: any SignalingClock = ContinuousSignalingClock()
+    ) -> (request: BoundedIdentityRequest, initialSubscriberID: UInt64) {
+        let clamped = min(timeoutMs, 86_400_000)
+        let (sum, overflow) = clock.nowMs().addingReportingOverflow(clamped)
+        let deadlineMs = overflow ? UInt64.max : sum
+        let request = BoundedIdentityRequest(generation: generation, clock: clock, deadlineMs: deadlineMs)
+        let initialID = request.state.withLock { s -> UInt64 in
+            let id = s.nextSubscriberID
+            s.nextSubscriberID &+= 1
+            s.reservedSubscribers.insert(id)
+            return id
+        }
+        request.beginExecution(provider: provider)
+        return (request, initialID)
+    }
+
+    var isResolved: Bool {
+        state.withLock { $0.resolvedOutcome != nil }
+    }
+
+    var activeSubscriberCount: Int {
+        state.withLock { $0.continuations.count }
+    }
+
+    /// Atomically reserves a subscriber slot iff this request has not yet resolved.
+    func tryReserveSubscriber() -> UInt64? {
+        state.withLock { s in
+            guard s.resolvedOutcome == nil else { return nil }
+            let id = s.nextSubscriberID
+            s.nextSubscriberID &+= 1
+            s.reservedSubscribers.insert(id)
+            return id
+        }
+    }
+
+    private func beginExecution(provider: any TailscaleIdentityProvider) {
+        let clockRef = self.clock
+        let deadline = self.deadlineMs
+        let deadlineTask = Task<Void, Never> { [weak self] in
+            do {
+                try await clockRef.sleep(untilMs: deadline)
+            } catch {
+                return
+            }
+            self?.finish(.timedOut, cancelProvider: true)
+        }
+        let shouldCancelDeadline = state.withLock { s -> Bool in
+            if s.resolvedOutcome != nil { return true }
+            s.deadlineTask = deadlineTask
+            return false
+        }
+        if shouldCancelDeadline {
+            deadlineTask.cancel()
+            return
+        }
+
+        let task = Task<Void, Never> { [weak self] in
+            let result: Result<TailscaleIdentity, Error>
+            do {
+                result = .success(try await provider.currentIdentity())
+            } catch {
+                result = .failure(error)
+            }
+            self?.finish(.completed(result), cancelProvider: false)
+        }
+
+        let shouldCancelTask = state.withLock { s -> Bool in
+            if s.resolvedOutcome != nil {
+                return true
+            }
+            s.task = task
+            return false
+        }
+        if shouldCancelTask {
+            task.cancel()
+        }
+    }
+
+    /// Cancels the request: stops the deadline task, cancels the underlying provider task, and
+    /// publishes `.cancelled` directly to every currently attached subscriber.
+    func cancel() {
+        finish(.cancelled, cancelProvider: true)
+    }
+
+    /// Supersedes an in-flight request with a newer installed result: immediately cancels the stale
+    /// provider task and deadline task, and wakes all attached subscribers so they can consult the
+    /// newer installed snapshot.
+    func supersede(with result: Result<TailscaleIdentity, Error>) {
+        finish(.completed(result), cancelProvider: true)
+    }
+
+    private struct ExtractedFinish {
+        let waiters: [CheckedContinuation<IdentityWaitOutcome, Never>]
+        let deadlineTask: Task<Void, Never>?
+        let providerTask: Task<Void, Never>?
+        let outcome: IdentityWaitOutcome
+    }
+
+    private func finishLocked(
+        _ s: inout State,
+        outcome: IdentityWaitOutcome,
+        cancelProvider: Bool
+    ) -> ExtractedFinish? {
+        guard s.resolvedOutcome == nil else { return nil }
+        s.resolvedOutcome = outcome
+        let waiters = Array(s.continuations.values)
+        s.continuations.removeAll()
+        s.reservedSubscribers.removeAll()
+        let dt = s.deadlineTask
+        s.deadlineTask = nil
+        let pt = (cancelProvider || outcome.isTimedOut) ? s.task : nil
+        s.task = nil
+        return ExtractedFinish(waiters: waiters, deadlineTask: dt, providerTask: pt, outcome: outcome)
+    }
+
+    private func finish(_ outcome: IdentityWaitOutcome, cancelProvider: Bool) {
+        let effectiveOutcome: IdentityWaitOutcome
+        if case .completed = outcome, !cancelProvider, clock.nowMs() >= deadlineMs {
+            effectiveOutcome = .timedOut
+        } else {
+            effectiveOutcome = outcome
+        }
+        let extracted = state.withLock { s in
+            finishLocked(&s, outcome: effectiveOutcome, cancelProvider: cancelProvider)
+        }
+        guard let extracted else { return }
+        extracted.deadlineTask?.cancel()
+        extracted.providerTask?.cancel()
+        for cont in extracted.waiters {
+            cont.resume(returning: extracted.outcome)
+        }
+    }
+
+    /// Awaits this request's outcome directly (zero forwarding task).
+    /// Cancelling the caller's task removes ONLY `subscriberID`; if no reserved subscribers remain,
+    /// atomically transitions the request to `.cancelled` under the lock and extracts its timer,
+    /// task, and continuations so no racing new subscriber can reserve the dying request.
+    func awaitResult(subscriberID: UInt64) async -> IdentityWaitOutcome {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let (immediate, extracted): (IdentityWaitOutcome?, ExtractedFinish?) = state.withLock { s in
+                    if let outcome = s.resolvedOutcome {
+                        s.reservedSubscribers.remove(subscriberID)
+                        return (outcome, nil)
+                    }
+                    if Task.isCancelled || !s.reservedSubscribers.contains(subscriberID) {
+                        s.reservedSubscribers.remove(subscriberID)
+                        let finished = s.reservedSubscribers.isEmpty
+                            ? finishLocked(&s, outcome: .cancelled, cancelProvider: true)
+                            : nil
+                        return (.cancelled, finished)
+                    }
+                    s.continuations[subscriberID] = cont
+                    return (nil, nil)
+                }
+                if let extracted {
+                    extracted.deadlineTask?.cancel()
+                    extracted.providerTask?.cancel()
+                    for waiter in extracted.waiters {
+                        waiter.resume(returning: extracted.outcome)
+                    }
+                }
+                if let immediate {
+                    cont.resume(returning: immediate)
+                }
+            }
+        } onCancel: {
+            let (removedCont, extracted): (CheckedContinuation<IdentityWaitOutcome, Never>?, ExtractedFinish?) = self.state.withLock { s in
+                let removed = s.continuations.removeValue(forKey: subscriberID)
+                s.reservedSubscribers.remove(subscriberID)
+                let finished = (s.reservedSubscribers.isEmpty && s.resolvedOutcome == nil)
+                    ? self.finishLocked(&s, outcome: .cancelled, cancelProvider: true)
+                    : nil
+                return (removed, finished)
+            }
+            extracted?.deadlineTask?.cancel()
+            extracted?.providerTask?.cancel()
+            removedCont?.resume(returning: .cancelled)
+            if let extracted {
+                for waiter in extracted.waiters {
+                    waiter.resume(returning: extracted.outcome)
+                }
+            }
+        }
+    }
+}
+
 internal enum PeerRefreshBeginOutcome: Sendable {
     case alreadyAllowed
     case denied
-    case awaitRefresh(generation: UInt64, task: Task<Result<TailscaleIdentity, Error>, Never>)
+    case awaitRefresh(generation: UInt64, request: BoundedIdentityRequest, subscriberID: UInt64)
 }
 
 internal enum PeerRefreshCompleteOutcome: Sendable {
@@ -272,7 +502,7 @@ struct AdmissionAuthorityCore {
         let generation: UInt64
         let listenerGeneration: UInt64
         let expectedSelfAddress: String
-        let task: Task<Result<TailscaleIdentity, Error>, Never>
+        let request: BoundedIdentityRequest
     }
 
     struct OpenExchangeEntry {
@@ -360,6 +590,7 @@ struct AdmissionAuthorityCore {
         lastInstalledIdentityGeneration = generation
         currentIdentity = identity
         if let inflight = inFlightPeerRefresh, inflight.generation <= generation {
+            inflight.request.supersede(with: .success(identity))
             inFlightPeerRefresh = nil
         }
         let removed = previousPeers.subtracting(identity.peerAddresses)
@@ -376,6 +607,7 @@ struct AdmissionAuthorityCore {
         lastInstalledIdentityGeneration = generation
         currentIdentity = nil
         if let inflight = inFlightPeerRefresh, inflight.generation <= generation {
+            inflight.request.cancel()
             inFlightPeerRefresh = nil
         }
         let evicted = drainAll(ticketFailure: .cancelled)
@@ -392,6 +624,7 @@ struct AdmissionAuthorityCore {
         nextIdentityQueryGeneration &+= 1
         lastInstalledIdentityGeneration = nextIdentityQueryGeneration
         currentIdentity = nil
+        inFlightPeerRefresh?.request.cancel()
         inFlightPeerRefresh = nil
         return (true, drainAll(ticketFailure: .cancelled))
     }
@@ -442,6 +675,7 @@ struct AdmissionAuthorityCore {
         listenerGeneration = newListenerGeneration
         currentBoundTarget = nil
         isStopped = true
+        inFlightPeerRefresh?.request.cancel()
         inFlightPeerRefresh = nil
         let evicted = drainAll(ticketFailure: .cancelled)
         if invalidateIdentity {
@@ -660,6 +894,7 @@ struct AdmissionAuthorityCore {
         remoteIP: String,
         expectedSelfAddress: String,
         listenerGeneration: UInt64,
+        timeoutMs: UInt64,
         provider: any TailscaleIdentityProvider
     ) -> PeerRefreshBeginOutcome {
         guard !isStopped, self.listenerGeneration == listenerGeneration else {
@@ -675,26 +910,29 @@ struct AdmissionAuthorityCore {
 
         if let existing = inFlightPeerRefresh,
            existing.listenerGeneration == listenerGeneration,
-           existing.expectedSelfAddress == expectedSelfAddress
+           existing.expectedSelfAddress == expectedSelfAddress,
+           let subscriberID = existing.request.tryReserveSubscriber()
         {
-            return .awaitRefresh(generation: existing.generation, task: existing.task)
+            return .awaitRefresh(
+                generation: existing.generation,
+                request: existing.request,
+                subscriberID: subscriberID
+            )
         }
 
         let gen = beginIdentityQuery()
-        let task = Task<Result<TailscaleIdentity, Error>, Never> {
-            do {
-                return .success(try await provider.currentIdentity())
-            } catch {
-                return .failure(error)
-            }
-        }
+        let (request, subscriberID) = BoundedIdentityRequest.start(
+            generation: gen,
+            timeoutMs: timeoutMs,
+            provider: provider
+        )
         inFlightPeerRefresh = InFlightPeerRefresh(
             generation: gen,
             listenerGeneration: listenerGeneration,
             expectedSelfAddress: expectedSelfAddress,
-            task: task
+            request: request
         )
-        return .awaitRefresh(generation: gen, task: task)
+        return .awaitRefresh(generation: gen, request: request, subscriberID: subscriberID)
     }
 
     mutating func completePeerRefresh(
@@ -873,6 +1111,7 @@ struct AdmissionAuthorityCore {
 /// (and by `FallbackAdmissionAuthority` for non-Core test codecs).
 internal protocol SignalingAdmissionAuthority: Actor {
     var pendingTicketCount: Int { get async }
+    var inFlightPeerRefreshSubscriberCount: Int { get async }
 
     func attachListenerHooks(_ hooks: AdmissionAuthorityListenerHooks?) async
     func beginIdentityQuery(reconcileGeneration: UInt64?) async -> UInt64
@@ -898,6 +1137,7 @@ internal protocol SignalingAdmissionAuthority: Actor {
         remoteIP: String,
         expectedSelfAddress: String,
         listenerGeneration: UInt64,
+        timeoutMs: UInt64,
         provider: any TailscaleIdentityProvider
     ) async -> PeerRefreshBeginOutcome
     func completePeerRefresh(
@@ -938,7 +1178,6 @@ internal protocol SignalingAdmissionAuthority: Actor {
         frameWaitTimeoutMs: UInt64
     ) async -> AuthorityReplyCommitOutcome
 
-    func finishInFlightWrite(connectionID: UUID) async
     func cancelTicket(_ ticket: UUID) async -> (connectionID: UUID, connection: any SignalingConnection)?
     func handleTicketDisconnect(ticket: UUID, reason: SignalFailure) async
     func closeConnection(_ connectionID: UUID) async
@@ -971,6 +1210,7 @@ internal actor FallbackAdmissionAuthority: SignalingAdmissionAuthority {
     private var core = AdmissionAuthorityCore()
 
     var pendingTicketCount: Int { core.offerTickets.count }
+    var inFlightPeerRefreshSubscriberCount: Int { core.inFlightPeerRefresh?.request.activeSubscriberCount ?? 0 }
 
     func attachListenerHooks(_ hooks: AdmissionAuthorityListenerHooks?) {
         core.listenerHooks = hooks
@@ -1059,12 +1299,14 @@ internal actor FallbackAdmissionAuthority: SignalingAdmissionAuthority {
         remoteIP: String,
         expectedSelfAddress: String,
         listenerGeneration: UInt64,
+        timeoutMs: UInt64,
         provider: any TailscaleIdentityProvider
     ) -> PeerRefreshBeginOutcome {
         core.beginOrJoinPeerRefresh(
             remoteIP: remoteIP,
             expectedSelfAddress: expectedSelfAddress,
             listenerGeneration: listenerGeneration,
+            timeoutMs: timeoutMs,
             provider: provider
         )
     }
@@ -1272,39 +1514,72 @@ internal actor FallbackAdmissionAuthority: SignalingAdmissionAuthority {
             }
         }
 
+        let releaseHook = core.listenerHooks?.onConnectionReleased
+        let repliedHook = core.listenerHooks?.onReplied
+        let conn = held.connection
+        let connID = held.exchangeID
+        let linkID = held.linkID
+        let ticket = held.ticket
+        let capturedCommitFailure = finalCommitFailure
+
         if let frame = finalFrame {
             let waiter = EnqueuedWriteWaiter()
+            let completionState = OSAllocatedUnfairLock(initialState: (done: false, returnedFromEnqueue: false))
             core.registerInFlightWrite(
                 AdmissionAuthorityCore.InFlightWriteEntry(
-                    connectionID: held.exchangeID,
+                    connectionID: connID,
                     remoteAddress: held.boundary.remoteAddress,
                     revision: held.revision,
                     listenerGeneration: held.listenerGeneration,
-                    connection: held.connection
+                    connection: conn
                 )
             )
-            held.connection.enqueueWriteFrame(frame, isFinal: true, timeoutMs: frameWaitTimeoutMs) { res in
-                waiter.resolve(res)
+            conn.enqueueWriteFrame(frame, isFinal: true, timeoutMs: frameWaitTimeoutMs) { [weak self] writeResult in
+                let (shouldComplete, isAsync): (Bool, Bool) = completionState.withLock { s in
+                    guard !s.done else { return (false, false) }
+                    s.done = true
+                    return (true, s.returnedFromEnqueue)
+                }
+                guard shouldComplete else { return }
+                conn.close()
+                releaseHook?(connID)
+                let finalResult: Result<Void, SignalFailure> = capturedCommitFailure.map { .failure($0) } ?? writeResult
+                repliedHook?(linkID, ticket, finalResult)
+                waiter.resolve(finalResult)
+                if isAsync, let self {
+                    Task { await self.finishInFlightWrite(connectionID: connID) }
+                }
+            }
+            let completedSynchronously = completionState.withLock { s -> Bool in
+                s.returnedFromEnqueue = true
+                return s.done
+            }
+            if completedSynchronously {
+                _ = core.finishInFlightWrite(connectionID: connID)
             }
             return .enqueued(
-                linkID: held.linkID,
-                connectionID: held.exchangeID,
-                connection: held.connection,
+                linkID: linkID,
+                connectionID: connID,
+                connection: conn,
                 writeWaiter: waiter,
                 commitFailure: finalCommitFailure
             )
         }
 
+        conn.close()
+        releaseHook?(connID)
+        let finalResult: Result<Void, SignalFailure> = finalCommitFailure.map { .failure($0) } ?? .success(())
+        repliedHook?(linkID, ticket, finalResult)
         return .enqueued(
-            linkID: held.linkID,
-            connectionID: held.exchangeID,
-            connection: held.connection,
+            linkID: linkID,
+            connectionID: connID,
+            connection: conn,
             writeWaiter: nil,
             commitFailure: finalCommitFailure
         )
     }
 
-    func finishInFlightWrite(connectionID: UUID) async {
+    private func finishInFlightWrite(connectionID: UUID) {
         _ = core.finishInFlightWrite(connectionID: connectionID)
     }
 

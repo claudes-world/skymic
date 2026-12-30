@@ -76,6 +76,7 @@ struct MicLinkMacApp: App {
                 )
             )
             .onChange(of: composer.pairingWindowDismissToken) { _, _ in
+                guard composer.shouldDismissPairingWindowOnTokenChange else { return }
                 dismissWindow(id: Self.pairingWindowID)
             }
             .onDisappear {
@@ -166,9 +167,10 @@ private struct PairingWindowCloseObserver: NSViewRepresentable {
                 forName: NSWindow.willCloseNotification,
                 object: window,
                 queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.onWindowClose()
+            ) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let self, let window, window === self.observedWindow else { return }
+                    self.onWindowClose()
                 }
             }
         }

@@ -936,7 +936,7 @@ public struct iPadSenderModel: Equatable, Sendable {
                 return "Pair with your Mac over Tailscale to send your microphone."
             }
             if pairedMac?.pendingMacConfirmation == true {
-                return "Tap Start within 10 minutes to finish confirming with \(macName)."
+                return "Keep the app open on \(macName) and tap Start within 10 minutes to finish pairing."
             }
             if muted {
                 return "Ready to send to \(macName). Microphone will start muted."
@@ -1018,8 +1018,8 @@ public struct iPadSenderModel: Equatable, Sendable {
             }
             if let mac = pairedMac, mac.pendingMacConfirmation {
                 return GuidanceBanner(
-                    title: "Not Yet Confirmed by \(mac.name)",
-                    message: "This device saved the pairing, but could not check the Mac's final confirmation. Tap Start within 10 minutes to finish confirming, or pair again.",
+                    title: "Finish Pairing with \(mac.name)",
+                    message: "Your Mac may not have confirmed this pairing yet. Keep the app open on your Mac and tap Start within 10 minutes to finish pairing. If it does not connect, open Pair Device on your Mac for a new code.",
                     tone: .caution,
                     symbolName: "clock.badge.questionmark",
                     action: .pairAgain

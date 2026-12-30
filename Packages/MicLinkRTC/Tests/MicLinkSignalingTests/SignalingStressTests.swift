@@ -14,6 +14,7 @@ final class SignalingStressTests: XCTestCase {
     private static let totalInterleavings = 20_000
     private static let shardCount = 4
     private static let baseSeed: UInt64 = 0x516A_1106_2026_0001
+    private static let defaultWatchdogSeconds: Double = 10.0
 
     private static let serverIP = "100.64.0.1"
     private static let peerIPs = ["100.64.0.20", "100.64.0.21", "100.64.0.22"]
@@ -27,51 +28,524 @@ final class SignalingStressTests: XCTestCase {
         DeviceID(bytes: Array(0x60...0x6F))!,
     ]
 
-    func testTwentyThousandRandomInterleavingsHoldAllSignalingInvariants() async throws {
-        let perShard = Self.totalInterleavings / Self.shardCount
-        precondition(perShard * Self.shardCount == Self.totalInterleavings)
+    private struct StressRunConfiguration: Sendable {
+        let baseSeed: UInt64
+        let totalCount: Int
+        let startIndex: Int
+        let shardCount: Int
+        let watchdogSeconds: Double
+        let varyTaskPriorities: Bool
 
+        static func fromEnvironment() -> StressRunConfiguration {
+            let env = ProcessInfo.processInfo.environment
+            let seed: UInt64
+            if let raw = env["MICLINK_STRESS_SEED"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !raw.isEmpty
+            {
+                if raw.lowercased() == "random" {
+                    seed = UInt64.random(in: 1...UInt64.max)
+                } else if raw.lowercased().hasPrefix("0x"),
+                          let parsed = UInt64(raw.dropFirst(2), radix: 16)
+                {
+                    seed = parsed
+                } else if let parsed = UInt64(raw) {
+                    seed = parsed
+                } else {
+                    seed = SignalingStressTests.baseSeed
+                }
+            } else {
+                seed = SignalingStressTests.baseSeed
+            }
+
+            let count = max(1, Int(env["MICLINK_STRESS_COUNT"] ?? "") ?? SignalingStressTests.totalInterleavings)
+            let startIdx = max(0, Int(env["MICLINK_STRESS_START_INDEX"] ?? "") ?? 0)
+            let shards = max(1, min(count, Int(env["MICLINK_STRESS_SHARDS"] ?? "") ?? SignalingStressTests.shardCount))
+            let watchdog = max(0.1, Double(env["MICLINK_STRESS_WATCHDOG_SECONDS"] ?? "") ?? SignalingStressTests.defaultWatchdogSeconds)
+            let varyPriority: Bool
+            if let raw = env["MICLINK_STRESS_VARY_PRIORITY"]?.lowercased() {
+                varyPriority = (raw == "1" || raw == "true" || raw == "yes")
+            } else {
+                varyPriority = false
+            }
+            return StressRunConfiguration(
+                baseSeed: seed,
+                totalCount: count,
+                startIndex: startIdx,
+                shardCount: shards,
+                watchdogSeconds: watchdog,
+                varyTaskPriorities: varyPriority
+            )
+        }
+
+        var seedHex: String {
+            String(format: "0x%016llx", baseSeed)
+        }
+
+        func priority(for shard: Int) -> TaskPriority? {
+            guard varyTaskPriorities else { return nil }
+            let table: [TaskPriority] = [.high, .medium, .low, .utility]
+            return table[shard % table.count]
+        }
+
+        func innerPriority(for step: Int) -> TaskPriority? {
+            guard varyTaskPriorities else { return nil }
+            let table: [TaskPriority] = [.utility, .high, .low, .medium]
+            return table[step % table.count]
+        }
+    }
+
+    func testTwentyThousandRandomInterleavingsHoldAllSignalingInvariants() async throws {
+        let config = StressRunConfiguration.fromEnvironment()
+        let runStartNs = DispatchTime.now().uptimeNanoseconds
+        print(
+            "STRESS_SIGNALING_START seed=\(config.seedHex) count=\(config.totalCount) "
+                + "startIndex=\(config.startIndex) shards=\(config.shardCount) "
+                + "watchdogSec=\(String(format: "%.2f", config.watchdogSeconds)) "
+                + "varyPriority=\(config.varyTaskPriorities)"
+        )
+        fflush(stdout)
+
+        let coordinator = StressWatchdogCoordinator(
+            baseSeed: config.baseSeed,
+            shardCount: config.shardCount,
+            watchdogTimeoutNs: UInt64(config.watchdogSeconds * 1_000_000_000.0)
+        )
         let failures = OSAllocatedUnfairLock(initialState: [String]())
         let completedCount = OSAllocatedUnfairLock(initialState: 0)
+        let scenarioCounts = OSAllocatedUnfairLock(initialState: [Int](repeating: 0, count: 9))
 
-        await withTaskGroup(of: Void.self) { group in
-            for shard in 0..<Self.shardCount {
-                let startIdx = shard * perShard
-                let endIdx = startIdx + perShard
-                group.addTask {
-                    for iter in startIdx..<endIdx {
-                        if !failures.withLock({ $0.isEmpty }) {
+        let basePerShard = config.totalCount / config.shardCount
+        let remainder = config.totalCount % config.shardCount
+
+        var nextStart = config.startIndex
+        var mutableShardRanges: [(shard: Int, range: Range<Int>)] = []
+        for shard in 0..<config.shardCount {
+            let shardLen = basePerShard + (shard < remainder ? 1 : 0)
+            mutableShardRanges.append((shard, nextStart..<(nextStart + shardLen)))
+            nextStart += shardLen
+        }
+        let shardRanges = mutableShardRanges
+
+        let outcome = await coordinator.run { coord in
+            for entry in shardRanges {
+                let shard = entry.shard
+                let range = entry.range
+                let priority = config.priority(for: shard)
+                let task = Task(priority: priority) {
+                    defer { coord.markShardFinished(shard) }
+                    for iter in range {
+                        if coord.shouldStop || !failures.withLock({ $0.isEmpty }) {
                             return
                         }
-                        if let failure = await Self.runSingleInterleaving(index: iter) {
+                        let seqSeed = config.baseSeed ^ (UInt64(iter) &* 0x9E37_79B9_7F4A_7C15)
+                        let diag = StressSequenceDiagnostics(
+                            shard: shard,
+                            baseSeed: config.baseSeed,
+                            sequenceIndex: iter,
+                            sequenceSeed: seqSeed
+                        )
+                        coord.beginSequence(shard: shard, diagnostics: diag)
+                        let outcome = await Self.runSingleInterleaving(
+                            index: iter,
+                            baseSeed: config.baseSeed,
+                            config: config,
+                            diag: diag
+                        )
+                        if let failure = outcome.failure {
+                            if coord.shouldStop || Task.isCancelled {
+                                return
+                            }
+                            let report = "Interleaving #\(iter) (seed=\(config.seedHex), seqSeed=\(String(format: "0x%016llx", seqSeed))) failed: \(failure)\n\(diag.dump(nowNs: DispatchTime.now().uptimeNanoseconds))"
                             failures.withLock { list in
                                 if list.count < 5 {
-                                    list.append("Interleaving #\(iter) failed: \(failure)")
+                                    list.append(report)
                                 }
                             }
+                            coord.signalFailure(report)
                             return
+                        }
+                        if let exercised = outcome.exercisedScenario, exercised >= 0 && exercised < 9 {
+                            scenarioCounts.withLock { $0[exercised] += 1 }
                         }
                         completedCount.withLock { $0 += 1 }
                     }
                 }
+                coord.registerShardTask(shard: shard, task: task)
             }
+        }
+
+        let elapsedSec = Double(DispatchTime.now().uptimeNanoseconds - runStartNs) / 1_000_000_000.0
+        let totalDone = completedCount.withLock { $0 }
+
+        let counts = scenarioCounts.withLock { $0 }
+        let totalExercised = counts.reduce(0, +)
+        let scenarioSummary = (0..<counts.count).map { "s\($0)=\(counts[$0])" }.joined(separator: " ")
+
+        switch outcome {
+        case .watchdogTimeout(let report):
+            print("STRESS_SIGNALING_WATCHDOG_TIMEOUT seed=\(config.seedHex) completed=\(totalDone)/\(config.totalCount) exercised=\(totalExercised) \(scenarioSummary) elapsed=\(String(format: "%.2f", elapsedSec))s\n\(report)")
+            fflush(stdout)
+            XCTFail("Watchdog timeout (\(String(format: "%.1f", config.watchdogSeconds))s no progress) on seed=\(config.seedHex):\n\(report)")
+            return
+        case .failed, .completed:
+            break
         }
 
         let recordedFailures = failures.withLock { $0 }
         if !recordedFailures.isEmpty {
+            print("STRESS_SIGNALING_FAILED seed=\(config.seedHex) completed=\(totalDone)/\(config.totalCount) exercised=\(totalExercised) \(scenarioSummary) elapsed=\(String(format: "%.2f", elapsedSec))s")
+            fflush(stdout)
             XCTFail(recordedFailures.joined(separator: "\n"))
+            return
         }
-        let totalDone = completedCount.withLock { $0 }
-        XCTAssertEqual(totalDone, Self.totalInterleavings, "Expected all \(Self.totalInterleavings) interleavings to complete")
+        print("STRESS_SIGNALING_SCENARIOS seed=\(config.seedHex) exercised=\(totalExercised)/\(config.totalCount) \(scenarioSummary)")
+        print("STRESS_SIGNALING_DONE seed=\(config.seedHex) completed=\(totalDone)/\(config.totalCount) elapsed=\(String(format: "%.2f", elapsedSec))s")
+        fflush(stdout)
+        XCTAssertEqual(totalDone, config.totalCount, "Expected all \(config.totalCount) interleavings to complete (seed=\(config.seedHex))")
+        XCTAssertEqual(totalExercised, config.totalCount, "Every interleaving must genuinely exercise its selected scenario (seed=\(config.seedHex))")
+        if config.totalCount >= 90 {
+            for s in 0..<counts.count {
+                XCTAssertGreaterThan(counts[s], 0, "Scenario s\(s) was never exercised across \(config.totalCount) interleavings (seed=\(config.seedHex))")
+            }
+        }
+    }
+
+    /// regression: verifies the explicit stress driver outcomes distinguish a read timeout
+    /// (missing response) from an explicit wire rejection (`RejectPlain`/`PairReject`) or clean peer close.
+    func testStressDriverDistinguishesTimeoutFromExpectedRejection() async {
+        let tracker = StressDescriptorTracker()
+        let clock = StressSignalingClock(startMs: 1_000)
+        let key = Self.makeDeterministicKey(seed: 0x1234)
+        let record = PeerRecord(id: Self.deviceIDs[0], revision: UUID(), name: "iPad", key: key, endpoint: nil)!
+
+        // 1. Silent server (never replies to Hello) -> must report .timedOut(step: "readChallenge").
+        do {
+            let pair = Self.makeStressPair(tracker: tracker, peerIP: Self.peerIPs[0])
+            let silentTransport = StressTransportListener(port: Self.basePort, tracker: tracker, startGate: nil)
+            _ = await silentTransport.start(onNewConnection: { _ in }, onRuntimeFailure: { _ in })
+            defer {
+                pair.client.close()
+                pair.server.close()
+            }
+            let outcome = await Self.driveClientSessionToOffer(
+                pair: pair,
+                transport: silentTransport,
+                record: record,
+                clock: clock,
+                seed: 1,
+                ioTimeoutMs: 80
+            )
+            if case .timedOut(let step) = outcome {
+                XCTAssertEqual(step, "readChallenge")
+            } else {
+                XCTFail("Expected .timedOut(readChallenge) when server never replies, got \(outcome)")
+            }
+            await silentTransport.stop()
+        }
+
+        // 2. Explicit RejectPlain on Hello -> must report .expectedRejectedBeforeOffer, NOT .timedOut.
+        do {
+            let pair = Self.makeStressPair(tracker: tracker, peerIP: Self.peerIPs[0])
+            let rejectTransport = StressTransportListener(port: Self.basePort, tracker: tracker, startGate: nil)
+            _ = await rejectTransport.start(
+                onNewConnection: { conn in
+                    Task {
+                        _ = await conn.readFrame(timeoutMs: 10_000)
+                        _ = await conn.writeFrame(WireFrame(type: .rejectPlain, body: Data([1])), isFinal: true, timeoutMs: 10_000)
+                        conn.close()
+                    }
+                },
+                onRuntimeFailure: { _ in }
+            )
+            defer {
+                pair.client.close()
+                pair.server.close()
+            }
+            let outcome = await Self.driveClientSessionToOffer(
+                pair: pair,
+                transport: rejectTransport,
+                record: record,
+                clock: clock,
+                seed: 2,
+                ioTimeoutMs: 500
+            )
+            if case .expectedRejectedBeforeOffer(let reason) = outcome {
+                XCTAssertEqual(reason, 1)
+            } else {
+                XCTFail("Expected .expectedRejectedBeforeOffer(1), got \(outcome)")
+            }
+            await rejectTransport.stop()
+        }
+
+        // 3. Silent server on PairInit -> must report .timedOut(step: "readPairResp").
+        do {
+            var rng = SplitMix64(seed: 0x5678)
+            let code = Self.makeDeterministicPairingCode(&rng)
+            let pair = Self.makeStressPair(tracker: tracker, peerIP: Self.peerIPs[0])
+            let silentTransport = StressTransportListener(port: Self.basePort, tracker: tracker, startGate: nil)
+            _ = await silentTransport.start(onNewConnection: { _ in }, onRuntimeFailure: { _ in })
+            defer {
+                pair.client.close()
+                pair.server.close()
+            }
+            let outcome = await Self.driveClientPairingReturningOutcome(
+                pair: pair,
+                transport: silentTransport,
+                deviceID: Self.deviceIDs[0],
+                code: code,
+                port: Self.basePort,
+                clock: clock,
+                ioTimeoutMs: 80
+            )
+            if case .timedOut(let step) = outcome {
+                XCTAssertEqual(step, "readPairResp")
+            } else {
+                XCTFail("Expected .timedOut(readPairResp) when pairing server never replies, got \(outcome)")
+            }
+            await silentTransport.stop()
+        }
+
+        // 4. Explicit PairReject on PairInit -> must report .expectedRejected, NOT .timedOut.
+        do {
+            var rng = SplitMix64(seed: 0x9ABC)
+            let code = Self.makeDeterministicPairingCode(&rng)
+            let pair = Self.makeStressPair(tracker: tracker, peerIP: Self.peerIPs[0])
+            let rejectTransport = StressTransportListener(port: Self.basePort, tracker: tracker, startGate: nil)
+            _ = await rejectTransport.start(
+                onNewConnection: { conn in
+                    Task {
+                        _ = await conn.readFrame(timeoutMs: 10_000)
+                        _ = await conn.writeFrame(WireFrame(type: .pairReject, body: Data([2])), isFinal: true, timeoutMs: 10_000)
+                        conn.close()
+                    }
+                },
+                onRuntimeFailure: { _ in }
+            )
+            defer {
+                pair.client.close()
+                pair.server.close()
+            }
+            let outcome = await Self.driveClientPairingReturningOutcome(
+                pair: pair,
+                transport: rejectTransport,
+                deviceID: Self.deviceIDs[0],
+                code: code,
+                port: Self.basePort,
+                clock: clock,
+                ioTimeoutMs: 500
+            )
+            if case .expectedRejected(let step, let reason) = outcome {
+                XCTAssertEqual(step, "readPairResp")
+                XCTAssertEqual(reason, 2)
+            } else {
+                XCTFail("Expected .expectedRejected(readPairResp, 2), got \(outcome)")
+            }
+            await rejectTransport.stop()
+        }
+    }
+
+    /// regression: verifies `VirtualSignalingClock.settle` and `.run` return `false`
+    /// explicitly when the readiness barrier expires instead of advancing virtual time through an
+    /// unresolved transition to future timers.
+    func testVirtualClockFailsExplicitlyWithoutAdvancingWhenReadinessNeverResolves() async {
+        let clock = VirtualSignalingClock(startMs: 0)
+        let fired = LockedBox(false)
+        clock.schedule(at: 500) {
+            fired.withLock { $0 = true }
+        }
+
+        let start = ContinuousClock.now
+        let settled = await clock.run(
+            until: 3_000,
+            readyToAdvance: { false },
+            wallTimeoutMs: 120,
+            stopWhen: { false }
+        )
+        let elapsed = ContinuousClock.now - start
+
+        XCTAssertFalse(settled, "VirtualSignalingClock.run must return false when readiness barrier expires")
+        XCTAssertEqual(clock.nowMs(), 0, "Virtual time must NOT advance through an unresolved readiness transition")
+        XCTAssertFalse(fired.value, "Future timer at 500ms must NOT fire when settlement failed at 0ms")
+        let ci = ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
+        XCTAssertLessThan(elapsed, ci ? .seconds(5) : .seconds(1), "Settlement expiry should fail promptly at wallTimeoutMs (elapsed: \(elapsed))")
+    }
+
+    /// regression: a shard that never reaches `beginSequence` must still have a
+    /// monitored pre-launch deadline and trigger a clear watchdog timeout.
+    func testWatchdogFiresPromptlyWhenShardNeverStarts() async {
+        let coordinator = StressWatchdogCoordinator(
+            baseSeed: 0xABCD_0001,
+            shardCount: 2,
+            watchdogTimeoutNs: 250_000_000
+        )
+
+        let start = ContinuousClock.now
+        let outcome = await coordinator.run { coord in
+            // Shard 1 starts and finishes normally; shard 0 never calls beginSequence.
+            let t1 = Task {
+                let diag = StressSequenceDiagnostics(
+                    shard: 1,
+                    baseSeed: 0xABCD_0001,
+                    sequenceIndex: 0,
+                    sequenceSeed: 1
+                )
+                coord.beginSequence(shard: 1, diagnostics: diag)
+                coord.markShardFinished(1)
+            }
+            coord.registerShardTask(shard: 1, task: t1)
+        }
+        let elapsed = ContinuousClock.now - start
+
+        let ci = ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
+        XCTAssertLessThan(elapsed, ci ? .seconds(6) : .seconds(2), "Watchdog must fire promptly for unstarted shard (elapsed: \(elapsed))")
+        switch outcome {
+        case .watchdogTimeout(let report):
+            XCTAssertTrue(report.contains("shard=0"), "Report must identify stalled unstarted shard 0:\n\(report)")
+            XCTAssertTrue(report.contains("NOT_STARTED"), "Report must flag shard 0 as NOT_STARTED:\n\(report)")
+        default:
+            XCTFail("Expected .watchdogTimeout for unstarted shard, got \(outcome)")
+        }
+    }
+
+    /// regression: deliberately holding fake locks AND blocking a worker's task
+    /// cancellation handler must NEVER hang the watchdog. The watchdog resolves timeout from
+    /// independently maintained progress data, uses non-blocking lock attempts (`<LOCK_HELD>`),
+    /// resumes XCTest first, and cancels workers separately.
+    func testWatchdogFiresPromptlyWithHeldFakeLockAndBlockedCancelHandler() async {
+        let tracker = StressDescriptorTracker()
+        let gate = StressGate()
+        let pair = Self.makeStressPair(tracker: tracker, peerIP: Self.peerIPs[0])
+        let vClock = VirtualSignalingClock(startMs: 0)
+        let locksAcquiredExp = expectation(description: "background thread acquired fake locks")
+        let holderDoneExp = expectation(description: "background thread released fake locks")
+        let releaseLocks = DispatchSemaphore(value: 0)
+        let cancelRelease = DispatchSemaphore(value: 0)
+        defer {
+            releaseLocks.signal()
+            releaseLocks.signal()
+            cancelRelease.signal()
+        }
+
+        // Deliberately hold fake locks across the watchdog deadline on a background thread.
+        DispatchQueue.global(qos: .userInitiated).async {
+            gate.withLockHeldForTesting {
+                pair.server.withLockHeldForTesting {
+                    vClock.withLockHeldForTesting {
+                        locksAcquiredExp.fulfill()
+                        _ = releaseLocks.wait(timeout: .now() + 15)
+                    }
+                }
+            }
+            holderDoneExp.fulfill()
+        }
+        await fulfillment(of: [locksAcquiredExp], timeout: 10.0)
+
+        let coordinator = StressWatchdogCoordinator(
+            baseSeed: 0xBEEF_0002,
+            shardCount: 1,
+            watchdogTimeoutNs: 250_000_000
+        )
+
+        let start = ContinuousClock.now
+        let outcome = await coordinator.run { coord in
+            let task = Task {
+                let diag = StressSequenceDiagnostics(
+                    shard: 0,
+                    baseSeed: 0xBEEF_0002,
+                    sequenceIndex: 7,
+                    sequenceSeed: 0x7777
+                )
+                diag.setScenario(3)
+                diag.recordStep("held-lock-stall")
+                diag.addProvider("gate") { gate.debugState() }
+                diag.addProvider("pair") { pair.debugState() }
+                diag.addProvider("vClock") { vClock.debugWaitSnapshot() }
+                coord.beginSequence(shard: 0, diagnostics: diag)
+
+                // Stall inside a wait whose cancellation handler ALSO blocks on a semaphore!
+                await diag.withWait("blockedWait", detail: { gate.debugState() }) {
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                            DispatchQueue.global(qos: .utility).async {
+                                _ = releaseLocks.wait(timeout: .now() + 15)
+                                cont.resume()
+                            }
+                        }
+                    } onCancel: {
+                        // Deliberately block inside the cancellation handler until test teardown.
+                        _ = cancelRelease.wait(timeout: .now() + 15)
+                    }
+                }
+                coord.markShardFinished(0)
+            }
+            coord.registerShardTask(shard: 0, task: task)
+        }
+        let elapsed = ContinuousClock.now - start
+
+        // Release locks and blocked cancellation handler now that watchdog has already resolved.
+        releaseLocks.signal()
+        releaseLocks.signal()
+        cancelRelease.signal()
+        await fulfillment(of: [holderDoneExp], timeout: 10.0)
+        pair.client.close()
+        pair.server.close()
+
+        let ci = ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
+        XCTAssertLessThan(elapsed, ci ? .seconds(6) : .seconds(2), "Watchdog must not block on held fake locks or blocked cancellation handler (elapsed: \(elapsed))")
+        switch outcome {
+        case .watchdogTimeout(let report):
+            XCTAssertTrue(report.contains("held-lock-stall"), "Report must include independent step trace:\n\(report)")
+            XCTAssertTrue(report.contains("blockedWait"), "Report must include outstanding wait label:\n\(report)")
+            XCTAssertTrue(report.contains("<LOCK_HELD>"), "Report must record non-blocking <LOCK_HELD> snapshots:\n\(report)")
+        default:
+            XCTFail("Expected .watchdogTimeout when fake locks are held, got \(outcome)")
+        }
     }
 
     // MARK: - Single Deterministic Interleaving
 
-    private static func runSingleInterleaving(index: Int) async -> String? {
+    private struct InterleavingOutcome: Sendable {
+        let exercisedScenario: Int?
+        let failure: String?
+
+        static func passed(scenario: Int) -> InterleavingOutcome {
+            InterleavingOutcome(exercisedScenario: scenario, failure: nil)
+        }
+
+        static func failed(_ message: String) -> InterleavingOutcome {
+            InterleavingOutcome(exercisedScenario: nil, failure: message)
+        }
+    }
+
+    private enum StressOfferDriverOutcome: Equatable, Sendable {
+        case offerSent
+        case expectedRejectedBeforeOffer(reason: UInt8?)
+        case closedBeforeOffer(step: String)
+        case timedOut(step: String)
+        case protocolFailure(step: String, detail: String)
+    }
+
+    private enum StressPairingDriverOutcome: Sendable {
+        case completed(PeerRecord)
+        case expectedRejected(step: String, reason: UInt8?)
+        case closedByPeer(step: String)
+        case timedOut(step: String)
+        case protocolFailure(step: String, detail: String)
+    }
+
+    private static func runSingleInterleaving(
+        index: Int,
+        baseSeed: UInt64,
+        config: StressRunConfiguration,
+        diag: StressSequenceDiagnostics
+    ) async -> InterleavingOutcome {
         var rng = SplitMix64(seed: baseSeed ^ (UInt64(index) &* 0x9E37_79B9_7F4A_7C15))
         let clock = StressSignalingClock(startMs: 1_000)
         let tracker = StressDescriptorTracker()
         let ledger = StressTicketLedger()
+        diag.addProvider("tracker") {
+            tracker.debugSummaryNonBlocking()
+        }
 
         let initialKey = makeDeterministicKey(seed: rng.next())
         let initialRev = makeDeterministicUUID(&rng)
@@ -199,9 +673,13 @@ final class SignalingStressTests: XCTestCase {
         var opTrace: [String] = []
 
         // Start listening initially in ~85% of interleavings (remaining ~15% start from stopped!).
+        diag.addProvider("transports") { listenerFactory.debugSummary() }
         if rng.next() % 100 < 85 {
             opTrace.append("init-listen(\(currentPort))")
-            _ = await listener.reconcile(token: nextToken, port: currentPort)
+            diag.recordStep("init-listen(\(currentPort))")
+            _ = await diag.withWait("init.reconcile") {
+                await listener.reconcile(token: nextToken, port: currentPort)
+            }
             nextToken &+= 1
         }
 
@@ -212,207 +690,349 @@ final class SignalingStressTests: XCTestCase {
         // by executor.stop() or runtime failure while transport.start() is suspended, and mixed runs.
         let scenario = Int(rng.next() % 9)
         opTrace.append("scenario(\(scenario))")
+        diag.setScenario(scenario)
+        diag.recordStep("scenario(\(scenario))")
+
+        var exercisedScenario: Int?
 
         switch scenario {
         case 0:
             // Race: Offer accepted with suspension right BEFORE or AFTER acceptOfferOnAuthority
             // interleaved with disconnect / eviction / revocation / replacement / closeConnection / rebind / stop!
-            if await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
-               let activeRec = activePeerRecord(from: serverStore, known: knownRecords),
-               let peerIP = allowedPeers.first,
-               let transport = listenerFactory.latestActiveListener()
-            {
-                let pauseAfter = (rng.next() & 1) == 0
-                let gate = StressGate()
-                if pauseAfter {
-                    stressCodec.armAfterAcceptOfferGate(gate)
-                } else {
-                    stressCodec.armBeforeFrameGate(frameType: FrameType.offer.rawValue, gate: gate)
-                }
-
-                let pair = makeStressPair(tracker: tracker, peerIP: peerIP, holdServerFinalWrite: (rng.next() & 1) == 0)
-                activeConnections.append(pair)
-                let offerSeed = rng.next()
-                let offerTask = Task {
-                    await driveClientSessionToOffer(
-                        pair: pair,
-                        transport: transport,
-                        record: activeRec,
-                        clock: clock,
-                        seed: offerSeed
+            guard await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
+                  let peerIP = allowedPeers.first,
+                  let transport = listenerFactory.latestActiveListener()
+            else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 0 setup failed: listener did not become active")
+            }
+            var activeRec = activePeerRecord(from: serverStore, known: knownRecords)
+            if activeRec == nil {
+                let seedRec = makeFreshRecord(&rng)
+                guard let seededRev = try? await executor.replaceCredential(id: seedRec.id, name: seedRec.name, key: seedRec.key) else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
                     )
+                    return .failed("Scenario 0 setup failed: could not seed active credential")
                 }
-                backgroundTasks.append(offerTask)
+                if !seenRevisions.insert(seededRev).inserted {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Revision reuse violated when seeding scenario 0: \(seededRev)")
+                }
+                let rec = PeerRecord(id: seedRec.id, revision: seededRev, name: seedRec.name, key: seedRec.key, endpoint: nil)!
+                knownRecords[seededRev] = rec
+                activeRec = rec
+            }
+            guard let activeRec else {
+                return .failed("Scenario 0 setup failed: missing active credential")
+            }
 
-                // Wait until the Offer hits our exact controlled suspension gate (or connection ended early).
-                let hitGate = await gate.waitUntilEntered(orDone: { pair.server.isClosedSnapshot })
-                if hitGate {
-                    // Run 1..2 competing disruptive operations DURING the suspension window!
-                    let disruptor = Int(rng.next() % 7)
-                    switch disruptor {
-                    case 0:
-                        // Client disconnect during offer window
-                        pair.client.close()
-                    case 1:
-                        // Peer eviction during offer window
-                        await executor.evictPeer(peerIP)
-                        allowedPeers.remove(peerIP)
-                        await idProvider.setDefault(.success(TailscaleIdentity(selfAddress: serverIP, peerAddresses: allowedPeers)!))
-                    case 2:
-                        // Revoke active credential during offer window
-                        _ = try? await executor.revokeDevice(revision: activeRec.revision)
-                    case 3:
-                        // Replace active credential during offer window
-                        let fresh = makeFreshRecord(&rng)
-                        if let freshRev = try? await executor.replaceCredential(id: fresh.id, name: fresh.name, key: fresh.key) {
-                            if !seenRevisions.insert(freshRev).inserted {
-                                await cleanupAfterInterleaving(
-                                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
-                                    idProvider: idProvider, listenerFactory: listenerFactory,
-                                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
-                                )
-                                return "Revision reuse violated in scenario 0: \(freshRev)"
-                            }
-                            knownRecords[freshRev] = PeerRecord(id: fresh.id, revision: freshRev, name: fresh.name, key: fresh.key, endpoint: nil)!
-                        }
-                    case 4:
-                        // Scoped closeConnection during offer window
-                        await listener.closeConnection(pair.server.connectionID)
-                    case 5:
-                        // Listener rebind during offer window
-                        currentPort = (currentPort == basePort) ? (basePort + 1) : basePort
-                        _ = await listener.reconcile(token: nextToken, port: currentPort)
-                        nextToken &+= 1
-                    default:
-                        // Listener stop during offer window
-                        await listener.stop(token: nextToken)
-                        nextToken &+= 1
-                    }
-                    gate.release()
-                } else {
-                    gate.release()
+            let pauseAfter = (rng.next() & 1) == 0
+            let gate = StressGate()
+            diag.addProvider("s0.gate") { gate.debugState() }
+            if pauseAfter {
+                stressCodec.armAfterAcceptOfferGate(gate)
+            } else {
+                stressCodec.armBeforeFrameGate(frameType: FrameType.offer.rawValue, gate: gate)
+            }
+
+            let holdFinal = (rng.next() & 1) == 0
+            let pair = makeStressPair(tracker: tracker, peerIP: peerIP, holdServerFinalWrite: holdFinal)
+            pair.server.setOnClose { gate.cancelWaitIfNeverEntered() }
+            activeConnections.append(pair)
+            diag.addProvider("s0.pair") { pair.debugState() }
+            diag.recordStep("s0:start(pauseAfter=\(pauseAfter),holdFinal=\(holdFinal))")
+            let offerSeed = rng.next()
+            let offerOutcomeBox = OSAllocatedUnfairLock(initialState: Optional<StressOfferDriverOutcome>.none)
+            let offerTask = Task(priority: config.innerPriority(for: 0)) {
+                let res = await driveClientSessionToOffer(
+                    pair: pair,
+                    transport: transport,
+                    record: activeRec,
+                    clock: clock,
+                    seed: offerSeed
+                )
+                offerOutcomeBox.withLock { $0 = res }
+                if res != .offerSent {
+                    gate.cancelWaitIfNeverEntered()
                 }
+            }
+            backgroundTasks.append(offerTask)
+
+            // Wait until the Offer hits our exact controlled suspension gate (or connection ended early).
+            let hitGate = await diag.withWait("s0.waitGate", detail: { gate.debugState() }) {
+                await gate.waitUntilEntered()
+            }
+            diag.recordStep("s0:hitGate=\(hitGate)")
+            guard hitGate else {
+                gate.release()
+                await diag.withWait("s0.awaitOfferTaskNoHit", detail: { pair.debugState() }) {
+                    await offerTask.value
+                }
+                let driverOutcome = offerOutcomeBox.withLock { $0 }
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 0 did not reach Offer gate (pauseAfter=\(pauseAfter), driverOutcome=\(String(describing: driverOutcome)), pair=\(pair.debugState()))")
+            }
+
+            // Run competing disruptive operation DURING the suspension window!
+            let disruptor = Int(rng.next() % 7)
+            switch disruptor {
+            case 0:
+                // Client disconnect during offer window
+                pair.client.close()
+            case 1:
+                // Peer eviction during offer window
+                await executor.evictPeer(peerIP)
+                allowedPeers.remove(peerIP)
+                await idProvider.setDefault(.success(TailscaleIdentity(selfAddress: serverIP, peerAddresses: allowedPeers)!))
+            case 2:
+                // Revoke active credential during offer window
+                _ = try? await executor.revokeDevice(revision: activeRec.revision)
+            case 3:
+                // Replace active credential during offer window
+                let fresh = makeFreshRecord(&rng)
+                if let freshRev = try? await executor.replaceCredential(id: fresh.id, name: fresh.name, key: fresh.key) {
+                    if !seenRevisions.insert(freshRev).inserted {
+                        gate.release()
+                        await cleanupAfterInterleaving(
+                            listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                            idProvider: idProvider, listenerFactory: listenerFactory,
+                            backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                        )
+                        return .failed("Revision reuse violated in scenario 0: \(freshRev)")
+                    }
+                    knownRecords[freshRev] = PeerRecord(id: fresh.id, revision: freshRev, name: fresh.name, key: fresh.key, endpoint: nil)!
+                }
+            case 4:
+                // Scoped closeConnection during offer window
+                await listener.closeConnection(pair.server.connectionID)
+            case 5:
+                // Listener rebind during offer window
+                currentPort = (currentPort == basePort) ? (basePort + 1) : basePort
+                _ = await listener.reconcile(token: nextToken, port: currentPort)
+                nextToken &+= 1
+            default:
+                // Listener stop during offer window
+                await listener.stop(token: nextToken)
+                nextToken &+= 1
+            }
+            gate.release()
+            await diag.withWait("s0.awaitOfferTask", detail: { pair.debugState() }) {
                 await offerTask.value
             }
+            if let driverOutcome = offerOutcomeBox.withLock({ $0 }), driverOutcome != .offerSent {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 0 driver did not complete Offer send cleanly: \(driverOutcome)")
+            }
+            exercisedScenario = 0
 
         case 1:
             // Race: Pairing exchange paused BEFORE PairConfirmI OR BEFORE PairDone, then revoked by
             // closeConnection / evictPeer / revokeDevice / replaceCredential / cancelPairingCode / stop / rebind!
             // Asserts Invariant 2: NO credential change by the revoked exchange!
-            if await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
-               let peerIP = allowedPeers.first,
-               let transport = listenerFactory.latestActiveListener()
-            {
-                let code = makeDeterministicPairingCode(&rng)
-                activePairingCode = code
-                _ = try? await executor.issuePairingCode(explicitCode: code)
-
-                let pauseAtDone = (rng.next() & 1) == 0
-                let gate = StressGate()
-                let completedSignal = StressSignal()
-                stressCodec.armBeforeFrameGate(
-                    frameType: pauseAtDone ? FrameType.pairDone.rawValue : FrameType.pairConfirmI.rawValue,
-                    gate: gate,
-                    onCompleted: completedSignal
+            guard await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
+                  let peerIP = allowedPeers.first,
+                  let transport = listenerFactory.latestActiveListener()
+            else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
                 )
+                return .failed("Scenario 1 setup failed: listener did not become active")
+            }
 
-                let pair = makeStressPair(tracker: tracker, peerIP: peerIP)
-                activeConnections.append(pair)
-                let pairPort = currentPort
-                let pairTask = Task {
-                    await driveClientPairing(
-                        pair: pair,
-                        transport: transport,
-                        deviceID: deviceIDs[0],
-                        code: code,
-                        port: pairPort,
-                        clock: clock
-                    )
+            let code = makeDeterministicPairingCode(&rng)
+            activePairingCode = code
+            guard (try? await executor.issuePairingCode(explicitCode: code)) != nil else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 1 setup failed: could not issue pairing code")
+            }
+
+            let pauseAtDone = (rng.next() & 1) == 0
+            let gate = StressGate()
+            let completedSignal = StressSignal()
+            diag.addProvider("s1.gate") { gate.debugState() }
+            diag.addProvider("s1.completedSignal") { completedSignal.debugState() }
+            stressCodec.armBeforeFrameGate(
+                frameType: pauseAtDone ? FrameType.pairDone.rawValue : FrameType.pairConfirmI.rawValue,
+                gate: gate,
+                onCompleted: completedSignal
+            )
+
+            let pair = makeStressPair(tracker: tracker, peerIP: peerIP)
+            pair.server.setOnClose { gate.cancelWaitIfNeverEntered() }
+            activeConnections.append(pair)
+            diag.addProvider("s1.pair") { pair.debugState() }
+            diag.recordStep("s1:start(pauseAtDone=\(pauseAtDone))")
+            let pairPort = currentPort
+            let pairOutcomeBox = OSAllocatedUnfairLock(initialState: Optional<StressPairingDriverOutcome>.none)
+            let pairTask = Task(priority: config.innerPriority(for: 1)) {
+                defer { gate.cancelWaitIfNeverEntered() }
+                let outcome = await driveClientPairingReturningOutcome(
+                    pair: pair,
+                    transport: transport,
+                    deviceID: deviceIDs[0],
+                    code: code,
+                    port: pairPort,
+                    clock: clock
+                )
+                pairOutcomeBox.withLock { $0 = outcome }
+            }
+            backgroundTasks.append(pairTask)
+
+            let hitGate = await diag.withWait("s1.waitGate", detail: { gate.debugState() }) {
+                await gate.waitUntilEntered()
+            }
+            diag.recordStep("s1:hitGate=\(hitGate)")
+            guard hitGate else {
+                gate.release()
+                await diag.withWait("s1.awaitPairTaskNoHit", detail: { pair.debugState() }) {
+                    await pairTask.value
                 }
-                backgroundTasks.append(pairTask)
+                let driverOutcome = pairOutcomeBox.withLock { $0 }
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 1 did not reach pairing gate (pauseAtDone=\(pauseAtDone), driverOutcome=\(String(describing: driverOutcome)), pair=\(pair.debugState()))")
+            }
 
-                let hitGate = await gate.waitUntilEntered(orDone: { pair.server.isClosedSnapshot })
-                if hitGate {
-                    // Revoke the pairing exchange using one of 6 revocation paths!
-                    let revoker = Int(rng.next() % 6)
-                    switch revoker {
-                    case 0:
-                        await listener.closeConnection(pair.server.connectionID)
-                    case 1:
-                        await executor.evictPeer(peerIP)
-                        allowedPeers.remove(peerIP)
-                        await idProvider.setDefault(.success(TailscaleIdentity(selfAddress: serverIP, peerAddresses: allowedPeers)!))
-                    case 2:
-                        if let cur = try? await executor.credentialSummary().activeRevision {
-                            _ = try? await executor.revokeDevice(revision: cur)
-                        } else {
-                            await executor.closeConnection(pair.server.connectionID)
-                        }
-                    case 3:
-                        let fresh = makeFreshRecord(&rng)
-                        if let freshRev = try? await executor.replaceCredential(id: fresh.id, name: fresh.name, key: fresh.key) {
-                            if !seenRevisions.insert(freshRev).inserted {
-                                await cleanupAfterInterleaving(
-                                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
-                                    idProvider: idProvider, listenerFactory: listenerFactory,
-                                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
-                                )
-                                return "Revision reuse violated in scenario 1: \(freshRev)"
-                            }
-                            knownRecords[freshRev] = PeerRecord(id: fresh.id, revision: freshRev, name: fresh.name, key: fresh.key, endpoint: nil)!
-                        }
-                    case 4:
-                        await listener.stop(token: nextToken)
-                        nextToken &+= 1
-                    default:
-                        currentPort = (currentPort == basePort) ? (basePort + 1) : basePort
-                        _ = await listener.reconcile(token: nextToken, port: currentPort)
-                        nextToken &+= 1
-                    }
-
-                    // Snapshot credential store & callback counter IMMEDIATELY after revocation!
-                    let snapBeforeRelease = try? serverStore.load()
-                    let epochBeforeRelease = credEventEpoch.withLock { $0 }
-
-                    // Release the revoked PairConfirmI or PairDone frame and wait until it
-                    // ACTUALLY finishes running on the credential executor before checking Invariant 2!
-                    gate.release()
-                    await completedSignal.wait()
-                    await pairTask.value
-
-                    let snapAfterRelease = try? serverStore.load()
-                    let epochAfterRelease = credEventEpoch.withLock { $0 }
-
-                    if snapBeforeRelease?.active.map(\.revision) != snapAfterRelease?.active.map(\.revision)
-                        || snapBeforeRelease?.pending?.revision != snapAfterRelease?.pending?.revision
-                        || epochBeforeRelease != epochAfterRelease
-                    {
-                        await cleanupAfterInterleaving(
-                            listener: listener,
-                            executor: executor,
-                            stressCodec: stressCodec,
-                            proxy: proxy,
-                            idProvider: idProvider,
-                            listenerFactory: listenerFactory,
-                            backgroundTasks: backgroundTasks,
-                            activeConnections: activeConnections
-                        )
-                        return "Invariant 2 violated: revoked pairing exchange (pauseAtDone=\(pauseAtDone), revoker=\(revoker)) mutated credentials!"
-                    }
+            // Revoke the pairing exchange using one of 6 revocation paths!
+            let revoker = Int(rng.next() % 6)
+            switch revoker {
+            case 0:
+                await listener.closeConnection(pair.server.connectionID)
+            case 1:
+                await executor.evictPeer(peerIP)
+                allowedPeers.remove(peerIP)
+                await idProvider.setDefault(.success(TailscaleIdentity(selfAddress: serverIP, peerAddresses: allowedPeers)!))
+            case 2:
+                if let cur = try? await executor.credentialSummary().activeRevision {
+                    _ = try? await executor.revokeDevice(revision: cur)
                 } else {
-                    gate.release()
-                    await pairTask.value
+                    await executor.closeConnection(pair.server.connectionID)
+                }
+            case 3:
+                let fresh = makeFreshRecord(&rng)
+                if let freshRev = try? await executor.replaceCredential(id: fresh.id, name: fresh.name, key: fresh.key) {
+                    if !seenRevisions.insert(freshRev).inserted {
+                        gate.release()
+                        await cleanupAfterInterleaving(
+                            listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                            idProvider: idProvider, listenerFactory: listenerFactory,
+                            backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                        )
+                        return .failed("Revision reuse violated in scenario 1: \(freshRev)")
+                    }
+                    knownRecords[freshRev] = PeerRecord(id: fresh.id, revision: freshRev, name: fresh.name, key: fresh.key, endpoint: nil)!
+                }
+            case 4:
+                await listener.stop(token: nextToken)
+                nextToken &+= 1
+            default:
+                currentPort = (currentPort == basePort) ? (basePort + 1) : basePort
+                _ = await listener.reconcile(token: nextToken, port: currentPort)
+                nextToken &+= 1
+            }
+
+            // Snapshot credential store & callback counter IMMEDIATELY after revocation!
+            let snapBeforeRelease = try? serverStore.load()
+            let epochBeforeRelease = credEventEpoch.withLock { $0 }
+
+            // Release the revoked PairConfirmI or PairDone frame and wait until it
+            // ACTUALLY finishes running on the credential executor before checking Invariant 2!
+            diag.recordStep("s1:release(revoker=\(revoker))")
+            gate.release()
+            await diag.withWait("s1.completedSignal", detail: { completedSignal.debugState() }) {
+                await completedSignal.wait()
+            }
+            await diag.withWait("s1.awaitPairTask", detail: { pair.debugState() }) {
+                await pairTask.value
+            }
+
+            if let pairOutcome = pairOutcomeBox.withLock({ $0 }) {
+                switch pairOutcome {
+                case .timedOut(let step):
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 1 pairing driver timed out at \(step) (pauseAtDone=\(pauseAtDone), revoker=\(revoker))")
+                case .protocolFailure(let step, let detail):
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 1 pairing driver protocol failure at \(step): \(detail)")
+                case .completed, .expectedRejected, .closedByPeer:
+                    break
                 }
             }
+
+            let snapAfterRelease = try? serverStore.load()
+            let epochAfterRelease = credEventEpoch.withLock { $0 }
+
+            if snapBeforeRelease?.active.map(\.revision) != snapAfterRelease?.active.map(\.revision)
+                || snapBeforeRelease?.pending?.revision != snapAfterRelease?.pending?.revision
+                || epochBeforeRelease != epochAfterRelease
+            {
+                await cleanupAfterInterleaving(
+                    listener: listener,
+                    executor: executor,
+                    stressCodec: stressCodec,
+                    proxy: proxy,
+                    idProvider: idProvider,
+                    listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks,
+                    activeConnections: activeConnections
+                )
+                return .failed("Invariant 2 violated: revoked pairing exchange (pauseAtDone=\(pauseAtDone), revoker=\(revoker)) mutated credentials!")
+            }
+            exercisedScenario = 1
 
         case 2:
             // Race: Overlapping reconciles across ALL 7 await suspension boundaries
             // (`markListenerStopped`, `activateListener`, `currentIdentity`, `transportListener.start`,
             // `installIdentityFailure`, `isListenerActive`, `installReconcileIdentity`), verifying that
             // superseded older reconciles can NEITHER tear down NOR report over a newer reconcile!
-            _ = await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers)
+            guard await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers) else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 2 setup failed: listener did not become active")
+            }
             let gate = StressGate()
             let pausePoint = Int(rng.next() % 7)
+            diag.addProvider("s2.gate") { gate.debugState() }
+            diag.recordStep("s2:start(pausePoint=\(pausePoint))")
             let oldPort: UInt16?
             switch pausePoint {
             case 0:
@@ -441,14 +1061,27 @@ final class SignalingStressTests: XCTestCase {
 
             let tok1 = nextToken
             nextToken &+= 1
-            let olderTask = Task {
+            let olderTask = Task(priority: config.innerPriority(for: 2)) {
                 _ = await listener.reconcile(token: tok1, port: oldPort)
                 gate.cancelWaitIfNeverEntered()
             }
             backgroundTasks.append(olderTask)
 
             // Wait until older reconcile hits our controlled suspension gate!
-            _ = await gate.waitUntilEntered()
+            let s2Entered = await diag.withWait("s2.waitUntilEntered", detail: { gate.debugState() }) {
+                await gate.waitUntilEntered()
+            }
+            diag.recordStep("s2:entered=\(s2Entered)")
+            guard s2Entered else {
+                gate.release()
+                await olderTask.value
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 2 did not reach reconcile gate (pausePoint=\(pausePoint))")
+            }
 
             // Restore healthy identity if pausePoint 4 failed it, then run 1..2 overlapping newer reconciles!
             allowedPeers = Set(peerIPs)
@@ -468,8 +1101,11 @@ final class SignalingStressTests: XCTestCase {
             }
 
             // Now release the older suspended reconcile/teardown/startup!
+            diag.recordStep("s2:release")
             gate.release()
-            await olderTask.value
+            await diag.withWait("s2.awaitOlderTask", detail: { gate.debugState() }) {
+                await olderTask.value
+            }
 
             if expectNewerListening {
                 let afterOverlap = await listener.currentState
@@ -479,221 +1115,356 @@ final class SignalingStressTests: XCTestCase {
                         idProvider: idProvider, listenerFactory: listenerFactory,
                         backgroundTasks: backgroundTasks, activeConnections: activeConnections
                     )
-                    return "Overlapping reconcile violation (pausePoint=\(pausePoint)): expected .listening(\(newerPort)), got \(afterOverlap)"
+                    return .failed("Overlapping reconcile violation (pausePoint=\(pausePoint)): expected .listening(\(newerPort)), got \(afterOverlap)")
                 }
             }
+            exercisedScenario = 2
 
         case 3:
-            // Race: Pending credential promotion via Offer revoked before Offer executes (Invariant 2)
-            // OR racing Answer commit / reject / cancel / replaceCredential / revokeDevice!
-            if await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
-               let peerIP = allowedPeers.first,
-               let transport = listenerFactory.latestActiveListener()
-            {
-                let code = makeDeterministicPairingCode(&rng)
-                _ = try? await executor.issuePairingCode(explicitCode: code)
-                let pairLoop = makeStressPair(tracker: tracker, peerIP: peerIP, dropClientFinalWrite: true)
-                activeConnections.append(pairLoop)
-                let pendingClientRec = await driveClientPairingReturningRecord(
-                    pair: pairLoop,
-                    transport: transport,
-                    deviceID: deviceIDs[1],
-                    code: code,
-                    port: currentPort,
-                    clock: clock
+            // Race: Pending credential promotion via Offer revoked before Offer executes (Invariant 2).
+            guard await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
+                  let peerIP = allowedPeers.first,
+                  let transport = listenerFactory.latestActiveListener()
+            else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
                 )
-                if let pendingClientRec {
-                    // Pending is now staged on server! Start a session Offer under pending, paused right before Offer!
-                    let gate = StressGate()
-                    let completedSignal = StressSignal()
-                    stressCodec.armBeforeFrameGate(
-                        frameType: FrameType.offer.rawValue,
-                        gate: gate,
-                        onCompleted: completedSignal
-                    )
-                    let sessPair = makeStressPair(tracker: tracker, peerIP: peerIP)
-                    activeConnections.append(sessPair)
-                    let sessSeed = rng.next()
-                    let sessTask = Task {
-                        await driveClientSessionToOffer(
-                            pair: sessPair,
-                            transport: transport,
-                            record: pendingClientRec,
-                            clock: clock,
-                            seed: sessSeed
-                        )
-                    }
-                    backgroundTasks.append(sessTask)
+                return .failed("Scenario 3 setup failed: listener did not become active")
+            }
 
-                    let hit = await gate.waitUntilEntered(orDone: { sessPair.server.isClosedSnapshot })
-                    if hit {
-                        // Revoke this session exchange BEFORE Offer runs!
-                        let revoker = Int(rng.next() % 3)
-                        switch revoker {
-                        case 0:
-                            await listener.closeConnection(sessPair.server.connectionID)
-                        case 1:
-                            await executor.evictPeer(peerIP)
-                            allowedPeers.remove(peerIP)
-                            await idProvider.setDefault(.success(TailscaleIdentity(selfAddress: serverIP, peerAddresses: allowedPeers)!))
-                        default:
-                            await listener.stop(token: nextToken)
-                            nextToken &+= 1
-                        }
-                        let snapBefore = try? serverStore.load()
-                        let epochBefore = credEventEpoch.withLock { $0 }
-                        gate.release()
-                        await completedSignal.wait()
-                        await sessTask.value
-                        let snapAfter = try? serverStore.load()
-                        let epochAfter = credEventEpoch.withLock { $0 }
+            let code = makeDeterministicPairingCode(&rng)
+            guard (try? await executor.issuePairingCode(explicitCode: code)) != nil else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 3 setup failed: could not issue pairing code")
+            }
+            let pairLoop = makeStressPair(tracker: tracker, peerIP: peerIP, dropClientFinalWrite: true)
+            activeConnections.append(pairLoop)
+            let pairSetupOutcome = await driveClientPairingReturningOutcome(
+                pair: pairLoop,
+                transport: transport,
+                deviceID: deviceIDs[1],
+                code: code,
+                port: currentPort,
+                clock: clock
+            )
+            let pendingClientRec: PeerRecord
+            switch pairSetupOutcome {
+            case .completed(let rec):
+                pendingClientRec = rec
+            case .timedOut(let step):
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 3 required pairing setup timed out at \(step) (pair=\(pairLoop.debugState()))")
+            case .expectedRejected(let step, let reason):
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 3 required pairing setup unexpectedly rejected at \(step) reason=\(String(describing: reason))")
+            case .closedByPeer(let step):
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 3 required pairing setup closed prematurely at \(step)")
+            case .protocolFailure(let step, let detail):
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 3 required pairing setup protocol failure at \(step): \(detail)")
+            }
 
-                        if snapBefore?.active.map(\.revision) != snapAfter?.active.map(\.revision)
-                            || snapBefore?.pending?.revision != snapAfter?.pending?.revision
-                            || epochBefore != epochAfter
-                        {
-                            await cleanupAfterInterleaving(
-                                listener: listener,
-                                executor: executor,
-                                stressCodec: stressCodec,
-                                proxy: proxy,
-                                idProvider: idProvider,
-                                listenerFactory: listenerFactory,
-                                backgroundTasks: backgroundTasks,
-                                activeConnections: activeConnections
-                            )
-                            return "Invariant 2 violated: revoked pending-promoting Offer exchange mutated credentials!"
-                        }
-                    } else {
-                        gate.release()
-                        await sessTask.value
-                    }
+            guard (try? serverStore.load().pending) != nil else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 3 setup did not stage a pending credential on the server")
+            }
+
+            // Pending is now staged on server! Start a session Offer under pending, paused right before Offer!
+            let gate = StressGate()
+            let completedSignal = StressSignal()
+            diag.addProvider("s3.gate") { gate.debugState() }
+            diag.addProvider("s3.completedSignal") { completedSignal.debugState() }
+            stressCodec.armBeforeFrameGate(
+                frameType: FrameType.offer.rawValue,
+                gate: gate,
+                onCompleted: completedSignal
+            )
+            let sessPair = makeStressPair(tracker: tracker, peerIP: peerIP)
+            sessPair.server.setOnClose { gate.cancelWaitIfNeverEntered() }
+            activeConnections.append(sessPair)
+            diag.addProvider("s3.pair") { sessPair.debugState() }
+            diag.recordStep("s3:startPendingOffer")
+            let sessSeed = rng.next()
+            let sessOutcomeBox = OSAllocatedUnfairLock(initialState: Optional<StressOfferDriverOutcome>.none)
+            let sessTask = Task(priority: config.innerPriority(for: 3)) {
+                let res = await driveClientSessionToOffer(
+                    pair: sessPair,
+                    transport: transport,
+                    record: pendingClientRec,
+                    clock: clock,
+                    seed: sessSeed
+                )
+                sessOutcomeBox.withLock { $0 = res }
+                if res != .offerSent {
+                    gate.cancelWaitIfNeverEntered()
                 }
             }
+            backgroundTasks.append(sessTask)
+
+            let hit = await diag.withWait("s3.waitGate", detail: { gate.debugState() }) {
+                await gate.waitUntilEntered()
+            }
+            diag.recordStep("s3:hit=\(hit)")
+            guard hit else {
+                gate.release()
+                await diag.withWait("s3.awaitSessTaskNoHit", detail: { sessPair.debugState() }) {
+                    await sessTask.value
+                }
+                let sessOutcome = sessOutcomeBox.withLock { $0 }
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 3 did not reach pending-Offer gate (driverOutcome=\(String(describing: sessOutcome)), pair=\(sessPair.debugState()))")
+            }
+
+            // Revoke this session exchange BEFORE Offer runs!
+            let revoker = Int(rng.next() % 3)
+            switch revoker {
+            case 0:
+                await listener.closeConnection(sessPair.server.connectionID)
+            case 1:
+                await executor.evictPeer(peerIP)
+                allowedPeers.remove(peerIP)
+                await idProvider.setDefault(.success(TailscaleIdentity(selfAddress: serverIP, peerAddresses: allowedPeers)!))
+            default:
+                await listener.stop(token: nextToken)
+                nextToken &+= 1
+            }
+            let snapBefore = try? serverStore.load()
+            let epochBefore = credEventEpoch.withLock { $0 }
+            diag.recordStep("s3:release(revoker=\(revoker))")
+            gate.release()
+            await diag.withWait("s3.completedSignal", detail: { completedSignal.debugState() }) {
+                await completedSignal.wait()
+            }
+            await diag.withWait("s3.awaitSessTask", detail: { sessPair.debugState() }) {
+                await sessTask.value
+            }
+            if let sessOutcome = sessOutcomeBox.withLock({ $0 }), sessOutcome != .offerSent {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 3 Offer driver failed unexpectedly: \(sessOutcome)")
+            }
+            let snapAfter = try? serverStore.load()
+            let epochAfter = credEventEpoch.withLock { $0 }
+
+            if snapBefore?.active.map(\.revision) != snapAfter?.active.map(\.revision)
+                || snapBefore?.pending?.revision != snapAfter?.pending?.revision
+                || epochBefore != epochAfter
+            {
+                await cleanupAfterInterleaving(
+                    listener: listener,
+                    executor: executor,
+                    stressCodec: stressCodec,
+                    proxy: proxy,
+                    idProvider: idProvider,
+                    listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks,
+                    activeConnections: activeConnections
+                )
+                return .failed("Invariant 2 violated: revoked pending-promoting Offer exchange mutated credentials!")
+            }
+            exercisedScenario = 3
 
         case 4:
             // Race: Credential replacement DURING a held Offer (both same DeviceID and different DeviceID),
             // verifying fresh never-reused revision, immediate held-ticket cancellation, and that
             // `commitAnswer` cannot commit or invoke its closure after replacement!
-            if await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
-               let peerIP = allowedPeers.first,
-               let transport = listenerFactory.latestActiveListener()
-            {
-                // Ensure we have an active peer record to send a valid authenticated Offer.
-                var activeRec = activePeerRecord(from: serverStore, known: knownRecords)
-                if activeRec == nil {
-                    let seedRec = makeFreshRecord(&rng)
-                    if let seededRev = try? await executor.replaceCredential(id: seedRec.id, name: seedRec.name, key: seedRec.key) {
-                        if !seenRevisions.insert(seededRev).inserted {
-                            await cleanupAfterInterleaving(
-                                listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
-                                idProvider: idProvider, listenerFactory: listenerFactory,
-                                backgroundTasks: backgroundTasks, activeConnections: activeConnections
-                            )
-                            return "Revision reuse violated when seeding scenario 4: \(seededRev)"
-                        }
-                        let rec = PeerRecord(id: seedRec.id, revision: seededRev, name: seedRec.name, key: seedRec.key, endpoint: nil)!
-                        knownRecords[seededRev] = rec
-                        activeRec = rec
+            guard await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
+                  let peerIP = allowedPeers.first,
+                  let transport = listenerFactory.latestActiveListener()
+            else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 4 setup failed: listener did not become active")
+            }
+
+            var activeRec = activePeerRecord(from: serverStore, known: knownRecords)
+            if activeRec == nil {
+                let seedRec = makeFreshRecord(&rng)
+                guard let seededRev = try? await executor.replaceCredential(id: seedRec.id, name: seedRec.name, key: seedRec.key) else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 4 setup failed: could not seed active credential")
+                }
+                if !seenRevisions.insert(seededRev).inserted {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Revision reuse violated when seeding scenario 4: \(seededRev)")
+                }
+                let rec = PeerRecord(id: seedRec.id, revision: seededRev, name: seedRec.name, key: seedRec.key, endpoint: nil)!
+                knownRecords[seededRev] = rec
+                activeRec = rec
+            }
+            guard let activeRec else {
+                return .failed("Scenario 4 setup failed: missing active credential")
+            }
+
+            let pair = makeStressPair(tracker: tracker, peerIP: peerIP)
+            activeConnections.append(pair)
+            let offerSeed = rng.next()
+            let offerOutcome = await driveClientSessionToOffer(
+                pair: pair,
+                transport: transport,
+                record: activeRec,
+                clock: clock,
+                seed: offerSeed
+            )
+            guard offerOutcome == .offerSent else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 4 Offer driver did not reach Offer send: \(offerOutcome)")
+            }
+            let held = await waitUntil(maxYields: 300) {
+                await listener.pendingTicketCount >= 1
+            }
+            guard held, let heldMeta = ledger.latestLiveTicket() else {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 4 did not reach held Offer ticket state")
+            }
+
+            let sameDeviceID = (rng.next() & 1) == 0
+            let nextDev = sameDeviceID ? activeRec.id : deviceIDs.first(where: { $0 != activeRec.id }) ?? activeRec.id
+            let nextKey = makeDeterministicKey(seed: rng.next())
+            let raceConcurrently = (rng.next() % 3) == 0
+
+            if raceConcurrently {
+                // Race replaceCredential against commitAnswer concurrently: Invariant 1
+                // guarantees at most one terminal event and commit closure never runs on dead ticket.
+                let replaceTask = Task { () -> Result<UUID, Error> in
+                    do {
+                        return .success(try await executor.replaceCredential(id: nextDev, name: "iPadRace", key: nextKey))
+                    } catch {
+                        return .failure(error)
                     }
                 }
-                if let activeRec {
-                    let pair = makeStressPair(tracker: tracker, peerIP: peerIP)
-                    activeConnections.append(pair)
-                    let offerSeed = rng.next()
-                    await driveClientSessionToOffer(
-                        pair: pair,
-                        transport: transport,
-                        record: activeRec,
-                        clock: clock,
-                        seed: offerSeed
+                let commitTask = Task {
+                    _ = await listener.commitAnswer(
+                        linkID: heldMeta.linkID,
+                        ticket: heldMeta.ticket,
+                        session: heldMeta.session,
+                        sdp: Data("v=0\r\ns=race-ans\r\n".utf8)
+                    ) { ctx in
+                        ledger.recordCommitClosure(ticket: ctx.ticket)
+                        return .commit
+                    }
+                }
+                backgroundTasks.append(commitTask)
+                switch await replaceTask.value {
+                case .success(let newRev):
+                    if !seenRevisions.insert(newRev).inserted {
+                        await cleanupAfterInterleaving(
+                            listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                            idProvider: idProvider, listenerFactory: listenerFactory,
+                            backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                        )
+                        return .failed("Revision reuse violated during concurrent held-Offer replacement: \(newRev)")
+                    }
+                    knownRecords[newRev] = PeerRecord(id: nextDev, revision: newRev, name: "iPadRace", key: nextKey, endpoint: nil)!
+                case .failure(let err):
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
                     )
-                    let held = await waitUntil(maxYields: 300) {
-                        await listener.pendingTicketCount >= 1
-                    }
-                    if held, let heldMeta = ledger.latestLiveTicket() {
-                        let sameDeviceID = (rng.next() & 1) == 0
-                        let nextDev = sameDeviceID ? activeRec.id : deviceIDs.first(where: { $0 != activeRec.id }) ?? activeRec.id
-                        let nextKey = makeDeterministicKey(seed: rng.next())
-                        let raceConcurrently = (rng.next() % 3) == 0
+                    return .failed("Scenario 4 concurrent replaceCredential failed: \(err)")
+                }
+                await commitTask.value
+            } else {
+                // Deterministic sequential check: replaceCredential MUST cancel the held Offer
+                // and return a brand-new revision; subsequent commitAnswer MUST fail without invoking commit!
+                guard let newRev = try? await executor.replaceCredential(id: nextDev, name: "iPadRep", key: nextKey) else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 4 sequential replaceCredential failed")
+                }
+                if !seenRevisions.insert(newRev).inserted {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Revision reuse violated during held-Offer replacement: \(newRev)")
+                }
+                knownRecords[newRev] = PeerRecord(id: nextDev, revision: newRev, name: "iPadRep", key: nextKey, endpoint: nil)!
 
-                        if raceConcurrently {
-                            // Race replaceCredential against commitAnswer concurrently: Invariant 1
-                            // guarantees at most one terminal event and commit closure never runs on dead ticket.
-                            let replaceTask = Task { () -> Result<UUID, Error> in
-                                do {
-                                    return .success(try await executor.replaceCredential(id: nextDev, name: "iPadRace", key: nextKey))
-                                } catch {
-                                    return .failure(error)
-                                }
-                            }
-                            let commitTask = Task {
-                                _ = await listener.commitAnswer(
-                                    linkID: heldMeta.linkID,
-                                    ticket: heldMeta.ticket,
-                                    session: heldMeta.session,
-                                    sdp: Data("v=0\r\ns=race-ans\r\n".utf8)
-                                ) { ctx in
-                                    ledger.recordCommitClosure(ticket: ctx.ticket)
-                                    return .commit
-                                }
-                            }
-                            backgroundTasks.append(commitTask)
-                            if case .success(let newRev) = await replaceTask.value {
-                                if !seenRevisions.insert(newRev).inserted {
-                                    await cleanupAfterInterleaving(
-                                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
-                                        idProvider: idProvider, listenerFactory: listenerFactory,
-                                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
-                                    )
-                                    return "Revision reuse violated during concurrent held-Offer replacement: \(newRev)"
-                                }
-                                knownRecords[newRev] = PeerRecord(id: nextDev, revision: newRev, name: "iPadRace", key: nextKey, endpoint: nil)!
-                            }
-                            await commitTask.value
-                        } else {
-                            // Deterministic sequential check: replaceCredential MUST cancel the held Offer
-                            // and return a brand-new revision; subsequent commitAnswer MUST fail without invoking commit!
-                            if let newRev = try? await executor.replaceCredential(id: nextDev, name: "iPadRep", key: nextKey) {
-                                if !seenRevisions.insert(newRev).inserted {
-                                    await cleanupAfterInterleaving(
-                                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
-                                        idProvider: idProvider, listenerFactory: listenerFactory,
-                                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
-                                    )
-                                    return "Revision reuse violated during held-Offer replacement: \(newRev)"
-                                }
-                                knownRecords[newRev] = PeerRecord(id: nextDev, revision: newRev, name: "iPadRep", key: nextKey, endpoint: nil)!
-
-                                let remainingTickets = await listener.pendingTicketCount
-                                let commitRan = OSAllocatedUnfairLock(initialState: false)
-                                let commitRes = await listener.commitAnswer(
-                                    linkID: heldMeta.linkID,
-                                    ticket: heldMeta.ticket,
-                                    session: heldMeta.session,
-                                    sdp: Data("v=0\r\ns=stale-ans\r\n".utf8)
-                                ) { _ in
-                                    commitRan.withLock { $0 = true }
-                                    return .commit
-                                }
-                                let didCommitRun = commitRan.withLock { $0 }
-                                if remainingTickets != 0 || didCommitRun || (try? commitRes.get()) != nil {
-                                    await cleanupAfterInterleaving(
-                                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
-                                        idProvider: idProvider, listenerFactory: listenerFactory,
-                                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
-                                    )
-                                    return "Held Offer survived replaceCredential: remainingTickets=\(remainingTickets) commitRan=\(didCommitRun) commitRes=\(commitRes)"
-                                }
-                            }
-                        }
-                    }
+                let remainingTickets = await listener.pendingTicketCount
+                let commitRan = OSAllocatedUnfairLock(initialState: false)
+                let commitRes = await listener.commitAnswer(
+                    linkID: heldMeta.linkID,
+                    ticket: heldMeta.ticket,
+                    session: heldMeta.session,
+                    sdp: Data("v=0\r\ns=stale-ans\r\n".utf8)
+                ) { _ in
+                    commitRan.withLock { $0 = true }
+                    return .commit
+                }
+                let didCommitRun = commitRan.withLock { $0 }
+                if remainingTickets != 0 || didCommitRun || (try? commitRes.get()) != nil {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Held Offer survived replaceCredential: remainingTickets=\(remainingTickets) commitRan=\(didCommitRun) commitRes=\(commitRes)")
                 }
             }
+            exercisedScenario = 4
 
         case 5:
             // Race: Server-side network errors — bind failure (EADDRINUSE / EADDRNOTAVAIL) + recovery,
-            // live transport runtime failure during held Offer or idle, unsolicited trailing frame after Offer,
+            // live transport runtime failure during held Offer, unsolicited trailing frame after Offer,
             // or final Answer write drop!
             let netSubcase = Int(rng.next() % 4)
             switch netSubcase {
@@ -714,117 +1485,239 @@ final class SignalingStressTests: XCTestCase {
                         idProvider: idProvider, listenerFactory: listenerFactory,
                         backgroundTasks: backgroundTasks, activeConnections: activeConnections
                     )
-                    return "Bind error state mismatch: injected \(err), got \(st)"
+                    return .failed("Bind error state mismatch: injected \(err), got \(st)")
                 }
                 // Recover on clean port
                 currentPort = basePort
-                _ = await listener.reconcile(token: nextToken, port: currentPort)
+                let (recState, _) = await listener.reconcile(token: nextToken, port: currentPort)
                 nextToken &+= 1
+                if recState != .listening(address: serverIP, index: serverIndex, port: currentPort) {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 0 recovery failed: got \(recState)")
+                }
 
             case 1:
-                // Live runtime transport failure (optionally while an Offer ticket is held).
-                if await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
-                   let transport = listenerFactory.latestActiveListener()
-                {
-                    if let activeRec = activePeerRecord(from: serverStore, known: knownRecords),
-                       let peerIP = allowedPeers.first
-                    {
-                        let pair = makeStressPair(tracker: tracker, peerIP: peerIP)
-                        activeConnections.append(pair)
-                        await driveClientSessionToOffer(pair: pair, transport: transport, record: activeRec, clock: clock, seed: rng.next())
-                        _ = await waitUntil(maxYields: 200) { await listener.pendingTicketCount >= 1 }
+                // Live runtime transport failure while an Offer ticket is held.
+                guard await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
+                      let peerIP = allowedPeers.first,
+                      let transport = listenerFactory.latestActiveListener()
+                else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 1 setup failed: listener did not become active")
+                }
+                var activeRec = activePeerRecord(from: serverStore, known: knownRecords)
+                if activeRec == nil {
+                    let seedRec = makeFreshRecord(&rng)
+                    if let seededRev = try? await executor.replaceCredential(id: seedRec.id, name: seedRec.name, key: seedRec.key) {
+                        if !seenRevisions.insert(seededRev).inserted {
+                            await cleanupAfterInterleaving(
+                                listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                                idProvider: idProvider, listenerFactory: listenerFactory,
+                                backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                            )
+                            return .failed("Revision reuse violated when seeding scenario 5.1: \(seededRev)")
+                        }
+                        let rec = PeerRecord(id: seedRec.id, revision: seededRev, name: seedRec.name, key: seedRec.key, endpoint: nil)!
+                        knownRecords[seededRev] = rec
+                        activeRec = rec
                     }
-                    let failedBefore = listenerFailedCount.withLock { $0 }
-                    transport.injectRuntimeFailure("ENETDOWN")
-                    let failedObserved = await waitUntil(maxYields: 300) {
-                        guard listenerFailedCount.withLock({ $0 }) > failedBefore else { return false }
-                        return await listener.pendingTicketCount == 0
-                    }
-                    if !failedObserved {
-                        await cleanupAfterInterleaving(
-                            listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
-                            idProvider: idProvider, listenerFactory: listenerFactory,
-                            backgroundTasks: backgroundTasks, activeConnections: activeConnections
-                        )
-                        return "Live runtime failure did not notify onListenerFailed or clear held tickets"
-                    }
-                    if (rng.next() & 1) == 0 {
-                        _ = await listener.reconcile(token: nextToken, port: currentPort)
-                        nextToken &+= 1
-                    }
+                }
+                guard let activeRec else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 1 setup failed: missing active credential")
+                }
+                let pair = makeStressPair(tracker: tracker, peerIP: peerIP)
+                activeConnections.append(pair)
+                let offerOutcome = await driveClientSessionToOffer(pair: pair, transport: transport, record: activeRec, clock: clock, seed: rng.next())
+                guard offerOutcome == .offerSent,
+                      await waitUntil(maxYields: 250, { await listener.pendingTicketCount >= 1 })
+                else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 1 did not reach held Offer ticket (driverOutcome=\(offerOutcome))")
+                }
+                let failedBefore = listenerFailedCount.withLock { $0 }
+                transport.injectRuntimeFailure("ENETDOWN")
+                let failedObserved = await waitUntil(maxYields: 300) {
+                    guard listenerFailedCount.withLock({ $0 }) > failedBefore else { return false }
+                    return await listener.pendingTicketCount == 0
+                }
+                if !failedObserved {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Live runtime failure did not notify onListenerFailed or clear held tickets")
+                }
+                if (rng.next() & 1) == 0 {
+                    _ = await listener.reconcile(token: nextToken, port: currentPort)
+                    nextToken &+= 1
                 }
 
             case 2:
                 // Unsolicited trailing frame sent while Offer ticket is held -> disconnect watch cancels ticket.
-                if await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
-                   let activeRec = activePeerRecord(from: serverStore, known: knownRecords),
-                   let peerIP = allowedPeers.first,
-                   let transport = listenerFactory.latestActiveListener()
-                {
-                    let pair = makeStressPair(tracker: tracker, peerIP: peerIP)
-                    activeConnections.append(pair)
-                    await driveClientSessionToOffer(pair: pair, transport: transport, record: activeRec, clock: clock, seed: rng.next())
-                    if await waitUntil(maxYields: 250, { await listener.pendingTicketCount >= 1 }) {
-                        pair.client.injectUnsolicitedFrameToPeer(WireFrame(type: .rejectPlain, body: Data([9])))
-                        let cleared = await waitUntil(maxYields: 250) { await listener.pendingTicketCount == 0 }
-                        if !cleared {
+                guard await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
+                      let peerIP = allowedPeers.first,
+                      let transport = listenerFactory.latestActiveListener()
+                else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 2 setup failed: listener did not become active")
+                }
+                var activeRec = activePeerRecord(from: serverStore, known: knownRecords)
+                if activeRec == nil {
+                    let seedRec = makeFreshRecord(&rng)
+                    if let seededRev = try? await executor.replaceCredential(id: seedRec.id, name: seedRec.name, key: seedRec.key) {
+                        if !seenRevisions.insert(seededRev).inserted {
                             await cleanupAfterInterleaving(
                                 listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
                                 idProvider: idProvider, listenerFactory: listenerFactory,
                                 backgroundTasks: backgroundTasks, activeConnections: activeConnections
                             )
-                            return "Unsolicited trailing frame did not cancel held Offer ticket"
+                            return .failed("Revision reuse violated when seeding scenario 5.2: \(seededRev)")
                         }
+                        let rec = PeerRecord(id: seedRec.id, revision: seededRev, name: seedRec.name, key: seedRec.key, endpoint: nil)!
+                        knownRecords[seededRev] = rec
+                        activeRec = rec
                     }
+                }
+                guard let activeRec else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 2 setup failed: missing active credential")
+                }
+                let pair = makeStressPair(tracker: tracker, peerIP: peerIP)
+                activeConnections.append(pair)
+                let offerOutcome = await driveClientSessionToOffer(pair: pair, transport: transport, record: activeRec, clock: clock, seed: rng.next())
+                guard offerOutcome == .offerSent,
+                      await waitUntil(maxYields: 250, { await listener.pendingTicketCount >= 1 })
+                else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 2 did not reach held Offer ticket (driverOutcome=\(offerOutcome))")
+                }
+                pair.client.injectUnsolicitedFrameToPeer(WireFrame(type: .rejectPlain, body: Data([9])))
+                let cleared = await waitUntil(maxYields: 250) { await listener.pendingTicketCount == 0 }
+                if !cleared {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Unsolicited trailing frame did not cancel held Offer ticket")
                 }
 
             default:
                 // Server final Answer write drops with network error -> ticket settles cleanly without leak.
-                if await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
-                   let activeRec = activePeerRecord(from: serverStore, known: knownRecords),
-                   let peerIP = allowedPeers.first,
-                   let transport = listenerFactory.latestActiveListener()
-                {
-                    let pair = makeStressPair(tracker: tracker, peerIP: peerIP, dropServerFinalWrite: true)
-                    activeConnections.append(pair)
-                    await driveClientSessionToOffer(pair: pair, transport: transport, record: activeRec, clock: clock, seed: rng.next())
-                    if await waitUntil(maxYields: 250, { await listener.pendingTicketCount >= 1 }),
-                       let held = ledger.latestLiveTicket()
-                    {
-                        let res = await listener.commitAnswer(
-                            linkID: held.linkID,
-                            ticket: held.ticket,
-                            session: held.session,
-                            sdp: Data("v=0\r\ns=drop-ans\r\n".utf8)
-                        ) { ctx in
-                            ledger.recordCommitClosure(ticket: ctx.ticket)
-                            return .commit
-                        }
-                        if case .success = res {
+                guard await ensureListening(listener, token: &nextToken, port: currentPort, idProvider: idProvider, allowedPeers: &allowedPeers),
+                      let peerIP = allowedPeers.first,
+                      let transport = listenerFactory.latestActiveListener()
+                else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 3 setup failed: listener did not become active")
+                }
+                var activeRec = activePeerRecord(from: serverStore, known: knownRecords)
+                if activeRec == nil {
+                    let seedRec = makeFreshRecord(&rng)
+                    if let seededRev = try? await executor.replaceCredential(id: seedRec.id, name: seedRec.name, key: seedRec.key) {
+                        if !seenRevisions.insert(seededRev).inserted {
                             await cleanupAfterInterleaving(
                                 listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
                                 idProvider: idProvider, listenerFactory: listenerFactory,
                                 backgroundTasks: backgroundTasks, activeConnections: activeConnections
                             )
-                            return "Expected final Answer write drop to return failure, got .success"
+                            return .failed("Revision reuse violated when seeding scenario 5.3: \(seededRev)")
                         }
+                        let rec = PeerRecord(id: seedRec.id, revision: seededRev, name: seedRec.name, key: seedRec.key, endpoint: nil)!
+                        knownRecords[seededRev] = rec
+                        activeRec = rec
                     }
                 }
+                guard let activeRec else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 3 setup failed: missing active credential")
+                }
+                let pair = makeStressPair(tracker: tracker, peerIP: peerIP, dropServerFinalWrite: true)
+                activeConnections.append(pair)
+                let offerOutcome = await driveClientSessionToOffer(pair: pair, transport: transport, record: activeRec, clock: clock, seed: rng.next())
+                guard offerOutcome == .offerSent,
+                      await waitUntil(maxYields: 250, { await listener.pendingTicketCount >= 1 }),
+                      let held = ledger.latestLiveTicket()
+                else {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Scenario 5 subcase 3 did not reach held Offer ticket (driverOutcome=\(offerOutcome))")
+                }
+                let res = await listener.commitAnswer(
+                    linkID: held.linkID,
+                    ticket: held.ticket,
+                    session: held.session,
+                    sdp: Data("v=0\r\ns=drop-ans\r\n".utf8)
+                ) { ctx in
+                    ledger.recordCommitClosure(ticket: ctx.ticket)
+                    return .commit
+                }
+                if case .success = res {
+                    await cleanupAfterInterleaving(
+                        listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                        idProvider: idProvider, listenerFactory: listenerFactory,
+                        backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                    )
+                    return .failed("Expected final Answer write drop to return failure, got .success")
+                }
             }
+            exercisedScenario = 5
 
         case 6:
             // Client staggered-connect network errors on VirtualSignalingClock:
             // ECONNREFUSED vs transient EHOSTUNREACH/ENETUNREACH/ENETDOWN/EADDRNOTAVAIL/ETIMEDOUT,
             // vanished-interface ENXIO, socket creation throws, missing Tailscale address recovery
             // at 1.0/1.9/2.3s, async descriptor close confirmation, and <=3 really-open sockets invariant.
-            if let clientFailure = await runClientNetworkErrorInterleaving(&rng) {
+            if let clientFailure = await runClientNetworkErrorInterleaving(&rng, config: config, diag: diag) {
                 await cleanupAfterInterleaving(
                     listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
                     idProvider: idProvider, listenerFactory: listenerFactory,
                     backgroundTasks: backgroundTasks, activeConnections: activeConnections
                 )
-                return "Client network error invariant violated: \(clientFailure)"
+                return .failed("Client network error invariant violated: \(clientFailure)")
             }
+            exercisedScenario = 6
 
         case 7:
             // Race: `executor.stop()` OR runtime failure while `transport.start()` is suspended,
@@ -835,65 +1728,91 @@ final class SignalingStressTests: XCTestCase {
             let startPort: UInt16 = (currentPort == basePort) ? (basePort + 1) : basePort
             currentPort = startPort
             let gate = StressGate()
+            diag.addProvider("s7.gate") { gate.debugState() }
+            diag.recordStep("s7:start(port=\(startPort))")
             listenerFactory.armNextStartGate(gate, succeedEvenIfStopped: true)
             let startToken = nextToken
             nextToken &+= 1
-            let startTask = Task {
+            let startTask = Task(priority: config.innerPriority(for: 7)) {
                 let res = await listener.reconcile(token: startToken, port: startPort)
                 gate.cancelWaitIfNeverEntered()
                 return res
             }
 
-            if await gate.waitUntilEntered(), let startingTransport = listenerFactory.latestCreatedListener() {
-                let useRuntimeFailure = (rng.next() & 1) == 0
-                if useRuntimeFailure {
-                    let failedBefore = listenerFailedCount.withLock { $0 }
-                    startingTransport.injectRuntimeFailure("ENETDOWN-during-start")
-                    _ = await waitUntil(maxYields: 300) {
-                        listenerFailedCount.withLock { $0 } > failedBefore
-                    }
-                } else {
-                    await executor.stop(
-                        invalidateIdentity: (rng.next() & 1) == 0,
-                        notifyTicketCancellation: (rng.next() & 1) == 0
-                    )
-                    if (rng.next() & 1) == 0 {
-                        await settleListenerTasks()
-                    }
-                }
-
+            let s7Entered = await diag.withWait("s7.waitUntilEntered", detail: { gate.debugState() }) {
+                await gate.waitUntilEntered()
+            }
+            diag.recordStep("s7:entered=\(s7Entered)")
+            guard s7Entered, let startingTransport = listenerFactory.latestCreatedListener() else {
                 gate.release()
-                let (returnedState, _) = await startTask.value
-                await settleListenerTasks()
+                _ = await startTask.value
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Scenario 7 did not reach transport.start() gate")
+            }
 
-                let publishedListening = stateTokenTracker.withLock { $0.listeningTokens.contains(startToken) }
-                let afterState = await listener.currentState
-                let stillOpen = startingTransport.isDescriptorOpen
-                let isReturnedListening: Bool = {
-                    if case .listening = returnedState { return true }
-                    return false
-                }()
-                let isAfterListening: Bool = {
-                    if case .listening = afterState { return true }
-                    return false
-                }()
-                if publishedListening || isReturnedListening || isAfterListening || stillOpen {
+            let useRuntimeFailure = (rng.next() & 1) == 0
+            if useRuntimeFailure {
+                let failedBefore = listenerFailedCount.withLock { $0 }
+                startingTransport.injectRuntimeFailure("ENETDOWN-during-start")
+                let observed = await waitUntil(maxYields: 300) {
+                    listenerFailedCount.withLock { $0 } > failedBefore
+                }
+                if !observed {
+                    gate.release()
+                    _ = await startTask.value
                     await cleanupAfterInterleaving(
                         listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
                         idProvider: idProvider, listenerFactory: listenerFactory,
                         backgroundTasks: backgroundTasks, activeConnections: activeConnections
                     )
-                    return "Startup interruption invariant violated (runtimeFailure=\(useRuntimeFailure)): publishedListening=\(publishedListening) returned=\(returnedState) after=\(afterState) descriptorOpen=\(stillOpen)"
+                    return .failed("Scenario 7 runtime failure during start did not notify onListenerFailed")
                 }
             } else {
-                gate.release()
-                _ = await startTask.value
+                await executor.stop(
+                    invalidateIdentity: (rng.next() & 1) == 0,
+                    notifyTicketCancellation: (rng.next() & 1) == 0
+                )
+                if (rng.next() & 1) == 0 {
+                    await settleListenerTasks()
+                }
             }
+
+            diag.recordStep("s7:release")
+            gate.release()
+            let (returnedState, _) = await diag.withWait("s7.awaitStartTask", detail: { gate.debugState() }) {
+                await startTask.value
+            }
+            await settleListenerTasks()
+
+            let publishedListening = stateTokenTracker.withLock { $0.listeningTokens.contains(startToken) }
+            let afterState = await listener.currentState
+            let stillOpen = startingTransport.isDescriptorOpen
+            let isReturnedListening: Bool = {
+                if case .listening = returnedState { return true }
+                return false
+            }()
+            let isAfterListening: Bool = {
+                if case .listening = afterState { return true }
+                return false
+            }()
+            if publishedListening || isReturnedListening || isAfterListening || stillOpen {
+                await cleanupAfterInterleaving(
+                    listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                    idProvider: idProvider, listenerFactory: listenerFactory,
+                    backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                )
+                return .failed("Startup interruption invariant violated (runtimeFailure=\(useRuntimeFailure)): publishedListening=\(publishedListening) returned=\(returnedState) after=\(afterState) descriptorOpen=\(stillOpen)")
+            }
+            exercisedScenario = 7
 
         default:
             // Mixed random multi-step interleaving of connect, pair, offer, answer, reject,
             // disconnect, eviction, revocation, replacement, reconcile, stop, restart!
-            break
+            exercisedScenario = 8
         }
 
         // Run 2..5 randomized follow-up operations covering all 11 operation types!
@@ -901,6 +1820,7 @@ final class SignalingStressTests: XCTestCase {
         for opIdx in 0..<opCount {
             let op = Int(rng.next() % 11)
             opTrace.append("op\(opIdx)=\(op)")
+            diag.recordStep("op\(opIdx)=\(op)")
             switch op {
             case 0: // connect (unframed or abrupt EOF / quota pressure)
                 if let transport = listenerFactory.latestActiveListener() {
@@ -925,19 +1845,37 @@ final class SignalingStressTests: XCTestCase {
                     _ = try? await executor.issuePairingCode(explicitCode: code)
                     let pair = makeStressPair(tracker: tracker, peerIP: peerIP)
                     activeConnections.append(pair)
-                    if let paired = await driveClientPairingReturningRecord(
+                    let pairOutcome = await driveClientPairingReturningOutcome(
                         pair: pair,
                         transport: transport,
                         deviceID: deviceIDs[Int(rng.next() % UInt64(deviceIDs.count))],
                         code: code,
                         port: currentPort,
                         clock: clock
-                    ) {
+                    )
+                    switch pairOutcome {
+                    case .completed(let paired):
                         if let serverActive = try? serverStore.load().active.first {
                             knownRecords[serverActive.revision] = serverActive
                         } else {
                             knownRecords[paired.revision] = paired
                         }
+                    case .expectedRejected, .closedByPeer:
+                        break
+                    case .timedOut(let step):
+                        await cleanupAfterInterleaving(
+                            listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                            idProvider: idProvider, listenerFactory: listenerFactory,
+                            backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                        )
+                        return .failed("Follow-up op 1 pairing timed out at \(step) (pair=\(pair.debugState()))")
+                    case .protocolFailure(let step, let detail):
+                        await cleanupAfterInterleaving(
+                            listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                            idProvider: idProvider, listenerFactory: listenerFactory,
+                            backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                        )
+                        return .failed("Follow-up op 1 pairing protocol failure at \(step): \(detail)")
                     }
                 }
 
@@ -948,18 +1886,43 @@ final class SignalingStressTests: XCTestCase {
                 {
                     let pair = makeStressPair(tracker: tracker, peerIP: peerIP, holdServerFinalWrite: (rng.next() % 4 == 0))
                     activeConnections.append(pair)
+                    diag.addProvider("op\(opIdx).pair") { pair.debugState() }
                     let offerSeed = rng.next()
-                    let t = Task {
-                        await driveClientSessionToOffer(
+                    let opOutcomeBox = OSAllocatedUnfairLock(initialState: Optional<StressOfferDriverOutcome>.none)
+                    let t = Task(priority: config.innerPriority(for: opIdx)) {
+                        let outcome = await driveClientSessionToOffer(
                             pair: pair,
                             transport: transport,
                             record: activeRec,
                             clock: clock,
                             seed: offerSeed
                         )
+                        opOutcomeBox.withLock { $0 = outcome }
                     }
                     backgroundTasks.append(t)
-                    await t.value
+                    await diag.withWait("op\(opIdx).awaitOffer", detail: { pair.debugState() }) {
+                        await t.value
+                    }
+                    if let opOutcome = opOutcomeBox.withLock({ $0 }) {
+                        switch opOutcome {
+                        case .offerSent, .expectedRejectedBeforeOffer, .closedBeforeOffer:
+                            break
+                        case .timedOut(let step):
+                            await cleanupAfterInterleaving(
+                                listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                                idProvider: idProvider, listenerFactory: listenerFactory,
+                                backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                            )
+                            return .failed("Follow-up op 2 offer timed out at \(step) (pair=\(pair.debugState()))")
+                        case .protocolFailure(let step, let detail):
+                            await cleanupAfterInterleaving(
+                                listener: listener, executor: executor, stressCodec: stressCodec, proxy: proxy,
+                                idProvider: idProvider, listenerFactory: listenerFactory,
+                                backgroundTasks: backgroundTasks, activeConnections: activeConnections
+                            )
+                            return .failed("Follow-up op 2 offer protocol failure at \(step): \(detail)")
+                        }
+                    }
                 }
 
             case 3: // answer / reject / cancelTicket on any live ticket (or stale ticket!)
@@ -1049,7 +2012,7 @@ final class SignalingStressTests: XCTestCase {
                             idProvider: idProvider, listenerFactory: listenerFactory,
                             backgroundTasks: backgroundTasks, activeConnections: activeConnections
                         )
-                        return "Revision reuse violated in follow-up op 7: \(freshRev)"
+                        return .failed("Revision reuse violated in follow-up op 7: \(freshRev)")
                     }
                     knownRecords[freshRev] = PeerRecord(id: fresh.id, revision: freshRev, name: fresh.name, key: fresh.key, endpoint: nil)!
                 }
@@ -1091,6 +2054,7 @@ final class SignalingStressTests: XCTestCase {
 
         // Wait for any background tasks spawned during the scenario before checking end-of-interleaving invariants.
         // Release held final writes FIRST so any in-flight commitAnswer/reject write waiter completes cleanly!
+        diag.recordStep("drain:releaseGates(bg=\(backgroundTasks.count),conns=\(activeConnections.count))")
         stressCodec.releaseAllGates()
         await proxy.releaseAllGates()
         await idProvider.releaseAllGates()
@@ -1098,11 +2062,14 @@ final class SignalingStressTests: XCTestCase {
         for p in activeConnections {
             p.server.releaseHeldFinalWriteIfAny()
         }
-        for t in backgroundTasks {
-            await t.value
+        for (bgIdx, t) in backgroundTasks.enumerated() {
+            await diag.withWait("drain.bgTask[\(bgIdx)]") {
+                await t.value
+            }
         }
 
         // Let any asynchronous authority-stopped handler settle before inspecting final listener state.
+        diag.recordStep("drain:settleListenerTasks")
         await settleListenerTasks()
 
         // INVARIANT 3: A listener that says `.listening` MUST accept a connection!
@@ -1119,7 +2086,7 @@ final class SignalingStressTests: XCTestCase {
                     backgroundTasks: [],
                     activeConnections: activeConnections
                 )
-                return "Invariant 3 violated: listening state target mismatch \(currentState)"
+                return .failed("Invariant 3 violated: listening state target mismatch \(currentState)")
             }
             guard let liveTransport = listenerFactory.latestActiveListener(forPort: listenPort),
                   !liveTransport.isStopped
@@ -1134,7 +2101,7 @@ final class SignalingStressTests: XCTestCase {
                     backgroundTasks: [],
                     activeConnections: activeConnections
                 )
-                return "Invariant 3 violated: listener reports .listening(\(listenPort)) with no active unstopped transport"
+                return .failed("Invariant 3 violated: listener reports .listening(\(listenPort)) with no active unstopped transport")
             }
 
             // Ensure at least one allowed peer exists to probe acceptance (if all peers were evicted,
@@ -1151,12 +2118,18 @@ final class SignalingStressTests: XCTestCase {
 
                 let probePair = makeStressPair(tracker: tracker, peerIP: probeIP)
                 activeConnections.append(probePair)
+                diag.addProvider("inv3.probePair") { probePair.debugState() }
+                diag.recordStep("inv3:probeAccept")
                 liveTransport.accept(probePair.server)
 
                 // Send a valid Hello frame and verify the listener accepted and responded (Challenge or RejectPlain)!
                 let helloBody = makeHelloFrame(deviceID: deviceIDs[0], seed: rng.next())
-                _ = await probePair.client.writeFrame(helloBody, isFinal: false, timeoutMs: 2_000)
-                let reply = await probePair.client.readFrame(timeoutMs: 2_000)
+                _ = await diag.withWait("inv3.probeWrite", detail: { probePair.debugState() }) {
+                    await probePair.client.writeFrame(helloBody, isFinal: false, timeoutMs: 10_000)
+                }
+                let reply = await diag.withWait("inv3.probeRead", detail: { probePair.debugState() }) {
+                    await probePair.client.readFrame(timeoutMs: 10_000)
+                }
                 probePair.client.close()
 
                 switch reply {
@@ -1182,22 +2155,25 @@ final class SignalingStressTests: XCTestCase {
                         backgroundTasks: [],
                         activeConnections: activeConnections
                     )
-                    return "Invariant 3 violated: listener reporting \(currentState) failed to accept probe connection (got \(reply); trace=\(opTrace.joined(separator: ",")) probeIP=\(probeIP) allowedPeers=\(allowedPeers) pendingConns=\(pc) pendingTickets=\(pt) boundaryValid=\(bValid) authPeers=\(String(describing: authID?.peerAddresses)) transportStopped=\(transportWasStopped) allTransports=\(transportsSnapshot) probeServerClosed=\(probeWasClosed))"
+                    return .failed("Invariant 3 violated: listener reporting \(currentState) failed to accept probe connection (got \(reply); trace=\(opTrace.joined(separator: ",")) probeIP=\(probeIP) allowedPeers=\(allowedPeers) pendingConns=\(pc) pendingTickets=\(pt) boundaryValid=\(bValid) authPeers=\(String(describing: authID?.peerAddresses)) transportStopped=\(transportWasStopped) allTransports=\(transportsSnapshot) probeServerClosed=\(probeWasClosed))")
                 }
             }
         }
 
         // INVARIANT 4: Stop everything and verify ALL descriptors, slots, tickets, and exchanges are returned!
-        await cleanupAfterInterleaving(
-            listener: listener,
-            executor: executor,
-            stressCodec: stressCodec,
-            proxy: proxy,
-            idProvider: idProvider,
-            listenerFactory: listenerFactory,
-            backgroundTasks: [],
-            activeConnections: activeConnections
-        )
+        diag.recordStep("inv4:cleanup")
+        await diag.withWait("inv4.cleanup") {
+            await cleanupAfterInterleaving(
+                listener: listener,
+                executor: executor,
+                stressCodec: stressCodec,
+                proxy: proxy,
+                idProvider: idProvider,
+                listenerFactory: listenerFactory,
+                backgroundTasks: [],
+                activeConnections: activeConnections
+            )
+        }
 
         let settled = await waitUntil(maxYields: 500) {
             let pendingConns = await listener.pendingConnectionCount
@@ -1216,12 +2192,12 @@ final class SignalingStressTests: XCTestCase {
 
         // INVARIANT 1: No event for a dead ticket!
         if let ledgerViolation = ledger.firstViolation {
-            return "Invariant 1 violated: \(ledgerViolation)"
+            return .failed("Invariant 1 violated: \(ledgerViolation)")
         }
 
         // INVARIANT 5: Monotonic reconcile state reporting (no superseded reconcile reported late)!
         if let tokenViolation = stateTokenTracker.withLock({ $0.violation }) {
-            return "Reconcile token monotonicity violated: \(tokenViolation)"
+            return .failed("Reconcile token monotonicity violated: \(tokenViolation)")
         }
 
         if !settled {
@@ -1231,16 +2207,19 @@ final class SignalingStressTests: XCTestCase {
             let oe = await executor.registeredOpenExchangeCount
             let pe = await executor.registeredPairingExchangeCount
             let ap = await executor.activePairingExchangeID
-            return "Invariant 4 violated after stop: state=\(st) pendingConns=\(pc) pendingTickets=\(pt) openEx=\(oe) pairEx=\(pe) activePair=\(String(describing: ap)) openDesc=\(tracker.openConnectionCount) openListeners=\(tracker.openListenerCount)"
+            return .failed("Invariant 4 violated after stop: state=\(st) pendingConns=\(pc) pendingTickets=\(pt) openEx=\(oe) pairEx=\(pe) activePair=\(String(describing: ap)) openDesc=\(tracker.openConnectionCount) openListeners=\(tracker.openListenerCount)")
         }
 
         let stoppedState = await listener.currentState
         if stoppedState != .stopped {
-            return "Invariant 4 violated: expected .stopped after stop, got \(stoppedState)"
+            return .failed("Invariant 4 violated: expected .stopped after stop, got \(stoppedState)")
         }
 
+        guard let exercisedScenario else {
+            return .failed("Selected scenario \(scenario) was not exercised")
+        }
         _ = activePairingCode
-        return nil
+        return .passed(scenario: exercisedScenario)
     }
 
     // MARK: - Helpers
@@ -1296,12 +2275,23 @@ final class SignalingStressTests: XCTestCase {
         }
     }
 
-    private static func waitUntil(maxYields: Int, _ predicate: () async -> Bool) async -> Bool {
+    private static func waitUntil(
+        maxYields: Int,
+        wallTimeoutMs: UInt64 = 10_000,
+        _ predicate: () async -> Bool
+    ) async -> Bool {
         for _ in 0..<maxYields {
             if await predicate() {
                 return true
             }
             await Task.yield()
+        }
+        let deadline = ContinuousClock.now + .milliseconds(Int64(clamping: wallTimeoutMs))
+        while ContinuousClock.now < deadline {
+            if await predicate() {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(1))
         }
         return await predicate()
     }
@@ -1401,7 +2391,11 @@ final class SignalingStressTests: XCTestCase {
 
     private struct StressSocketCreateError: Error {}
 
-    private static func runClientNetworkErrorInterleaving(_ rng: inout SplitMix64) async -> String? {
+    private static func runClientNetworkErrorInterleaving(
+        _ rng: inout SplitMix64,
+        config: StressRunConfiguration,
+        diag: StressSequenceDiagnostics
+    ) async -> String? {
         let clientAddr = LocalInterfaceAddress(name: "utun4", index: clientIndex, address: peerIPs[0])
         let boundary = LinkBoundary(local: peerIPs[0], remote: serverIP, index: clientIndex)
         let challenge = WireFrame(type: .challenge, body: Data(repeating: 0x55, count: 32))
@@ -1429,14 +2423,40 @@ final class SignalingStressTests: XCTestCase {
         let recoverThresholds: [UInt64] = [1_000, 1_900, 2_300]
         let recoverAtMs = recoverThresholds[Int(rng.next() % UInt64(recoverThresholds.count))]
         let startMissingIface = (mode == 2 || mode == 4) && ((rng.next() % 3) == 0)
-        let interfaces = StubInterfaceProvider(startMissingIface ? [] : [clientAddr])
+        let baseInterfaces = StubInterfaceProvider(startMissingIface ? [] : [clientAddr])
+        let lastEmptyIfaceQueryMs = LockedBox<UInt64?>(nil)
+        final class TrackingInterfaceProvider: LocalInterfaceProvider, @unchecked Sendable {
+            let inner: StubInterfaceProvider
+            let clock: VirtualSignalingClock
+            let lastEmptyQueryMs: LockedBox<UInt64?>
+
+            init(inner: StubInterfaceProvider, clock: VirtualSignalingClock, lastEmptyQueryMs: LockedBox<UInt64?>) {
+                self.inner = inner
+                self.clock = clock
+                self.lastEmptyQueryMs = lastEmptyQueryMs
+            }
+
+            func ipv4Interfaces() -> [LocalInterfaceAddress] {
+                let res = inner.ipv4Interfaces()
+                if res.isEmpty {
+                    let now = clock.nowMs()
+                    lastEmptyQueryMs.withLock { prev in
+                        if prev == nil || now >= prev! {
+                            prev = now
+                        }
+                    }
+                }
+                return res
+            }
+        }
+        let interfaces = TrackingInterfaceProvider(inner: baseInterfaces, clock: clock, lastEmptyQueryMs: lastEmptyIfaceQueryMs)
         if startMissingIface && mode == 2 {
             clock.schedule(at: recoverAtMs) {
-                interfaces.setInterfaces([clientAddr])
+                baseInterfaces.setInterfaces([clientAddr])
             }
         } else if startMissingIface && mode == 4 && (rng.next() & 1) == 0 {
             clock.schedule(at: recoverAtMs) {
-                interfaces.setInterfaces([clientAddr])
+                baseInterfaces.setInterfaces([clientAddr])
             }
         }
 
@@ -1618,62 +2638,191 @@ final class SignalingStressTests: XCTestCase {
             connectionFactory: transport,
             clock: clock
         )
+        let entered = LockedBox(false)
         let done = LockedBox(false)
-        let openTask = Task {
+        let openCompletedAtMs = LockedBox<UInt64?>(nil)
+        diag.recordStep("s6:start(mode=\(mode),recoverAt=\(recoverAtMs),missingIface=\(startMissingIface),asyncClose=\(asyncCloseDelayMs))")
+        diag.addProvider("s6.virtualClock") { clock.debugWaitSnapshot() }
+        diag.addProvider("s6.virtualTransport") { transport.debugWaitSnapshot() }
+        diag.addProvider("s6.openTask") {
+            let e = entered.withLockIfAvailable { String($0) } ?? "<LOCK_HELD>"
+            let d = done.withLockIfAvailable { String($0) } ?? "<LOCK_HELD>"
+            let c = openCompletedAtMs.withLockIfAvailable { String(describing: $0) } ?? "<LOCK_HELD>"
+            return "entered=\(e),done=\(d),openCompletedAtMs=\(c)"
+        }
+        let openTask = Task(priority: config.innerPriority(for: 6)) {
+            entered.withLock { $0 = true }
+            diag.recordStep("s6:openTaskEntered(nowMs=\(clock.nowMs()))")
             let res = await client.openSession(
                 host: serverIP,
                 port: basePort,
                 codec: FakeClientSessionCodec(clock: clock)
             )
+            let completedMs = clock.nowMs()
+            openCompletedAtMs.withLock { $0 = completedMs }
             done.withLock { $0 = true }
+            diag.recordStep("s6:openTaskFinished(nowMs=\(completedMs))")
             return res
         }
 
-        await clock.run(until: 3_600, pendingCount: { transport.pendingStarts }, stopWhen: { done.value })
-        let res = await openTask.value
+        let openDeadlineMs = Timing.senderOpenTimeoutMs
+        let lastStaggerRearmCutoffMs = openDeadlineMs - (Timing.senderConnectStaggerMs * 2)
+        let noConnectTailCutoffMs = openDeadlineMs - Timing.senderConnectStaggerMs
+        let pendingPostCloseLateLaunch = LockedBox(false)
+        let readyToAdvance: @Sendable () -> Bool = {
+            if done.value { return true }
+            guard entered.value else { return false }
 
+            // If a connection has just completed TCP connect or is registering `readFrame` timers,
+            // never advance virtual time until `handleAttemptOutcome` closes a failed socket or
+            // `readFrame` registers both delivery & timeout timers (or `openSession` finishes).
+            if transport.hasAwaitingTransition {
+                return false
+            }
+
+            let now = clock.nowMs()
+            if now >= openDeadlineMs {
+                // At the open deadline, `openSession` must unwind and set `done = true`
+                // before `settle` returns (never advance past 3000 ms for async close timers).
+                return false
+            }
+
+            let hasDeadlineSleep = clock.hasSleepWaiter(at: openDeadlineMs)
+            if !hasDeadlineSleep {
+                // Without the open deadline timer, only advance if a live winning connection is
+                // actively awaiting virtual I/O (e.g. Challenge); otherwise wait for `done = true`.
+                return transport.hasActiveIOWaiter
+            }
+
+            if transport.hasActiveCloseWaiter {
+                if now >= lastStaggerRearmCutoffMs {
+                    pendingPostCloseLateLaunch.withLock { $0 = true }
+                }
+                return true
+            }
+
+            if now < lastStaggerRearmCutoffMs {
+                return clock.hasSleepWaiter(before: openDeadlineMs)
+            }
+
+            if now < noConnectTailCutoffMs {
+                let wokeFromStagger = (clock.lastFiredSleepDueMs() == now)
+                let wokeFromEvictClose = pendingPostCloseLateLaunch.value
+                if wokeFromStagger || wokeFromEvictClose {
+                    let madeAttempt = (transport.lastMakeAttemptMs ?? 0) >= now && transport.lastMakeAttemptMs != nil
+                    let sawEmptyIface = (lastEmptyIfaceQueryMs.value ?? 0) >= now && lastEmptyIfaceQueryMs.value != nil
+                    guard madeAttempt || sawEmptyIface else {
+                        return false
+                    }
+                    if wokeFromEvictClose {
+                        pendingPostCloseLateLaunch.withLock { $0 = false }
+                    }
+                }
+            }
+
+            return true
+        }
+
+        diag.recordStep("s6:clockRunStart")
+        let clockSettled = await diag.withWait("s6.clockRun", detail: { "\(clock.debugWaitSnapshot()) | \(transport.debugWaitSnapshot())" }) {
+            await clock.run(
+                until: Timing.senderOpenTimeoutMs,
+                pendingCount: { transport.pendingStarts },
+                readyToAdvance: readyToAdvance,
+                stopWhen: { done.value }
+            )
+        }
+        let preCleanupNowMs = clock.nowMs()
+        let didFinishBeforeCleanup = done.value
+        diag.recordStep("s6:clockRunReturned(settled=\(clockSettled),nowMs=\(preCleanupNowMs),done=\(didFinishBeforeCleanup),entered=\(entered.value))")
+
+        var verdictFailure: String?
+        if !clockSettled {
+            verdictFailure = "mode=\(mode) virtual clock readiness barrier expired at \(preCleanupNowMs)ms (done=\(didFinishBeforeCleanup), \(clock.debugWaitSnapshot()), \(transport.debugWaitSnapshot()))"
+            client.close()
+        } else if !didFinishBeforeCleanup {
+            verdictFailure = "mode=\(mode) openSession did not complete by \(Timing.senderOpenTimeoutMs)ms deadline (nowMs=\(preCleanupNowMs), \(clock.debugWaitSnapshot()), \(transport.debugWaitSnapshot()))"
+            client.close()
+        }
+
+        // If `openTask` failed to finish before cleanup, drive any remaining close timers only AFTER
+        // recording `verdictFailure` so `openTask.value` can unwind cleanly without masking the failure.
+        if !done.value {
+            _ = await clock.run(
+                until: clock.nowMs() &+ 100,
+                pendingCount: { 0 },
+                wallTimeoutMs: 1_000,
+                stopWhen: { done.value }
+            )
+        }
+
+        let res = await diag.withWait("s6.awaitOpenTask", detail: {
+            "entered=\(entered.value),done=\(done.value) | \(clock.debugWaitSnapshot()) | \(transport.debugWaitSnapshot())"
+        }) {
+            await openTask.value
+        }
+
+        // Record the verdict strictly from virtual time captured at `openSession` completion,
+        // BEFORE closing the winning channel or advancing virtual time for cleanup!
+        if verdictFailure == nil {
+            guard let completedAtMs = openCompletedAtMs.value else {
+                verdictFailure = "mode=\(mode) missing completion timestamp for openSession (res=\(res))"
+                return verdictFailure
+            }
+            if mode == 0 {
+                if case .failure(.unavailable) = res, completedAtMs < Timing.senderOpenTimeoutMs {
+                    // expected early refusal on 3/3 ECONNREFUSED
+                } else {
+                    verdictFailure = "mode=0 (all ECONNREFUSED) expected early .failure(.unavailable) before \(Timing.senderOpenTimeoutMs)ms, got \(res) at \(completedAtMs)ms"
+                }
+            } else if expectedSuccess {
+                if case .success = res, completedAtMs < Timing.senderOpenTimeoutMs {
+                    // expected success strictly before 3000 ms open deadline
+                } else {
+                    verdictFailure = "mode=2 (recoverAtMs=\(recoverAtMs), missingIface=\(startMissingIface)) expected .success before \(Timing.senderOpenTimeoutMs)ms, got \(res) at \(completedAtMs)ms"
+                }
+            } else {
+                let counts = startedCounts.withLock { $0 }
+                let allStartedRefused = counts.started >= 3 && counts.refused == counts.started
+                if allStartedRefused {
+                    if case .failure(.unavailable) = res, completedAtMs < Timing.senderOpenTimeoutMs {
+                        // expected: >=3 really-started connects were ALL refused before deadline
+                    } else {
+                        verdictFailure = "mode=\(mode) expected early .failure(.unavailable) before \(Timing.senderOpenTimeoutMs)ms when all \(counts.started) started connects were refused, got \(res) at \(completedAtMs)ms"
+                    }
+                } else {
+                    if case .failure(.timeout) = res, completedAtMs == Timing.senderOpenTimeoutMs {
+                        // expected: transient errors / <3 started connects timed out at exact 3000 ms deadline
+                    } else {
+                        verdictFailure = "mode=\(mode) expected .failure(.timeout) at exact \(Timing.senderOpenTimeoutMs)ms deadline (started=\(counts.started), refused=\(counts.refused)), got \(res) at \(completedAtMs)ms"
+                    }
+                }
+            }
+        }
+
+        // Cleanup ONLY after recording the verdict.
         if case .success(let channel) = res {
             await channel.close()
         }
-        // Drain any remaining virtual async descriptor-close timers.
         if transport.openCount > 0 {
-            await clock.run(until: clock.nowMs() &+ 100, pendingCount: { 0 }, stopWhen: { transport.openCount == 0 })
+            diag.recordStep("s6:drainOpen(openCount=\(transport.openCount))")
+            let drained = await diag.withWait("s6.drainOpen", detail: { "\(clock.debugWaitSnapshot()) | \(transport.debugWaitSnapshot())" }) {
+                await clock.run(until: clock.nowMs() &+ 100, pendingCount: { 0 }, stopWhen: { transport.openCount == 0 })
+            }
+            if !drained && verdictFailure == nil {
+                verdictFailure = "mode=\(mode) cleanup drain failed to settle (openCount=\(transport.openCount))"
+            }
         }
+        diag.recordStep("s6:done")
 
+        if let verdictFailure {
+            return verdictFailure
+        }
         if transport.maxConcurrentOpen > 3 {
             return "mode=\(mode) exceeded 3 open sockets: max=\(transport.maxConcurrentOpen) asyncCloseDelayMs=\(asyncCloseDelayMs)"
         }
         if transport.openCount != 0 {
             return "mode=\(mode) leaked sockets after close: openCount=\(transport.openCount)"
-        }
-        if mode == 0 {
-            if case .failure(.unavailable) = res, clock.nowMs() < Timing.senderOpenTimeoutMs {
-                // expected early refusal on 3/3 ECONNREFUSED
-            } else {
-                return "mode=0 (all ECONNREFUSED) expected early .failure(.unavailable) before deadline, got \(res) at \(clock.nowMs())ms"
-            }
-        } else if expectedSuccess {
-            if case .success = res {
-                // expected
-            } else {
-                return "mode=2 (recoverAtMs=\(recoverAtMs), missingIface=\(startMissingIface)) expected .success, got \(res)"
-            }
-        } else {
-            let counts = startedCounts.withLock { $0 }
-            let allStartedRefused = counts.started >= 3 && counts.refused == counts.started
-            if allStartedRefused {
-                if case .failure(.unavailable) = res, clock.nowMs() < Timing.senderOpenTimeoutMs {
-                    // expected: >=3 really-started connects were ALL refused (pre-connect ENXIO/socket errors did not start connects)
-                } else {
-                    return "mode=\(mode) expected early .failure(.unavailable) when all \(counts.started) started connects were refused, got \(res) at \(clock.nowMs())ms"
-                }
-            } else {
-                if case .failure(.timeout) = res, clock.nowMs() >= Timing.senderOpenTimeoutMs {
-                    // expected: transient errors / <3 started connects kept trying until open deadline
-                } else {
-                    return "mode=\(mode) expected .failure(.timeout) at open deadline (started=\(counts.started), refused=\(counts.refused)), got \(res) at \(clock.nowMs())ms"
-                }
-            }
         }
         return nil
     }
@@ -1683,8 +2832,9 @@ final class SignalingStressTests: XCTestCase {
         transport: StressTransportListener,
         record: PeerRecord,
         clock: StressSignalingClock,
-        seed: UInt64
-    ) async {
+        seed: UInt64,
+        ioTimeoutMs: UInt64 = 2_000
+    ) async -> StressOfferDriverOutcome {
         var rng = SplitMix64(seed: seed)
         let pinned = PeerRecord(
             id: idR,
@@ -1700,18 +2850,49 @@ final class SignalingStressTests: XCTestCase {
               let helloFrame = try? FrameCodec.decodeSingle(helloBytes, requireKnownType: true)
         else {
             pair.client.close()
-            return
+            return .protocolFailure(step: "encodeHello", detail: "SessionInitiator.start failed")
         }
-        guard case .success = await pair.client.writeFrame(helloFrame, isFinal: false, timeoutMs: 2_000) else {
+        switch await pair.client.writeFrame(helloFrame, isFinal: false, timeoutMs: ioTimeoutMs) {
+        case .success:
+            break
+        case .failure(.timeout):
             pair.client.close()
-            return
-        }
-        guard case .success(let chalFrame) = await pair.client.readFrame(timeoutMs: 2_000),
-              case .readyForOffer = initiator.receiveChallenge(chalFrame, nowMs: clock.nowMs())
-        else {
+            return .timedOut(step: "writeHello")
+        case .failure(.cancelled):
             pair.client.close()
-            return
+            return .closedBeforeOffer(step: "writeHello")
+        case .failure(let err):
+            pair.client.close()
+            return .protocolFailure(step: "writeHello", detail: "\(err)")
         }
+
+        let chalFrame: WireFrame
+        switch await pair.client.readFrame(timeoutMs: ioTimeoutMs) {
+        case .success(let frame):
+            chalFrame = frame
+        case .failure(.timeout):
+            pair.client.close()
+            return .timedOut(step: "readChallenge")
+        case .failure(.cancelled):
+            pair.client.close()
+            return .closedBeforeOffer(step: "readChallenge")
+        case .failure(let err):
+            pair.client.close()
+            return .protocolFailure(step: "readChallenge", detail: "\(err)")
+        }
+
+        if chalFrame.rawType == FrameType.rejectPlain.rawValue {
+            pair.client.close()
+            return .expectedRejectedBeforeOffer(reason: chalFrame.body.first)
+        }
+        switch initiator.receiveChallenge(chalFrame, nowMs: clock.nowMs()) {
+        case .readyForOffer:
+            break
+        case .failed(let failure):
+            pair.client.close()
+            return .protocolFailure(step: "verifyChallenge", detail: "\(failure)")
+        }
+
         let sessionID = makeDeterministicUUID(&rng)
         guard case .sendOffer(let offerBytes, _) = initiator.buildOffer(
             session: sessionID,
@@ -1721,38 +2902,34 @@ final class SignalingStressTests: XCTestCase {
               let offerFrame = try? FrameCodec.decodeSingle(offerBytes, requireKnownType: true)
         else {
             pair.client.close()
-            return
+            return .protocolFailure(step: "encodeOffer", detail: "SessionInitiator.buildOffer failed")
         }
-        _ = await pair.client.writeFrame(offerFrame, isFinal: false, timeoutMs: 2_000)
-        // Leave connection open so Offer ticket stays held or completes with server reply/close.
+
+        switch await pair.client.writeFrame(offerFrame, isFinal: false, timeoutMs: ioTimeoutMs) {
+        case .success:
+            // Leave connection open so Offer ticket stays held or completes with server reply/close.
+            return .offerSent
+        case .failure(.timeout):
+            pair.client.close()
+            return .timedOut(step: "writeOffer")
+        case .failure(.cancelled):
+            pair.client.close()
+            return .closedBeforeOffer(step: "writeOffer")
+        case .failure(let err):
+            pair.client.close()
+            return .protocolFailure(step: "writeOffer", detail: "\(err)")
+        }
     }
 
-    private static func driveClientPairing(
+    private static func driveClientPairingReturningOutcome(
         pair: StressPair,
         transport: StressTransportListener,
         deviceID: DeviceID,
         code: PairingCode,
         port: UInt16,
-        clock: StressSignalingClock
-    ) async {
-        _ = await driveClientPairingReturningRecord(
-            pair: pair,
-            transport: transport,
-            deviceID: deviceID,
-            code: code,
-            port: port,
-            clock: clock
-        )
-    }
-
-    private static func driveClientPairingReturningRecord(
-        pair: StressPair,
-        transport: StressTransportListener,
-        deviceID: DeviceID,
-        code: PairingCode,
-        port: UInt16,
-        clock: StressSignalingClock
-    ) async -> PeerRecord? {
+        clock: StressSignalingClock,
+        ioTimeoutMs: UInt64 = 2_000
+    ) async -> StressPairingDriverOutcome {
         let clientStore = InMemoryPairingStore()
         let endpoint = try! PairingEndpoint(host: serverIP, port: port)
         var initiator = PairingInitiator(
@@ -1765,27 +2942,127 @@ final class SignalingStressTests: XCTestCase {
         transport.accept(pair.server)
 
         guard case .sendFrame(let initBytes, _) = initiator.start(nowMs: clock.nowMs()),
-              let initFrame = try? FrameCodec.decodeSingle(initBytes, requireKnownType: true),
-              case .success = await pair.client.writeFrame(initFrame, isFinal: false, timeoutMs: 2_000),
-              case .success(let respFrame) = await pair.client.readFrame(timeoutMs: 2_000),
-              case .sendFrame(let confirmIBytes, _) = initiator.receive(respFrame, nowMs: clock.nowMs()),
-              let confirmIFrame = try? FrameCodec.decodeSingle(confirmIBytes, requireKnownType: true),
-              case .success = await pair.client.writeFrame(confirmIFrame, isFinal: false, timeoutMs: 2_000),
-              case .success(let confirmRFrame) = await pair.client.readFrame(timeoutMs: 2_000),
-              case .completed(_, let doneBytes) = initiator.receive(confirmRFrame, nowMs: clock.nowMs()),
+              let initFrame = try? FrameCodec.decodeSingle(initBytes, requireKnownType: true)
+        else {
+            pair.client.close()
+            return .protocolFailure(step: "encodePairInit", detail: "PairingInitiator.start failed")
+        }
+        switch await pair.client.writeFrame(initFrame, isFinal: false, timeoutMs: ioTimeoutMs) {
+        case .success: break
+        case .failure(.timeout):
+            pair.client.close()
+            return .timedOut(step: "writePairInit")
+        case .failure(.cancelled):
+            pair.client.close()
+            return .closedByPeer(step: "writePairInit")
+        case .failure(let err):
+            pair.client.close()
+            return .protocolFailure(step: "writePairInit", detail: "\(err)")
+        }
+
+        let respFrame: WireFrame
+        switch await pair.client.readFrame(timeoutMs: ioTimeoutMs) {
+        case .success(let f):
+            respFrame = f
+        case .failure(.timeout):
+            pair.client.close()
+            return .timedOut(step: "readPairResp")
+        case .failure(.cancelled):
+            pair.client.close()
+            return .closedByPeer(step: "readPairResp")
+        case .failure(let err):
+            pair.client.close()
+            return .protocolFailure(step: "readPairResp", detail: "\(err)")
+        }
+        if respFrame.rawType == FrameType.pairReject.rawValue {
+            pair.client.close()
+            return .expectedRejected(step: "readPairResp", reason: respFrame.body.first)
+        }
+        guard case .sendFrame(let confirmIBytes, _) = initiator.receive(respFrame, nowMs: clock.nowMs()),
+              let confirmIFrame = try? FrameCodec.decodeSingle(confirmIBytes, requireKnownType: true)
+        else {
+            pair.client.close()
+            return .protocolFailure(step: "receivePairResp", detail: "unexpected frame \(respFrame.rawType)")
+        }
+
+        switch await pair.client.writeFrame(confirmIFrame, isFinal: false, timeoutMs: ioTimeoutMs) {
+        case .success: break
+        case .failure(.timeout):
+            pair.client.close()
+            return .timedOut(step: "writePairConfirmI")
+        case .failure(.cancelled):
+            pair.client.close()
+            return .closedByPeer(step: "writePairConfirmI")
+        case .failure(let err):
+            pair.client.close()
+            return .protocolFailure(step: "writePairConfirmI", detail: "\(err)")
+        }
+
+        let confirmRFrame: WireFrame
+        switch await pair.client.readFrame(timeoutMs: ioTimeoutMs) {
+        case .success(let f):
+            confirmRFrame = f
+        case .failure(.timeout):
+            pair.client.close()
+            return .timedOut(step: "readPairConfirmR")
+        case .failure(.cancelled):
+            pair.client.close()
+            return .closedByPeer(step: "readPairConfirmR")
+        case .failure(let err):
+            pair.client.close()
+            return .protocolFailure(step: "readPairConfirmR", detail: "\(err)")
+        }
+        if confirmRFrame.rawType == FrameType.pairReject.rawValue {
+            pair.client.close()
+            return .expectedRejected(step: "readPairConfirmR", reason: confirmRFrame.body.first)
+        }
+        guard case .completed(_, let doneBytes) = initiator.receive(confirmRFrame, nowMs: clock.nowMs()),
               let doneFrame = try? FrameCodec.decodeSingle(doneBytes, requireKnownType: true)
         else {
             pair.client.close()
-            return nil
+            return .protocolFailure(step: "receivePairConfirmR", detail: "unexpected frame \(confirmRFrame.rawType)")
         }
-        _ = await pair.client.writeFrame(doneFrame, isFinal: true, timeoutMs: 2_000)
+
+        switch await pair.client.writeFrame(doneFrame, isFinal: true, timeoutMs: ioTimeoutMs) {
+        case .success:
+            break
+        case .failure(.unavailable) where pair.dropClientFinalWrite:
+            // Deliberately injected drop of PairDone to leave pending staged on the server.
+            break
+        case .failure(.timeout):
+            pair.client.close()
+            return .timedOut(step: "writePairDone")
+        case .failure(.cancelled):
+            pair.client.close()
+            return .closedByPeer(step: "writePairDone")
+        case .failure(let err):
+            pair.client.close()
+            return .protocolFailure(step: "writePairDone", detail: "\(err)")
+        }
+
         // Wait for server EOF after PairDone processing (unless client dropped final write).
         if !pair.dropClientFinalWrite {
-            _ = await pair.client.readFrame(timeoutMs: 2_000)
+            switch await pair.client.readFrame(timeoutMs: ioTimeoutMs) {
+            case .failure(.cancelled):
+                break // Expected clean server EOF after PairDone or revocation
+            case .failure(.timeout):
+                pair.client.close()
+                return .timedOut(step: "awaitServerEOF")
+            case .success(let unexpected):
+                pair.client.close()
+                return .protocolFailure(step: "awaitServerEOF", detail: "unexpected frame \(unexpected.rawType)")
+            case .failure(let err):
+                pair.client.close()
+                return .protocolFailure(step: "awaitServerEOF", detail: "\(err)")
+            }
         }
         pair.client.close()
-        guard let saved = try? clientStore.load().active.first else { return nil }
-        return PeerRecord(id: deviceID, revision: saved.revision, name: "iPadP", key: saved.key, endpoint: nil)
+        guard let saved = try? clientStore.load().active.first,
+              let rec = PeerRecord(id: deviceID, revision: saved.revision, name: "iPadP", key: saved.key, endpoint: nil)
+        else {
+            return .protocolFailure(step: "loadClientStore", detail: "missing locally committed record")
+        }
+        return .completed(rec)
     }
 }
 
@@ -1908,6 +3185,18 @@ private final class StressGate: Sendable {
             w.resume()
         }
     }
+
+    func debugState() -> String {
+        state.withLockIfAvailable { s in
+            "StressGate(entered=\(s.entered),released=\(s.released),abandoned=\(s.abandoned),hasEnterWaiter=\(s.enterWaiter != nil),releaseWaiters=\(s.releaseWaiters.count))"
+        } ?? "StressGate(<LOCK_HELD>)"
+    }
+
+    func withLockHeldForTesting(_ body: @Sendable () -> Void) {
+        state.withLock { _ in
+            body()
+        }
+    }
 }
 
 private final class StressSignal: Sendable {
@@ -1938,6 +3227,12 @@ private final class StressSignal: Sendable {
             if done { cont.resume() }
         }
     }
+
+    func debugState() -> String {
+        state.withLockIfAvailable { s in
+            "StressSignal(signaled=\(s.signaled),waiters=\(s.waiters.count))"
+        } ?? "StressSignal(<LOCK_HELD>)"
+    }
 }
 
 private final class StressDescriptorTracker: Sendable {
@@ -1950,6 +3245,12 @@ private final class StressDescriptorTracker: Sendable {
 
     var openConnectionCount: Int { counts.withLock { $0.openConnections } }
     var openListenerCount: Int { counts.withLock { $0.openListeners } }
+
+    func debugSummaryNonBlocking() -> String {
+        counts.withLockIfAvailable { c in
+            "openConns=\(c.openConnections),openListeners=\(c.openListeners)"
+        } ?? "<LOCK_HELD>"
+    }
 
     func connectionOpened() { counts.withLock { $0.openConnections += 1 } }
     func connectionClosed() { counts.withLock { $0.openConnections -= 1 } }
@@ -2112,6 +3413,10 @@ private final class StressPair: Sendable {
         self.client = c
         self.server = s
     }
+
+    func debugState() -> String {
+        "client=\(client.debugState()) | server=\(server.debugState())"
+    }
 }
 
 /// Zero-sleep in-memory framed connection with exact open/close descriptor accounting.
@@ -2126,16 +3431,44 @@ private final class StressEndpointConnection: SignalingConnection, @unchecked Se
         weak var peer: StressEndpointConnection?
         var closed = false
         var holdFinalWrite: Bool
+        var sawOfferFrame = false
         var incoming: [WireFrame] = []
         var peerClosed = false
+        var nextReadToken: UInt64 = 0
+        var activeReadToken: UInt64?
         var readWaiter: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?
+        var readTimer: DispatchSourceTimer?
         var watchHandler: (@Sendable (SignalFailure) -> Void)?
         var heldFinalWrite: (frame: WireFrame, completion: @Sendable (Result<Void, SignalFailure>) -> Void)?
+        var onCloseCallbacks: [@Sendable () -> Void] = []
     }
 
     private let state: OSAllocatedUnfairLock<State>
 
     var isClosedSnapshot: Bool { state.withLock { $0.closed } }
+
+    func setOnClose(_ callback: @escaping @Sendable () -> Void) {
+        let alreadyClosed = state.withLock { s -> Bool in
+            if s.closed { return true }
+            s.onCloseCallbacks.append(callback)
+            return false
+        }
+        if alreadyClosed {
+            callback()
+        }
+    }
+
+    func debugState() -> String {
+        state.withLockIfAvailable { s in
+            "EP(closed=\(s.closed),peerClosed=\(s.peerClosed),inQ=\(s.incoming.count),sawOffer=\(s.sawOfferFrame),readWaiter=\(s.readWaiter != nil),watch=\(s.watchHandler != nil),holdFinal=\(s.holdFinalWrite),heldWrite=\(s.heldFinalWrite != nil))"
+        } ?? "EP(<LOCK_HELD>)"
+    }
+
+    func withLockHeldForTesting(_ body: @Sendable () -> Void) {
+        state.withLock { _ in
+            body()
+        }
+    }
 
     init(
         tracker: StressDescriptorTracker,
@@ -2176,24 +3509,86 @@ private final class StressEndpointConnection: SignalingConnection, @unchecked Se
     }
 
     func readFrame(timeoutMs: UInt64) async -> Result<WireFrame, SignalFailure> {
-        await withCheckedContinuation { cont in
-            let immediate: Result<WireFrame, SignalFailure>? = state.withLock { s in
-                if s.closed { return .failure(.cancelled) }
-                if !s.incoming.isEmpty { return .success(s.incoming.removeFirst()) }
-                if s.peerClosed { return .failure(.cancelled) }
-                s.readWaiter = cont
-                return nil
-            }
-            if let immediate {
-                cont.resume(returning: immediate)
-            }
+        if let immediate: Result<WireFrame, SignalFailure> = state.withLock({ s in
+            if s.closed || Task.isCancelled { return .failure(.cancelled) }
+            if !s.incoming.isEmpty { return .success(s.incoming.removeFirst()) }
+            if s.peerClosed { return .failure(.cancelled) }
+            return nil
+        }) {
+            return immediate
         }
+
+        let token: UInt64 = state.withLock { s in
+            s.nextReadToken &+= 1
+            return s.nextReadToken
+        }
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let (immediate, timer): (Result<WireFrame, SignalFailure>?, DispatchSourceTimer?) = state.withLock { s in
+                    if s.closed || Task.isCancelled { return (.failure(.cancelled), nil) }
+                    if !s.incoming.isEmpty { return (.success(s.incoming.removeFirst()), nil) }
+                    if s.peerClosed { return (.failure(.cancelled), nil) }
+                    s.activeReadToken = token
+                    s.readWaiter = cont
+                    let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+                    t.schedule(deadline: .now() + .milliseconds(Int(min(timeoutMs, 86_400_000))))
+                    t.setEventHandler { [weak self] in
+                        self?.timeoutRead(token: token)
+                    }
+                    s.readTimer = t
+                    return (nil, t)
+                }
+                if let immediate {
+                    cont.resume(returning: immediate)
+                } else {
+                    timer?.resume()
+                }
+            }
+        } onCancel: {
+            self.cancelRead(token: token)
+        }
+    }
+
+    private func timeoutRead(token: UInt64) {
+        let (waiter, timer) = state.withLock { s -> (CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?, DispatchSourceTimer?) in
+            guard s.activeReadToken == token else { return (nil, nil) }
+            s.activeReadToken = nil
+            let w = s.readWaiter
+            s.readWaiter = nil
+            let t = s.readTimer
+            s.readTimer = nil
+            return (w, t)
+        }
+        timer?.cancel()
+        if waiter != nil {
+            close()
+        }
+        waiter?.resume(returning: .failure(.timeout))
+    }
+
+    private func cancelRead(token: UInt64) {
+        let (waiter, timer) = state.withLock { s -> (CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?, DispatchSourceTimer?) in
+            guard s.activeReadToken == token else { return (nil, nil) }
+            s.activeReadToken = nil
+            let w = s.readWaiter
+            s.readWaiter = nil
+            let t = s.readTimer
+            s.readTimer = nil
+            return (w, t)
+        }
+        timer?.cancel()
+        waiter?.resume(returning: .failure(.cancelled))
     }
 
     func writeFrame(_ frame: WireFrame, isFinal: Bool, timeoutMs: UInt64) async -> Result<Void, SignalFailure> {
         let waiter = EnqueuedWriteWaiter()
-        enqueueWriteFrame(frame, isFinal: isFinal, timeoutMs: timeoutMs) { waiter.resolve($0) }
-        return await waiter.wait()
+        return await withTaskCancellationHandler {
+            enqueueWriteFrame(frame, isFinal: isFinal, timeoutMs: timeoutMs) { waiter.resolve($0) }
+            return await waiter.wait()
+        } onCancel: {
+            self.close()
+        }
     }
 
     func enqueueWriteFrame(
@@ -2210,7 +3605,9 @@ private final class StressEndpointConnection: SignalingConnection, @unchecked Se
         let (peer, held): (StressEndpointConnection?, Bool) = state.withLock { s in
             s.watchHandler = nil
             if s.closed { return (nil, false) }
-            if isFinal && s.holdFinalWrite {
+            // Only hold post-Offer final writes (`Answer`/`Reject`/`RejectPlain` replies), never
+            // pre-Offer `Hello` rejections while the stress driver synchronously awaits Offer setup.
+            if isFinal && s.holdFinalWrite && s.sawOfferFrame {
                 s.heldFinalWrite = (frame, completion)
                 return (s.peer, true)
             }
@@ -2275,26 +3672,35 @@ private final class StressEndpointConnection: SignalingConnection, @unchecked Se
     }
 
     func close() {
-        let (didClose, waiter, peer, held) = state.withLock { s -> (
+        let (didClose, waiter, readTimer, peer, held, closeCallbacks) = state.withLock { s -> (
             Bool,
             CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?,
+            DispatchSourceTimer?,
             StressEndpointConnection?,
-            (@Sendable (Result<Void, SignalFailure>) -> Void)?
+            (@Sendable (Result<Void, SignalFailure>) -> Void)?,
+            [@Sendable () -> Void]
         ) in
-            if s.closed { return (false, nil, nil, nil) }
+            if s.closed { return (false, nil, nil, nil, nil, []) }
             s.closed = true
             s.watchHandler = nil
+            s.activeReadToken = nil
             let w = s.readWaiter
             s.readWaiter = nil
+            let rt = s.readTimer
+            s.readTimer = nil
             let h = s.heldFinalWrite?.completion
             s.heldFinalWrite = nil
-            return (true, w, s.peer, h)
+            let cbs = s.onCloseCallbacks
+            s.onCloseCallbacks.removeAll()
+            return (true, w, rt, s.peer, h, cbs)
         }
         guard didClose else { return }
+        readTimer?.cancel()
         tracker.connectionClosed()
         waiter?.resume(returning: .failure(.cancelled))
         held?(.failure(.cancelled))
         peer?.notifyPeerClosed()
+        for cb in closeCallbacks { cb() }
     }
 
     func closeAndWaitForDescriptorClosed() async {
@@ -2302,45 +3708,58 @@ private final class StressEndpointConnection: SignalingConnection, @unchecked Se
     }
 
     private func deliver(frame: WireFrame, isFinal: Bool) {
-        let (waiter, watcher) = state.withLock { s -> (
+        let (waiter, readTimer, watcher) = state.withLock { s -> (
             CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?,
+            DispatchSourceTimer?,
             (@Sendable (SignalFailure) -> Void)?
         ) in
-            if s.closed { return (nil, nil) }
+            if s.closed { return (nil, nil, nil) }
+            if frame.rawType == FrameType.offer.rawValue {
+                s.sawOfferFrame = true
+            }
             if let w = s.readWaiter {
                 s.readWaiter = nil
+                s.activeReadToken = nil
+                let rt = s.readTimer
+                s.readTimer = nil
                 if isFinal { s.peerClosed = true }
-                return (w, nil)
+                return (w, rt, nil)
             }
             s.incoming.append(frame)
             if isFinal { s.peerClosed = true }
             if let wh = s.watchHandler {
                 s.watchHandler = nil
-                return (nil, wh)
+                return (nil, nil, wh)
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
+        readTimer?.cancel()
         waiter?.resume(returning: .success(frame))
         watcher?(.malformed)
     }
 
     private func notifyPeerClosed() {
-        let (waiter, watcher) = state.withLock { s -> (
+        let (waiter, readTimer, watcher) = state.withLock { s -> (
             CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?,
+            DispatchSourceTimer?,
             (@Sendable (SignalFailure) -> Void)?
         ) in
             s.peerClosed = true
-            if s.closed { return (nil, nil) }
+            if s.closed { return (nil, nil, nil) }
             if let w = s.readWaiter, s.incoming.isEmpty {
                 s.readWaiter = nil
-                return (w, nil)
+                s.activeReadToken = nil
+                let rt = s.readTimer
+                s.readTimer = nil
+                return (w, rt, nil)
             }
             if let wh = s.watchHandler {
                 s.watchHandler = nil
-                return (nil, wh)
+                return (nil, nil, wh)
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
+        readTimer?.cancel()
         waiter?.resume(returning: .failure(.cancelled))
         watcher?(.cancelled)
     }
@@ -2365,6 +3784,12 @@ private final class StressTransportListener: SignalingTransportListener, @unchec
 
     var isStopped: Bool { state.withLock { $0.stopped } }
     var isDescriptorOpen: Bool { state.withLock { $0.descriptorOpen } }
+
+    func debugSummaryNonBlocking(index: Int) -> String {
+        state.withLockIfAvailable { s in
+            "L\(index)(p=\(port),stopped=\(s.stopped))"
+        } ?? "L\(index)(p=\(port),<LOCK_HELD>)"
+    }
 
     init(
         port: UInt16,
@@ -2532,11 +3957,12 @@ private final class StressTransportListenerFactory: SignalingTransportListenerFa
     }
 
     func debugSummary() -> String {
-        state.withLock { s in
-            s.created.enumerated().map { idx, l in
-                "L\(idx)(p=\(l.port),stopped=\(l.isStopped))"
-            }.joined(separator: ";")
+        guard let listeners = state.withLockIfAvailable({ $0.created }) else {
+            return "Transports(<LOCK_HELD>)"
         }
+        return listeners.enumerated().map { idx, l in
+            l.debugSummaryNonBlocking(index: idx)
+        }.joined(separator: ";")
     }
 }
 
@@ -2625,6 +4051,10 @@ private actor StressAuthorityProxy: SignalingAdmissionAuthority {
 
     var pendingTicketCount: Int {
         get async { await inner.pendingTicketCount }
+    }
+
+    var inFlightPeerRefreshSubscriberCount: Int {
+        get async { await inner.inFlightPeerRefreshSubscriberCount }
     }
 
     func attachListenerHooks(_ hooks: AdmissionAuthorityListenerHooks?) async {
@@ -2724,12 +4154,14 @@ private actor StressAuthorityProxy: SignalingAdmissionAuthority {
         remoteIP: String,
         expectedSelfAddress: String,
         listenerGeneration: UInt64,
+        timeoutMs: UInt64,
         provider: any TailscaleIdentityProvider
     ) async -> PeerRefreshBeginOutcome {
         await inner.beginOrJoinPeerRefresh(
             remoteIP: remoteIP,
             expectedSelfAddress: expectedSelfAddress,
             listenerGeneration: listenerGeneration,
+            timeoutMs: timeoutMs,
             provider: provider
         )
     }
@@ -2808,10 +4240,6 @@ private actor StressAuthorityProxy: SignalingAdmissionAuthority {
             reply: reply,
             frameWaitTimeoutMs: frameWaitTimeoutMs
         )
-    }
-
-    func finishInFlightWrite(connectionID: UUID) async {
-        await inner.finishInFlightWrite(connectionID: connectionID)
     }
 
     func cancelTicket(_ ticket: UUID) async -> (connectionID: UUID, connection: any SignalingConnection)? {
@@ -2976,5 +4404,393 @@ private final class StressControlledExchange: AuthorityOfferAcceptingExchange, @
 
     func abort(waitToken: UInt64?, reason: SignalFailure) async {
         await inner.abort(waitToken: waitToken, reason: reason)
+    }
+}
+
+// MARK: - Stress Watchdog & Outstanding Wait Diagnostics
+
+private final class StressSequenceDiagnostics: Sendable {
+    private struct ActiveWait {
+        let id: UInt64
+        let label: String
+        let startedAtNs: UInt64
+        let detail: @Sendable () -> String
+    }
+
+    private struct State {
+        var scenario: Int = -1
+        var lastProgressNs: UInt64
+        var steps: [String] = []
+        var nextWaitID: UInt64 = 1
+        var activeWaits: [UInt64: ActiveWait] = [:]
+        var debugProviders: [(label: String, provider: @Sendable () -> String)] = []
+    }
+
+    let shard: Int
+    let baseSeed: UInt64
+    let sequenceIndex: Int
+    let sequenceSeed: UInt64
+    let startedAtNs: UInt64
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(shard: Int, baseSeed: UInt64, sequenceIndex: Int, sequenceSeed: UInt64) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        self.shard = shard
+        self.baseSeed = baseSeed
+        self.sequenceIndex = sequenceIndex
+        self.sequenceSeed = sequenceSeed
+        self.startedAtNs = now
+        self.state = OSAllocatedUnfairLock(initialState: State(lastProgressNs: now))
+    }
+
+    var lastProgressNs: UInt64 {
+        state.withLock { $0.lastProgressNs }
+    }
+
+    func lastProgressNsNonBlocking() -> UInt64? {
+        state.withLockIfAvailable { $0.lastProgressNs }
+    }
+
+    func setScenario(_ scenario: Int) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        state.withLock { s in
+            s.scenario = scenario
+            s.lastProgressNs = now
+        }
+    }
+
+    func recordStep(_ step: String) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let relMs = (now >= startedAtNs) ? ((now - startedAtNs) / 1_000_000) : 0
+        state.withLock { s in
+            s.lastProgressNs = now
+            s.steps.append("+\(relMs)ms:\(step)")
+        }
+    }
+
+    func addProvider(_ label: String, _ provider: @escaping @Sendable () -> String) {
+        state.withLock { s in
+            s.debugProviders.append((label, provider))
+        }
+    }
+
+    func withWait<T>(
+        _ label: String,
+        detail: @escaping @Sendable () -> String = { "" },
+        _ body: () async -> T
+    ) async -> T {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let waitID: UInt64 = state.withLock { s in
+            let id = s.nextWaitID
+            s.nextWaitID &+= 1
+            s.lastProgressNs = now
+            s.activeWaits[id] = ActiveWait(id: id, label: label, startedAtNs: now, detail: detail)
+            return id
+        }
+        defer {
+            let endNow = DispatchTime.now().uptimeNanoseconds
+            state.withLock { s in
+                _ = s.activeWaits.removeValue(forKey: waitID)
+                s.lastProgressNs = endNow
+            }
+        }
+        return await body()
+    }
+
+    func dump(nowNs: UInt64) -> String {
+        guard let snap = state.withLockIfAvailable({ s in
+            (
+                s.scenario,
+                s.lastProgressNs,
+                s.steps,
+                Array(s.activeWaits.values).sorted { $0.id < $1.id },
+                s.debugProviders
+            )
+        }) else {
+            let elapsedMs = (nowNs >= startedAtNs) ? ((nowNs - startedAtNs) / 1_000_000) : 0
+            return "shard=\(shard) baseSeed=\(String(format: "0x%016llx", baseSeed)) sequence=\(sequenceIndex) seqSeed=\(String(format: "0x%016llx", sequenceSeed)) elapsedMs=\(elapsedMs) diagState=<LOCK_HELD>"
+        }
+        let (scenario, lastNs, steps, waits, providers) = snap
+        let elapsedMs = (nowNs >= startedAtNs) ? ((nowNs - startedAtNs) / 1_000_000) : 0
+        let stallMs = (nowNs >= lastNs) ? ((nowNs - lastNs) / 1_000_000) : 0
+        var lines: [String] = []
+        lines.append(
+            "shard=\(shard) baseSeed=\(String(format: "0x%016llx", baseSeed)) "
+                + "sequence=\(sequenceIndex) seqSeed=\(String(format: "0x%016llx", sequenceSeed)) "
+                + "scenario=\(scenario) elapsedMs=\(elapsedMs) stallMs=\(stallMs)"
+        )
+        lines.append("  steps=[\(steps.joined(separator: " -> "))]")
+        if waits.isEmpty {
+            lines.append("  outstandingWaits=[<none registered>]")
+        } else {
+            lines.append("  outstandingWaits (\(waits.count)):")
+            for w in waits {
+                let wMs = (nowNs >= w.startedAtNs) ? ((nowNs - w.startedAtNs) / 1_000_000) : 0
+                let extra = w.detail()
+                if extra.isEmpty {
+                    lines.append("    - wait#\(w.id) \(w.label) waitingMs=\(wMs)")
+                } else {
+                    lines.append("    - wait#\(w.id) \(w.label) waitingMs=\(wMs) state={\(extra)}")
+                }
+            }
+        }
+        if !providers.isEmpty {
+            lines.append("  waitPrimitives (\(providers.count)):")
+            for p in providers {
+                lines.append("    * \(p.label): \(p.provider())")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+private final class StressWatchdogCoordinator: Sendable {
+    enum Outcome: Sendable {
+        case completed
+        case failed(String)
+        case watchdogTimeout(String)
+    }
+
+    private struct ShardMonitor {
+        var initialStartNs: UInt64
+        var lastObservedProgressNs: UInt64
+        var diagnostics: StressSequenceDiagnostics?
+    }
+
+    private struct State {
+        var monitoredShards: [Int: ShardMonitor] = [:]
+        var finishedShards: Set<Int> = []
+        var shardTasks: [Int: Task<Void, Never>] = [:]
+        var resolved = false
+        var shouldStop = false
+        var outcome: Outcome?
+        var continuation: CheckedContinuation<Outcome, Never>?
+        var timer: DispatchSourceTimer?
+    }
+
+    private let baseSeed: UInt64
+    private let shardCount: Int
+    private let watchdogTimeoutNs: UInt64
+    private let queue = DispatchQueue(label: "MicLinkSignaling.StressWatchdog", qos: .userInteractive)
+    private let cancelQueue = DispatchQueue(label: "MicLinkSignaling.StressWatchdog.Cancel", qos: .utility)
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(baseSeed: UInt64, shardCount: Int, watchdogTimeoutNs: UInt64) {
+        self.baseSeed = baseSeed
+        self.shardCount = shardCount
+        self.watchdogTimeoutNs = watchdogTimeoutNs
+    }
+
+    var shouldStop: Bool {
+        state.withLock { $0.shouldStop }
+    }
+
+    func registerShardTask(shard: Int, task: Task<Void, Never>) {
+        let cancelNow = state.withLock { s -> Bool in
+            if s.shouldStop { return true }
+            s.shardTasks[shard] = task
+            return false
+        }
+        if cancelNow {
+            cancelQueue.async { task.cancel() }
+        }
+    }
+
+    func beginSequence(shard: Int, diagnostics: StressSequenceDiagnostics) {
+        state.withLock { s in
+            guard !s.finishedShards.contains(shard) else { return }
+            if var monitor = s.monitoredShards[shard] {
+                monitor.diagnostics = diagnostics
+                monitor.lastObservedProgressNs = max(monitor.lastObservedProgressNs, diagnostics.startedAtNs)
+                s.monitoredShards[shard] = monitor
+            } else {
+                s.monitoredShards[shard] = ShardMonitor(
+                    initialStartNs: diagnostics.startedAtNs,
+                    lastObservedProgressNs: diagnostics.startedAtNs,
+                    diagnostics: diagnostics
+                )
+            }
+        }
+    }
+
+    func markShardFinished(_ shard: Int) {
+        let toFinish: (CheckedContinuation<Outcome, Never>?, DispatchSourceTimer?, Outcome)? = state.withLock { s in
+            s.monitoredShards.removeValue(forKey: shard)
+            s.finishedShards.insert(shard)
+            guard !s.resolved, s.finishedShards.count >= shardCount else { return nil }
+            s.resolved = true
+            s.shouldStop = true
+            let out = s.outcome ?? .completed
+            s.outcome = out
+            let cont = s.continuation
+            s.continuation = nil
+            let t = s.timer
+            s.timer = nil
+            return (cont, t, out)
+        }
+        if let (cont, timer, out) = toFinish {
+            timer?.cancel()
+            cont?.resume(returning: out)
+        }
+    }
+
+    func signalFailure(_ report: String) {
+        let toFinish: (CheckedContinuation<Outcome, Never>?, DispatchSourceTimer?, [Task<Void, Never>])? = state.withLock { s in
+            s.shouldStop = true
+            guard !s.resolved else { return nil }
+            s.resolved = true
+            s.outcome = .failed(report)
+            let cont = s.continuation
+            s.continuation = nil
+            let t = s.timer
+            s.timer = nil
+            let tasks = Array(s.shardTasks.values)
+            return (cont, t, tasks)
+        }
+        if let (cont, timer, tasks) = toFinish {
+            timer?.cancel()
+            // Resume XCTest FIRST, then cancel worker tasks separately so a blocked
+            // cancellation handler cannot stall failure delivery.
+            cont?.resume(returning: .failed(report))
+            if !tasks.isEmpty {
+                cancelQueue.async {
+                    for task in tasks { task.cancel() }
+                }
+            }
+        }
+    }
+
+    func run(_ launchShards: @Sendable (StressWatchdogCoordinator) -> Void) async -> Outcome {
+        await withCheckedContinuation { continuation in
+            let launchNowNs = DispatchTime.now().uptimeNanoseconds
+            let immediate: Outcome? = state.withLock { s in
+                if let existing = s.outcome {
+                    return existing
+                }
+                // Register every shard's initial deadline BEFORE launching any shard task so
+                // a shard that never reaches `beginSequence` is still monitored and timed out.
+                for shard in 0..<shardCount where !s.finishedShards.contains(shard) {
+                    if s.monitoredShards[shard] == nil {
+                        s.monitoredShards[shard] = ShardMonitor(
+                            initialStartNs: launchNowNs,
+                            lastObservedProgressNs: launchNowNs,
+                            diagnostics: nil
+                        )
+                    }
+                }
+                s.continuation = continuation
+                return nil
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
+                return
+            }
+
+            let pollMs = max(20, min(200, Int(watchdogTimeoutNs / 4_000_000)))
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + .milliseconds(pollMs), repeating: .milliseconds(pollMs))
+            timer.setEventHandler { [weak self] in
+                self?.checkWatchdog()
+            }
+            let startTimer = state.withLock { s -> Bool in
+                guard !s.resolved else { return false }
+                s.timer = timer
+                return true
+            }
+            if startTimer {
+                timer.resume()
+            } else {
+                timer.cancel()
+                timer.resume()
+            }
+
+            launchShards(self)
+        }
+    }
+
+    private func checkWatchdog() {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        struct ShardCheckEntry {
+            let shard: Int
+            let initialStartNs: UInt64
+            let diagnostics: StressSequenceDiagnostics?
+            let lastProgressNs: UInt64
+            let isStalled: Bool
+        }
+
+        let entries: [ShardCheckEntry] = state.withLock { s in
+            guard !s.resolved else { return [] }
+            return s.monitoredShards.keys.sorted().compactMap { shard -> ShardCheckEntry? in
+                guard var monitor = s.monitoredShards[shard] else { return nil }
+                if let liveProgressNs = monitor.diagnostics?.lastProgressNsNonBlocking() {
+                    monitor.lastObservedProgressNs = max(monitor.lastObservedProgressNs, liveProgressNs)
+                    s.monitoredShards[shard] = monitor
+                }
+                let lastNs = monitor.lastObservedProgressNs
+                let stalled = nowNs >= lastNs && (nowNs - lastNs) >= watchdogTimeoutNs
+                return ShardCheckEntry(
+                    shard: shard,
+                    initialStartNs: monitor.initialStartNs,
+                    diagnostics: monitor.diagnostics,
+                    lastProgressNs: lastNs,
+                    isStalled: stalled
+                )
+            }
+        }
+        let stalledEntries = entries.filter(\.isStalled)
+        guard !stalledEntries.isEmpty else { return }
+
+        // Build timeout report using independently maintained progress data + strictly non-blocking
+        // snapshot providers (every provider uses trylock / `withLockIfAvailable`).
+        var reportLines: [String] = []
+        reportLines.append(
+            "=== WATCHDOG STALL DETECTED (baseSeed=\(String(format: "0x%016llx", baseSeed)), stalledShards=\(stalledEntries.count)/\(entries.count)) ==="
+        )
+        for entry in stalledEntries {
+            if let diag = entry.diagnostics {
+                reportLines.append("[STALLED]\n\(diag.dump(nowNs: nowNs))")
+            } else {
+                let stallMs = (nowNs >= entry.initialStartNs) ? ((nowNs - entry.initialStartNs) / 1_000_000) : 0
+                reportLines.append(
+                    "[STALLED NOT_STARTED]\nshard=\(entry.shard) baseSeed=\(String(format: "0x%016llx", baseSeed)) never reached beginSequence; stallMs=\(stallMs)"
+                )
+            }
+        }
+        let stalledShards = Set(stalledEntries.map(\.shard))
+        for entry in entries where !stalledShards.contains(entry.shard) {
+            if let diag = entry.diagnostics {
+                reportLines.append("[OTHER ACTIVE SHARD]\n\(diag.dump(nowNs: nowNs))")
+            } else {
+                let elapsedMs = (nowNs >= entry.initialStartNs) ? ((nowNs - entry.initialStartNs) / 1_000_000) : 0
+                reportLines.append(
+                    "[OTHER SHARD NOT_STARTED]\nshard=\(entry.shard) elapsedMs=\(elapsedMs)"
+                )
+            }
+        }
+        let report = reportLines.joined(separator: "\n")
+
+        let toFinish: (CheckedContinuation<Outcome, Never>?, DispatchSourceTimer?, [Task<Void, Never>])? = state.withLock { s in
+            guard !s.resolved else { return nil }
+            s.resolved = true
+            s.shouldStop = true
+            s.outcome = .watchdogTimeout(report)
+            let cont = s.continuation
+            s.continuation = nil
+            let t = s.timer
+            s.timer = nil
+            let tasks = Array(s.shardTasks.values)
+            return (cont, t, tasks)
+        }
+        if let (cont, timer, tasks) = toFinish {
+            timer?.cancel()
+            // Resolve XCTest FIRST before cancelling workers asynchronously so a blocked
+            // cancellation handler on any worker task can NEVER hang the watchdog!
+            cont?.resume(returning: .watchdogTimeout(report))
+            if !tasks.isEmpty {
+                cancelQueue.async {
+                    for task in tasks { task.cancel() }
+                }
+            }
+        }
     }
 }

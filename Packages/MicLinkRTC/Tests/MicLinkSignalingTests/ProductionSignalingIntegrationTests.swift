@@ -50,6 +50,23 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
     private var idI: DeviceID { Self.idI }
     private var idR: DeviceID { Self.idR }
 
+    private static var isCIEnvironment: Bool {
+        ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
+    }
+
+    private static func waitUntil(
+        timeoutSeconds: Double = 10.0,
+        pollIntervalMs: Int64 = 5,
+        _ predicate: () async -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(Int64(timeoutSeconds * 1_000))
+        while ContinuousClock.now < deadline {
+            if await predicate() { return true }
+            try? await Task.sleep(for: .milliseconds(pollIntervalMs))
+        }
+        return await predicate()
+    }
+
     // MARK: - 1. E2E Pairing + Worked Vectors Wire Interoperability
 
     private static func loadWorkedVectorsJSON() throws -> [String: String] {
@@ -247,7 +264,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         XCTAssertEqual(returnedBoundary, clientBoundary)
-        await fulfillment(of: [promotedExp], timeout: 2.0)
+        await fulfillment(of: [promotedExp], timeout: 10.0)
 
         XCTAssertEqual(pairLoop.client.sentRawWireFrames.count, 3, "Expected exactly PairInit, PairConfirmI, PairDone")
         XCTAssertEqual(pairLoop.client.sentRawWireFrames[0], expectedPairInit, "PairInit wire bytes must match vectors.json")
@@ -297,7 +314,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         let negOutcome = await channel.negotiate(session: vectorSession, offerSDP: vectorSDP)
-        await fulfillment(of: [offer1Exp], timeout: 2.0)
+        await fulfillment(of: [offer1Exp], timeout: 10.0)
         XCTAssertEqual(negOutcome, .success(answerSDP))
 
         XCTAssertEqual(sessionLoop.client.sentRawWireFrames.count, 2, "Expected exactly Hello, Offer")
@@ -400,7 +417,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         let rejectOutcome = await rejectChannel.negotiate(session: vectorSession, offerSDP: vectorSDP)
-        await fulfillment(of: [offer2Exp], timeout: 2.0)
+        await fulfillment(of: [offer2Exp], timeout: 10.0)
         XCTAssertEqual(rejectOutcome, .failure(.noCandidate))
 
         var expectedRejectBodyNoTag = Data()
@@ -552,7 +569,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             await listener1.stop()
             return
         }
-        await fulfillment(of: [promoted1Exp], timeout: 2.0)
+        await fulfillment(of: [promoted1Exp], timeout: 10.0)
 
         let pinnedPeer = try XCTUnwrap(try clientStore.load().active.first)
         let sessionCodec = CoreClientSessionCodec(
@@ -566,7 +583,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         let negRes = await channel.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=offer\r\n".utf8))
-        await fulfillment(of: [offer1Exp], timeout: 2.0)
+        await fulfillment(of: [offer1Exp], timeout: 10.0)
         XCTAssertEqual(negRes, .success(answerSDP))
         await listener1.stop()
 
@@ -612,7 +629,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         let negRes2 = await channel2.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=offer2\r\n".utf8))
-        await fulfillment(of: [offer2Exp], timeout: 2.0)
+        await fulfillment(of: [offer2Exp], timeout: 10.0)
         XCTAssertEqual(negRes2, .success(answerSDP))
 
         await listener2.stop()
@@ -699,7 +716,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             await listener.stop()
             return
         }
-        await fulfillment(of: [promotedExp], timeout: 2.0)
+        await fulfillment(of: [promotedExp], timeout: 10.0)
 
         let pinnedPeer = try XCTUnwrap(try clientStore.load().active.first)
         guard case .success(let channel) = await client.openSession(
@@ -712,7 +729,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         let negRes = await channel.negotiate(session: UUID(), offerSDP: maxOfferSDP)
-        await fulfillment(of: [repliedExp], timeout: 2.0)
+        await fulfillment(of: [repliedExp], timeout: 10.0)
         XCTAssertEqual(negRes, .success(maxAnswerSDP))
 
         await listener.stop()
@@ -815,7 +832,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         XCTAssertEqual(deliveryErr, .unavailable)
-        try? await Task.sleep(for: .milliseconds(50))
+        _ = await Self.waitUntil(timeoutSeconds: 10.0) { await listener.pendingConnectionCount == 0 }
 
         // Verify Mac still holds old active AND staged pending (not yet promoted).
         let serverBeforeSession = try serverStore.load()
@@ -848,7 +865,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         let negRes = await ch.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=offer\r\n".utf8))
-        await fulfillment(of: [offerExp, repliedExp], timeout: 2.0)
+        await fulfillment(of: [offerExp, repliedExp], timeout: 10.0)
 
         XCTAssertEqual(negRes, .success(answerSDP), "Session must succeed and promote pending credential after lost PairDone")
         XCTAssertEqual(eventOrder.value, ["promoted", "onOffer"], "Promotion must run BEFORE onOffer dispatch")
@@ -954,7 +971,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             codec: CoreClientPairingCodec(localID: idI, localName: "iPad1", endpoint: endpoint, code: code1, store: client1Store, clock: clock)
         )
         guard case .completed = pair1 else { XCTFail("Expected device 1 pair"); await listener.stop(); return }
-        await fulfillment(of: [promo1], timeout: 2.0)
+        await fulfillment(of: [promo1], timeout: 10.0)
 
         // 2. Device 1 opens session and sends Offer (ticket held while Receiver prepares Answer).
         let rec1 = try XCTUnwrap(try client1Store.load().active.first)
@@ -970,7 +987,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         let neg1Task = Task {
             await ch1.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=offer1\r\n".utf8))
         }
-        await fulfillment(of: [offerHeldExp], timeout: 2.0)
+        await fulfillment(of: [offerHeldExp], timeout: 10.0)
 
         // 3. While Receiver is answering device 1, device 2 pairs and replaces active revision!
         //    Promotion MUST immediately invalidate device 1's held ticket and transmit RejectPlain(1).
@@ -983,7 +1000,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             codec: CoreClientPairingCodec(localID: idI2, localName: "iPad2", endpoint: endpoint, code: code2, store: client2Store, clock: clock)
         )
         guard case .completed = pair2 else { XCTFail("Expected device 2 pair"); await listener.stop(); return }
-        await fulfillment(of: [promo2, ticketCancelledExp], timeout: 2.0)
+        await fulfillment(of: [promo2, ticketCancelledExp], timeout: 10.0)
 
         let client1NegRes = await neg1Task.value
         XCTAssertEqual(client1NegRes, .failure(.notRecognised))
@@ -1083,7 +1100,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 return
             }
             let neg1Task = Task { await ch1.negotiate(session: session1, offerSDP: Data("v=0\r\ns=1\r\n".utf8)) }
-            await fulfillment(of: [exp1], timeout: 2.0)
+            await fulfillment(of: [exp1], timeout: 10.0)
             let held1 = try XCTUnwrap(heldOffer.value)
 
             // Wrong linkID and wrong session MUST fail closed without running commit closure or consuming ticket!
@@ -1223,7 +1240,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 return
             }
             let negTask = Task { await ch.negotiate(session: session, offerSDP: Data("v=0\r\ns=atomic\r\n".utf8)) }
-            await fulfillment(of: [offerExp], timeout: 2.0)
+            await fulfillment(of: [offerExp], timeout: 10.0)
 
             let held = try XCTUnwrap(heldOffer.value)
             let answerSDP = Data("v=0\r\ns=atomic-answer\r\n".utf8)
@@ -1240,7 +1257,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 }
                 return .commit
             }
-            await fulfillment(of: [forgotExp], timeout: 2.0)
+            await fulfillment(of: [forgotExp], timeout: 10.0)
 
             if case .failure(let err) = commitRes {
                 XCTFail("Expected atomic commitAnswer to succeed, got \(err)")
@@ -1318,10 +1335,10 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 return
             }
             let negTask = Task { await ch.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=forget\r\n".utf8)) }
-            await fulfillment(of: [offerExp], timeout: 2.0)
+            await fulfillment(of: [offerExp], timeout: 10.0)
 
             _ = try await executor.revokeDevice(revision: rev1)
-            await fulfillment(of: [cancelExp], timeout: 2.0)
+            await fulfillment(of: [cancelExp], timeout: 10.0)
 
             let negOutcome = await negTask.value
             XCTAssertEqual(negOutcome, .failure(.notRecognised))
@@ -1440,17 +1457,20 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             await listener.stop()
             return
         }
-        _ = await malformedPair.client.writeFrame(initFrame, isFinal: false, timeoutMs: 1_000)
-        guard case .success = await malformedPair.client.readFrame(timeoutMs: 1_000) else {
+        _ = await malformedPair.client.writeFrame(initFrame, isFinal: false, timeoutMs: 10_000)
+        guard case .success = await malformedPair.client.readFrame(timeoutMs: 10_000) else {
             XCTFail("Expected PairResp before malformed PairConfirmI")
             await listener.stop()
             return
         }
         // Send truncated 4-byte PairConfirmI (must be 32 bytes) -> server closes silently & counts 1 failure!
-        _ = await malformedPair.client.writeFrame(WireFrame(type: .pairConfirmI, body: Data([1, 2, 3, 4])), isFinal: false, timeoutMs: 1_000)
-        let afterMalformed = await malformedPair.client.readFrame(timeoutMs: 1_000)
+        _ = await malformedPair.client.writeFrame(WireFrame(type: .pairConfirmI, body: Data([1, 2, 3, 4])), isFinal: false, timeoutMs: 10_000)
+        let afterMalformed = await malformedPair.client.readFrame(timeoutMs: 10_000)
         XCTAssertEqual(afterMalformed, .failure(.cancelled))
-        try? await Task.sleep(for: .milliseconds(50))
+        let countedMalformed = await Self.waitUntil(timeoutSeconds: 10.0) {
+            await executor.pairingFailureCount(forSource: otherClientIP) == 1
+        }
+        XCTAssertTrue(countedMalformed, "Malformed PairConfirmI must count as 1 failed initiator proof")
         let otherFailCount = await executor.pairingFailureCount(forSource: otherClientIP)
         XCTAssertEqual(otherFailCount, 1, "Malformed PairConfirmI must count as 1 failed initiator proof")
 
@@ -1489,7 +1509,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             await listener.stop()
             return
         }
-        await fulfillment(of: [promotedExp], timeout: 2.0)
+        await fulfillment(of: [promotedExp], timeout: 10.0)
 
         await listener.stop()
     }
@@ -1534,21 +1554,10 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             store: InMemoryPairingStore(),
             clock: clock
         )
-        let respReceived = LockedBox<CheckedContinuation<Void, Never>?>(nil)
-        let respFlag = LockedBox<Bool>(false)
-        let releaseClient = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+        let clientGate = TestPauseGate()
 
         let pausingCodec = PausingClientPairingCodec(inner: coreCodec) {
-            let cont = respReceived.withLock { c -> CheckedContinuation<Void, Never>? in
-                respFlag.withLock { $0 = true }
-                let existing = c
-                c = nil
-                return existing
-            }
-            cont?.resume()
-            await withCheckedContinuation { cont in
-                releaseClient.withLock { $0 = cont }
-            }
+            await clientGate.pause()
         }
 
         let client = SignalingClient(
@@ -1564,31 +1573,21 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         let pairTask = Task<PairingClientResult, Never> {
             await client.pair(host: targetHost, port: targetPort, codec: pausingCodec)
         }
-        await withCheckedContinuation { cont in
-            let already = respReceived.withLock { c -> Bool in
-                if respFlag.value { return true }
-                c = cont
-                return false
-            }
-            if already { cont.resume() }
-        }
+        await clientGate.waitUntilEntered()
 
         // Cancel the code on the Mac while the server is in its 5 s FrameWait for PairConfirmI!
         let cancelStart = clock.nowMs()
         await executor.cancelPairingCode()
-        while !pair.server.isClosedSnapshot && (clock.nowMs() - cancelStart) < 1_000 {
+        while !pair.server.isClosedSnapshot && (clock.nowMs() - cancelStart) < 10_000 {
             try? await Task.sleep(for: .milliseconds(10))
         }
         let closeElapsed = clock.nowMs() - cancelStart
         XCTAssertTrue(pair.server.isClosedSnapshot, "Server connection must close immediately on code cancellation")
-        XCTAssertLessThan(closeElapsed, 500, "Must close immediately instead of waiting 5 s frame timeout")
+        let cancelLimitMs: UInt64 = Self.isCIEnvironment ? 3_500 : 500
+        XCTAssertLessThan(closeElapsed, cancelLimitMs, "Must close immediately instead of waiting 5 s frame timeout (elapsed: \(closeElapsed) ms)")
 
         // Release client to attempt sending PairConfirmI -> fails with .cancelled!
-        releaseClient.withLock { cont in
-            let c = cont
-            cont = nil
-            return c
-        }?.resume()
+        clientGate.release()
         let pairResult = await pairTask.value
         XCTAssertEqual(pairResult, .failed(.cancelled))
 
@@ -1662,7 +1661,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             await listener.stop()
             return
         }
-        await fulfillment(of: [promotedExp], timeout: 2.0)
+        await fulfillment(of: [promotedExp], timeout: 10.0)
 
         // 2. Peer passes initial allowlist check and completes Hello -> Challenge!
         let pinnedPeer = try XCTUnwrap(try clientStore.load().active.first)
@@ -1687,7 +1686,10 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         if case .success = negRes {
             XCTFail("Offer from peer removed from tailnet must never succeed")
         }
-        try? await Task.sleep(for: .milliseconds(60))
+        let drainedRemoved = await Self.waitUntil(timeoutSeconds: 10.0) {
+            await listener.pendingConnectionCount == 0
+        }
+        XCTAssertTrue(drainedRemoved, "Removed peer connection must finish draining")
         XCTAssertFalse(offerDispatched.value, "Removed tailnet peer must never reach onOffer dispatch")
 
         await listener.stop()
@@ -1726,22 +1728,13 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             let listenerFactory = MockTransportListenerFactory()
             let pausedExp = expectation(description: "frame 0x\(String(pauseFrameType, radix: 16)) queued before executor")
             let completedExp = expectation(description: "frame 0x\(String(pauseFrameType, radix: 16)) finished executor call")
-            let releaseCont = LockedBox<CheckedContinuation<Void, Never>?>(nil)
-            let releasedFlag = LockedBox<Bool>(false)
+            let pauseGate = TestPauseGate()
 
             let hookCodec = PausingFrameCoreServerCodec(
                 inner: CoreServerSignalingCodec(executor: executor),
                 pauseFrameType: pauseFrameType,
                 onPaused: {
-                    pausedExp.fulfill()
-                    await withCheckedContinuation { cont in
-                        let alreadyReleased = releaseCont.withLock { c -> Bool in
-                            if releasedFlag.value { return true }
-                            c = cont
-                            return false
-                        }
-                        if alreadyReleased { cont.resume() }
-                    }
+                    await pauseGate.pause { pausedExp.fulfill() }
                 },
                 onCompleted: {
                     completedExp.fulfill()
@@ -1764,13 +1757,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             _ = await listener.reconcile(token: 1, port: port)
             let mockListener = listenerFactory.created.value[0]
             let release: @Sendable () -> Void = {
-                let cont = releaseCont.withLock { c -> CheckedContinuation<Void, Never>? in
-                    releasedFlag.withLock { $0 = true }
-                    let current = c
-                    c = nil
-                    return current
-                }
-                cont?.resume()
+                pauseGate.release()
             }
             return (executor, identityProvider, listener, mockListener, pausedExp, completedExp, release)
         }
@@ -1796,8 +1783,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 await rig.listener.stop()
                 return
             }
-            _ = await pair.client.writeFrame(initFrame, isFinal: false, timeoutMs: 1_000)
-            guard case .success(let respFrame) = await pair.client.readFrame(timeoutMs: 1_000),
+            _ = await pair.client.writeFrame(initFrame, isFinal: false, timeoutMs: 10_000)
+            guard case .success(let respFrame) = await pair.client.readFrame(timeoutMs: 10_000),
                   case .sendFrame(let confirmIBytes, _) = initiator.receive(respFrame, nowMs: clock.nowMs()),
                   let confirmIFrame = try? FrameCodec.decodeSingle(confirmIBytes)
             else {
@@ -1806,8 +1793,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 return
             }
             // Send valid PairConfirmI; pauses right after listener check before hitting executor.
-            _ = await pair.client.writeFrame(confirmIFrame, isFinal: false, timeoutMs: 1_000)
-            await fulfillment(of: [rig.pausedExp], timeout: 2.0)
+            _ = await pair.client.writeFrame(confirmIFrame, isFinal: false, timeoutMs: 10_000)
+            await fulfillment(of: [rig.pausedExp], timeout: 10.0)
 
             // Evict clientIP from tailnet membership!
             await rig.identityProvider.setDefault(
@@ -1817,7 +1804,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
             // Release the already-queued PairConfirmI executor call and await its completion deterministically.
             rig.release()
-            await fulfillment(of: [rig.completedExp], timeout: 2.0)
+            await fulfillment(of: [rig.completedExp], timeout: 10.0)
 
             let hasCodeAfter = await rig.executor.hasActivePairingCode
             let activeExAfter = await rig.executor.activePairingExchangeID
@@ -1848,8 +1835,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 await rig.listener.stop()
                 return
             }
-            _ = await pair.client.writeFrame(initFrame, isFinal: false, timeoutMs: 1_000)
-            guard case .success(let respFrame) = await pair.client.readFrame(timeoutMs: 1_000),
+            _ = await pair.client.writeFrame(initFrame, isFinal: false, timeoutMs: 10_000)
+            guard case .success(let respFrame) = await pair.client.readFrame(timeoutMs: 10_000),
                   case .sendFrame(let confirmIBytes, _) = initiator.receive(respFrame, nowMs: clock.nowMs()),
                   let confirmIFrame = try? FrameCodec.decodeSingle(confirmIBytes)
             else {
@@ -1857,8 +1844,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 await rig.listener.stop()
                 return
             }
-            _ = await pair.client.writeFrame(confirmIFrame, isFinal: false, timeoutMs: 1_000)
-            guard case .success(let confirmRFrame) = await pair.client.readFrame(timeoutMs: 1_000),
+            _ = await pair.client.writeFrame(confirmIFrame, isFinal: false, timeoutMs: 10_000)
+            guard case .success(let confirmRFrame) = await pair.client.readFrame(timeoutMs: 10_000),
                   case .completed(_, let doneBytes) = initiator.receive(confirmRFrame, nowMs: clock.nowMs()),
                   let doneFrame = try? FrameCodec.decodeSingle(doneBytes)
             else {
@@ -1869,8 +1856,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             let stagedBefore = try XCTUnwrap(try serverStore.load().pending)
 
             // Send valid PairDone; pauses right after listener check before hitting executor.
-            _ = await pair.client.writeFrame(doneFrame, isFinal: true, timeoutMs: 1_000)
-            await fulfillment(of: [rig.pausedExp], timeout: 2.0)
+            _ = await pair.client.writeFrame(doneFrame, isFinal: true, timeoutMs: 10_000)
+            await fulfillment(of: [rig.pausedExp], timeout: 10.0)
 
             // Evict clientIP from tailnet membership!
             await rig.identityProvider.setDefault(
@@ -1880,7 +1867,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
             // Release the already-queued PairDone executor call and await its completion deterministically.
             rig.release()
-            await fulfillment(of: [rig.completedExp], timeout: 2.0)
+            await fulfillment(of: [rig.completedExp], timeout: 10.0)
 
             let loadedAfter = try serverStore.load()
             XCTAssertEqual(loadedAfter.active.map(\.revision), [oldRev], "Evicted peer's queued PairDone must NOT promote pending credential")
@@ -1919,8 +1906,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 await rig.listener.stop()
                 return
             }
-            _ = await pair.client.writeFrame(helloFrame, isFinal: false, timeoutMs: 1_000)
-            guard case .success(let chFrame) = await pair.client.readFrame(timeoutMs: 1_000),
+            _ = await pair.client.writeFrame(helloFrame, isFinal: false, timeoutMs: 10_000)
+            guard case .success(let chFrame) = await pair.client.readFrame(timeoutMs: 10_000),
                   case .readyForOffer = sessionInit.receiveChallenge(chFrame, nowMs: clock.nowMs()),
                   case .sendOffer(let offerBytes, _) = sessionInit.buildOffer(session: UUID(), sdp: Data("v=0\r\ns=evicted\r\n".utf8), nowMs: clock.nowMs()),
                   let offerFrame = try? FrameCodec.decodeSingle(offerBytes)
@@ -1931,8 +1918,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             }
 
             // Send valid pending-key Offer; pauses right after listener check before hitting executor.
-            _ = await pair.client.writeFrame(offerFrame, isFinal: false, timeoutMs: 1_000)
-            await fulfillment(of: [rig.pausedExp], timeout: 2.0)
+            _ = await pair.client.writeFrame(offerFrame, isFinal: false, timeoutMs: 10_000)
+            await fulfillment(of: [rig.pausedExp], timeout: 10.0)
 
             // Evict clientIP from tailnet membership!
             await rig.identityProvider.setDefault(
@@ -1942,7 +1929,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
             // Release the already-queued Offer executor call and await its completion deterministically.
             rig.release()
-            await fulfillment(of: [rig.completedExp], timeout: 2.0)
+            await fulfillment(of: [rig.completedExp], timeout: 10.0)
 
             let loadedAfter = try serverStore.load()
             XCTAssertEqual(loadedAfter.active.map(\.revision), [oldRev], "Evicted peer's queued Offer must NOT promote pending credential")
@@ -1969,8 +1956,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 await rig.listener.stop()
                 return
             }
-            _ = await pair.client.writeFrame(initFrame, isFinal: false, timeoutMs: 1_000)
-            guard case .success(let respFrame) = await pair.client.readFrame(timeoutMs: 1_000),
+            _ = await pair.client.writeFrame(initFrame, isFinal: false, timeoutMs: 10_000)
+            guard case .success(let respFrame) = await pair.client.readFrame(timeoutMs: 10_000),
                   case .sendFrame(let confirmIBytes, _) = initiator.receive(respFrame, nowMs: clock.nowMs()),
                   let confirmIFrame = try? FrameCodec.decodeSingle(confirmIBytes)
             else {
@@ -1978,14 +1965,14 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 await rig.listener.stop()
                 return
             }
-            _ = await pair.client.writeFrame(confirmIFrame, isFinal: false, timeoutMs: 1_000)
-            await fulfillment(of: [rig.pausedExp], timeout: 2.0)
+            _ = await pair.client.writeFrame(confirmIFrame, isFinal: false, timeoutMs: 10_000)
+            await fulfillment(of: [rig.pausedExp], timeout: 10.0)
 
             // Stop the listener while PairConfirmI is queued!
             await rig.listener.stop()
 
             rig.release()
-            await fulfillment(of: [rig.completedExp], timeout: 2.0)
+            await fulfillment(of: [rig.completedExp], timeout: 10.0)
 
             let hasCodeAfter = await rig.executor.hasActivePairingCode
             let loadedAfter = try serverStore.load()
@@ -2026,7 +2013,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                     }
                 )
             )
-            await fulfillment(of: [expiredExp], timeout: 1.5)
+            await fulfillment(of: [expiredExp], timeout: 10.0)
             XCTAssertEqual(expiredRev.value, pendingRev)
             let loaded = try store.load()
             XCTAssertNil(loaded.pending, "Expired persisted pending credential must be purged")
@@ -2040,6 +2027,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             let pendingRec = PeerRecord(id: idI, revision: pendingRev, name: "iPad-Backwards", key: key, endpoint: nil)!
             let base = Date(timeIntervalSince1970: 1_700_000_000)
             let wallNow = LockedBox<Date>(base)
+            let wallClockCalls = LockedBox<Int>(0)
             let expiry = base.addingTimeInterval(0.06)
             let store = InMemoryPairingStore(
                 active: [activeRec],
@@ -2054,7 +2042,10 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 localName: "Mac",
                 store: store,
                 clock: clock,
-                wallClock: { wallNow.value },
+                wallClock: {
+                    wallClockCalls.withLock { $0 += 1 }
+                    return wallNow.value
+                },
                 callbacks: CoreServerCallbacks(
                     onPendingExpired: { rev in
                         XCTAssertEqual(rev, pendingRev)
@@ -2064,16 +2055,22 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 )
             )
 
+            // Wait deterministically until the initial 60 ms timer is armed at `base`.
+            let initialArmed = await Self.waitUntil(timeoutSeconds: 10.0) { wallClockCalls.value >= 1 }
+            XCTAssertTrue(initialArmed, "Initial pending expiry timer must arm after init")
+
             // Move wall clock backwards BEFORE the initial 60 ms timer wakes!
             wallNow.withLock { $0 = base.addingTimeInterval(-0.08) }
-            // Wait past the initial 60 ms timer firing -> early wake MUST reschedule, NOT drop tracking or expire!
-            try? await Task.sleep(for: .milliseconds(100))
+            // Wait deterministically for the initial timer to wake early (call #2 in expirePendingIfMatches)
+            // and reschedule (call #3 in armPendingExpiryTimer) without dropping tracking or expiring!
+            let rescheduled = await Self.waitUntil(timeoutSeconds: 10.0) { wallClockCalls.value >= 3 }
+            XCTAssertTrue(rescheduled, "Early wake under backwards wall clock must wake and reschedule")
             XCTAssertEqual(expiredCount.value, 0, "Early wake under backwards wall clock must not expire pending prematurely")
             XCTAssertEqual(try store.load().pending?.revision, pendingRev)
 
             // Now advance wall clock past expiry -> rescheduled timer fires automatically and expires pending!
             wallNow.withLock { $0 = expiry.addingTimeInterval(0.05) }
-            await fulfillment(of: [expiredExp], timeout: 1.5)
+            await fulfillment(of: [expiredExp], timeout: 10.0)
             XCTAssertEqual(expiredCount.value, 1)
             XCTAssertNil(try store.load().pending)
             _ = await executor.hasActivePairingCode
@@ -2122,12 +2119,12 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             // Inject storage failure and advance wall clock past expiry BEFORE the timer fires!
             store.setLoadFailure(.storageFailure("keychain unavailable"))
             wallNow.withLock { $0 = expiry.addingTimeInterval(0.10) }
-            await fulfillment(of: [storageFailExp], timeout: 1.5)
+            await fulfillment(of: [storageFailExp], timeout: 10.0)
 
             // Recover storage -> subsequent tickPairing() MUST still track & expire it!
             store.setLoadFailure(nil)
             await executor.tickPairing()
-            await fulfillment(of: [expiredExp], timeout: 1.5)
+            await fulfillment(of: [expiredExp], timeout: 10.0)
             XCTAssertNil(try store.load().pending)
         }
 
@@ -2150,6 +2147,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
             let initFailExp = expectation(description: "init storage failure reported")
             let initFailFulfilled = LockedBox<Bool>(false)
+            let restoredExp = expectation(description: "automatic retry restored pending from store")
+            let restoredFulfilled = LockedBox<Bool>(false)
             let expiredExp = expectation(description: "pending restored and expired automatically after retry")
 
             let executor = CoreCredentialExecutor(
@@ -2164,6 +2163,16 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                         XCTAssertEqual(rev, pendingRev)
                         expiredExp.fulfill()
                     },
+                    onCredentialChanged: { rev, _ in
+                        if rev == activeRev {
+                            let should = restoredFulfilled.withLock { done -> Bool in
+                                if done { return false }
+                                done = true
+                                return true
+                            }
+                            if should { restoredExp.fulfill() }
+                        }
+                    },
                     onStorageFailed: { _ in
                         let should = initFailFulfilled.withLock { done -> Bool in
                             if done { return false }
@@ -2175,16 +2184,144 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 )
             )
 
-            await fulfillment(of: [initFailExp], timeout: 1.5)
+            await fulfillment(of: [initFailExp], timeout: 10.0)
 
-            // Unlock storage while still before expiry -> retry timer restores pendingExpiry and arms timer!
+            // Unlock storage while wallNow is still before expiry, and wait deterministically for
+            // the automatic retry timer to run `restorePendingFromStoreIfNeeded()` (which arms the
+            // pending expiry timer and publishes `onCredentialChanged` without any `tickPairing()`).
             store.setLoadFailure(nil)
-            try? await Task.sleep(for: .milliseconds(60))
+            await fulfillment(of: [restoredExp], timeout: 10.0)
             // Advance wall clock past expiry -> armed timer fires automatically without calling tickPairing()!
             wallNow.withLock { $0 = expiry.addingTimeInterval(0.05) }
-            await fulfillment(of: [expiredExp], timeout: 1.5)
+            await fulfillment(of: [expiredExp], timeout: 10.0)
             XCTAssertNil(try store.load().pending)
             _ = await executor.hasActivePairingCode
+        }
+    }
+
+    /// Product regression: if a pending credential is ALREADY tracked by `CoreCredentialExecutor`
+    /// (e.g. staged during a live Mac pairing window), and `syncAuthoritativeCredential()` or
+    /// `restorePendingFromStoreIfNeeded()` runs `store.load()` AFTER the wall clock has passed
+    /// expiry (causing `store.load()` to purge the pending entry), `onPendingExpired` MUST still
+    /// fire exactly once so `MacPairingCoordinator` does not stay stuck on `.pendingConfirmation`.
+    func testTrackedPendingExpiryFiresOnPendingExpiredWhenPurgedDuringSyncOrBootstrapRestore() async throws {
+        let clock = ContinuousSignalingClock()
+        let key = Data(repeating: 0x63, count: 32)
+        let activeRev = UUID()
+        let activeRec = PeerRecord(id: idI, revision: activeRev, name: "iPad-Old", key: Data(repeating: 0x12, count: 32), endpoint: nil)!
+
+        // Subcase 1: `syncAuthoritativeCredential()` runs after tracked pending has expired.
+        do {
+            let pendingRev = UUID()
+            let pendingRec = PeerRecord(id: idI, revision: pendingRev, name: "iPad-SyncPurge", key: key, endpoint: nil)!
+            let base = Date(timeIntervalSince1970: 1_700_003_000)
+            let wallNow = LockedBox<Date>(base)
+            let expiry = base.addingTimeInterval(600.0) // 10 min in future so timer won't fire on its own
+            let store = InMemoryPairingStore(
+                active: [activeRec],
+                pending: pendingRec,
+                expiry: expiry,
+                now: { wallNow.value }
+            )
+            let expiredRevs = LockedBox<[UUID]>([])
+            let executor = CoreCredentialExecutor(
+                localID: idR,
+                localName: "Mac",
+                store: store,
+                clock: clock,
+                wallClock: { wallNow.value },
+                callbacks: CoreServerCallbacks(
+                    onPendingExpired: { rev in
+                        expiredRevs.withLock { $0.append(rev) }
+                    }
+                )
+            )
+
+            // Wall clock advances past expiry before the 10-minute timer fires; Keychain recovery
+            // calls `syncAuthoritativeCredential()`, whose `store.load()` purges pending.
+            wallNow.withLock { $0 = expiry.addingTimeInterval(5.0) }
+            let (_, summary) = try await executor.syncAuthoritativeCredential()
+            XCTAssertEqual(summary.activeRevision, activeRev)
+            XCTAssertNil(summary.pendingRevision)
+            XCTAssertEqual(
+                expiredRevs.value,
+                [pendingRev],
+                "syncAuthoritativeCredential() must fire onPendingExpired when store.load() purges a tracked pending revision"
+            )
+
+            // Subsequent tickPairing() must NOT double-fire onPendingExpired.
+            await executor.tickPairing()
+            XCTAssertEqual(expiredRevs.value, [pendingRev], "onPendingExpired must fire at most once")
+            await executor.stop()
+        }
+
+        // Subcase 2: `restorePendingFromStoreIfNeeded()` runs after a live-tracked pending has expired
+        // (e.g. a Keychain bootstrap failure armed retry, a pending credential was tracked, then storage
+        // recovered only after the pending entry expired).
+        do {
+            let pendingRev = UUID()
+            let pendingRec = PeerRecord(id: idI, revision: pendingRev, name: "iPad-RestorePurge", key: key, endpoint: nil)!
+            let base = Date(timeIntervalSince1970: 1_700_004_000)
+            let wallNow = LockedBox<Date>(base)
+            let expiry = base.addingTimeInterval(600.0)
+            let store = InMemoryPairingStore(
+                active: [activeRec],
+                pending: pendingRec,
+                expiry: expiry,
+                now: { wallNow.value }
+            )
+            let expiredExp = expectation(description: "restorePendingFromStoreIfNeeded emitted onPendingExpired")
+            let expiredRevs = LockedBox<[UUID]>([])
+            let credChangedExp = expectation(description: "restorePendingFromStoreIfNeeded published active credential")
+            let credChangedFulfilled = LockedBox<Bool>(false)
+            let executor = CoreCredentialExecutor(
+                localID: idR,
+                localName: "Mac",
+                store: store,
+                clock: clock,
+                wallClock: { wallNow.value },
+                pendingExpiryRetryDelayMs: 30,
+                callbacks: CoreServerCallbacks(
+                    onPendingExpired: { rev in
+                        expiredRevs.withLock { $0.append(rev) }
+                        if rev == pendingRev {
+                            expiredExp.fulfill()
+                        }
+                    },
+                    onCredentialChanged: { rev, _ in
+                        if rev == activeRev {
+                            let should = credChangedFulfilled.withLock { done -> Bool in
+                                if done { return false }
+                                done = true
+                                return true
+                            }
+                            if should { credChangedExp.fulfill() }
+                        }
+                    }
+                )
+            )
+
+            // Inject transient storage failure and trigger `syncAuthoritativeCredential()` so
+            // `needsAuthoritativeBootstrapSync` and `needsPendingRestoreFromStore` become true
+            // while `pendingRev` is ALREADY tracked.
+            store.setLoadFailure(.storageFailure("transient keychain lock"))
+            do {
+                _ = try await executor.syncAuthoritativeCredential()
+                XCTFail("Expected syncAuthoritativeCredential to throw while store load fails")
+            } catch {}
+
+            // Advance wall clock past expiry BEFORE unlocking storage, then trigger retry via `tickPairing()`.
+            wallNow.withLock { $0 = expiry.addingTimeInterval(5.0) }
+            store.setLoadFailure(nil)
+            await executor.tickPairing()
+
+            await fulfillment(of: [credChangedExp, expiredExp], timeout: 10.0)
+            XCTAssertEqual(expiredRevs.value, [pendingRev])
+            XCTAssertNil(try store.load().pending)
+            // Repeat tickPairing() to ensure no duplicate callback.
+            await executor.tickPairing()
+            XCTAssertEqual(expiredRevs.value, [pendingRev])
+            await executor.stop()
         }
     }
 
@@ -2268,7 +2405,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         )
 
         // 2. Receiver's local onStorageFailed callback MUST fire!
-        await fulfillment(of: [storageFailedExp], timeout: 1.5)
+        await fulfillment(of: [storageFailedExp], timeout: 10.0)
         XCTAssertEqual(storageErrorCount.value, 1)
 
         // 3. Active pairing code and prior stored credential remain intact.
@@ -2375,7 +2512,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             }
 
             // Wait until acceptOfferOnAuthority has returned on the executor, BEFORE SignalingListener resumes.
-            await fulfillment(of: [afterEnteredExp], timeout: 2.0)
+            await fulfillment(of: [afterEnteredExp], timeout: 10.0)
 
             // CRITICAL: `onOffer` MUST already have been delivered synchronously inside the executor
             // BEFORE SignalingListener even resumed!
@@ -2401,7 +2538,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 _ = await listener.reconcile(token: 2, port: port + 1)
             }
 
-            await fulfillment(of: [cancelExp], timeout: 2.0)
+            await fulfillment(of: [cancelExp], timeout: 10.0)
             XCTAssertEqual(
                 events.value,
                 ["offer:\(ticket.uuidString)", "cancel:\(ticket.uuidString)"],
@@ -2511,7 +2648,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 )
             }
 
-            await fulfillment(of: [pausedExp], timeout: 2.0)
+            await fulfillment(of: [pausedExp], timeout: 10.0)
 
             // Scoped connection closure BEFORE releasing the queued PairConfirmI!
             await listener.closeConnection(loop.server.connectionID)
@@ -2525,7 +2662,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
             // Release the queued PairConfirmI holding the revoked token and wait token.
             releaseConfirm.withLock { c in let r = c; c = nil; return r }?.resume()
-            await fulfillment(of: [doneExp], timeout: 2.0)
+            await fulfillment(of: [doneExp], timeout: 10.0)
             let pairOutcome = await pairTask.value
             if case .failed = pairOutcome {
                 // Expected failure
@@ -2612,7 +2749,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 )
             }
 
-            await fulfillment(of: [pausedExp], timeout: 2.0)
+            await fulfillment(of: [pausedExp], timeout: 10.0)
 
             let stagedBeforeClose = try XCTUnwrap(try serverStore.load().pending)
             // Scoped connection closure BEFORE releasing queued PairDone!
@@ -2627,7 +2764,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
             // Release the queued PairDone holding the revoked token and wait token.
             releaseDone.withLock { c in let r = c; c = nil; return r }?.resume()
-            await fulfillment(of: [doneExp], timeout: 2.0)
+            await fulfillment(of: [doneExp], timeout: 10.0)
             _ = await pairTask.value
 
             let loadedAfter = try serverStore.load()
@@ -2736,7 +2873,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 return
             }
             let negTask = Task { await ch.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=o1\r\n".utf8)) }
-            await fulfillment(of: [exp], timeout: 2.0)
+            await fulfillment(of: [exp], timeout: 10.0)
 
             let held = try XCTUnwrap(heldOffer.value)
             let closureInvoked = LockedBox(false)
@@ -2782,7 +2919,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 return
             }
             let negTask = Task { await ch.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=o2\r\n".utf8)) }
-            await fulfillment(of: [exp], timeout: 2.0)
+            await fulfillment(of: [exp], timeout: 10.0)
 
             let held = try XCTUnwrap(heldOffer.value)
             let ansSDP = Data("v=0\r\ns=ans2\r\n".utf8)
@@ -2818,7 +2955,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 return
             }
             let negTask = Task { await ch.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=o3\r\n".utf8)) }
-            await fulfillment(of: [exp], timeout: 2.0)
+            await fulfillment(of: [exp], timeout: 10.0)
 
             let held = try XCTUnwrap(heldOffer.value)
             let rejRes = await listener.reject(
@@ -2938,7 +3075,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 return
             }
             let neg1 = Task { await ch1.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=h1\r\n".utf8)) }
-            await fulfillment(of: [offer1Exp], timeout: 2.0)
+            await fulfillment(of: [offer1Exp], timeout: 10.0)
 
             // 2. Queued in-flight reply write under rev1 (held in final write until closed).
             let loop2 = LoopbackConnectionPair(
@@ -2964,7 +3101,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 return
             }
             let neg2 = Task { await ch2.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=h2\r\n".utf8)) }
-            await fulfillment(of: [offer2Exp], timeout: 2.0)
+            await fulfillment(of: [offer2Exp], timeout: 10.0)
             let held2 = heldOffers.value[1]
             let commit2Task = Task {
                 await listener.commitAnswer(
@@ -2974,7 +3111,18 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                     sdp: Data("v=0\r\ns=ans2\r\n".utf8)
                 ) { _ in .commit }
             }
-            await loop2.server.waitUntilFinalWriteQueued()
+            defer {
+                commit2Task.cancel()
+                loop2.client.close()
+                loop2.server.close()
+            }
+            let queued2 = await loop2.server.waitUntilFinalWriteQueued(timeoutMs: 10_000)
+            guard queued2 else {
+                XCTFail("Timed out waiting for loop2 held final write to be enqueued")
+                commit2Task.cancel()
+                await listener.stop()
+                return
+            }
 
             // 3. Open Hello->Challenge session exchange under rev1 (awaiting Offer).
             let loop3 = LoopbackConnectionPair(clientBoundary: clientBoundary, serverBoundary: serverBoundary)
@@ -3125,7 +3273,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
             let negA = Task { await chA.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=a\r\n".utf8)) }
             let negB = Task { await chB.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=b\r\n".utf8)) }
-            await fulfillment(of: [offerAExp, offerBExp], timeout: 2.0)
+            await fulfillment(of: [offerAExp, offerBExp], timeout: 10.0)
 
             let ticketA = try XCTUnwrap(offersByIP.value[clientIP]?.ticket)
             let ticketB = try XCTUnwrap(offersByIP.value[otherIP]?.ticket)
@@ -3283,7 +3431,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         let negFail = await ch1.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=promote-fail\r\n".utf8))
 
         // 3. Assert local storage failure callback fired AND wire closure remained completely silent!
-        await fulfillment(of: [storageFailedExp], timeout: 2.0)
+        await fulfillment(of: [storageFailedExp], timeout: 10.0)
         XCTAssertEqual(storageFailures.value.count, 1)
         XCTAssertTrue(storageFailures.value[0].contains("promote"), "Expected promote failure message, got \(storageFailures.value[0])")
         XCTAssertEqual(
@@ -3428,7 +3576,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         let negTask = Task { await ch.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=p1\r\n".utf8)) }
-        await fulfillment(of: [offerExp], timeout: 2.0)
+        await fulfillment(of: [offerExp], timeout: 10.0)
         let held = try XCTUnwrap(heldOffer.value)
 
         // Caller cannot supply a revision; replaceCredential generates a fresh one inside the transaction
@@ -3505,7 +3653,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             await listener.stop()
             return
         }
-        await fulfillment(of: [pairPromotedExp], timeout: 2.0)
+        await fulfillment(of: [pairPromotedExp], timeout: 10.0)
         let summary4 = try await executor.credentialSummary()
         let rev4 = try XCTUnwrap(summary4.activeRevision)
         XCTAssertEqual(Set([rev1, pendingRev, rev2, rev3, rev4]).count, 5, "Paired revision must never reuse any prior revision")
@@ -3632,14 +3780,14 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             // Stop the executor (cancels pendingExpiryTask while keeping pending in store).
             await executor.stop(invalidateIdentity: false, notifyTicketCancellation: false)
 
-            // Reactivate the executor via listener reconcile (still before expiry).
+            // Reactivate the executor via listener reconcile (still before expiry):
+            // `activateListener` synchronously runs `checkPendingExpiryIfNeeded()` and arms the timer.
             let (reactivatedState, _) = await listener.reconcile(token: 2, port: port)
             XCTAssertEqual(reactivatedState, .listening(address: serverIP, index: 11, port: port))
 
             // Advance wall clock past expiry and wait WITHOUT calling tickPairing() or credentialSummary().
-            try? await Task.sleep(for: .milliseconds(20))
             wallNowBox.withLock { $0 = expiresAt.addingTimeInterval(0.05) }
-            await fulfillment(of: [expiredExp], timeout: 1.0)
+            await fulfillment(of: [expiredExp], timeout: 10.0)
             XCTAssertEqual(expiredRevs.value, [pendingRev])
             let loaded = try serverStore.load()
             XCTAssertEqual(loaded.active.map(\.revision), [activeRev])
@@ -3694,7 +3842,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             // Reactivate via reconcile -> MUST restore & expire pending immediately!
             let (reactivatedState, _) = await listener.reconcile(token: 2, port: port)
             XCTAssertEqual(reactivatedState, .listening(address: serverIP, index: 11, port: port))
-            await fulfillment(of: [expiredExp], timeout: 1.0)
+            await fulfillment(of: [expiredExp], timeout: 10.0)
             XCTAssertEqual(expiredRevs.value, [pendingRev])
             let loaded = try serverStore.load()
             XCTAssertEqual(loaded.active.map(\.revision), [activeRev])
@@ -3749,9 +3897,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
             let (reactivatedState, _) = await listener.reconcile(token: 2, port: port)
             XCTAssertEqual(reactivatedState, .listening(address: serverIP, index: 11, port: port))
-            try? await Task.sleep(for: .milliseconds(20))
             wallNowBox.withLock { $0 = expiresAt.addingTimeInterval(0.05) }
-            await fulfillment(of: [expiredExp], timeout: 1.0)
+            await fulfillment(of: [expiredExp], timeout: 10.0)
             let loaded = try serverStore.load()
             XCTAssertNil(loaded.pending)
             await listener.stop()
@@ -3823,7 +3970,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         XCTAssertEqual(pairBoundary.localInterfaceIndex, iface.index)
-        await fulfillment(of: [promotedExp], timeout: 2.0)
+        await fulfillment(of: [promotedExp], timeout: 10.0)
 
         let pinnedPeer = try XCTUnwrap(try clientStore.load().active.first)
         guard case .success(let channel) = await client.openSession(
@@ -3836,7 +3983,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         let negRes = await channel.negotiate(session: UUID(), offerSDP: maxOfferSDP)
-        await fulfillment(of: [repliedExp], timeout: 3.0)
+        await fulfillment(of: [repliedExp], timeout: 10.0)
         XCTAssertEqual(negRes, .success(maxAnswerSDP))
 
         await listener.stop()

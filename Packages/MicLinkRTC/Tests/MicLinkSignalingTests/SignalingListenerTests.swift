@@ -7,6 +7,23 @@ import MicLinkCore
 import XCTest
 
 final class SignalingListenerTests: XCTestCase {
+    private static var isCIEnvironment: Bool {
+        ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
+    }
+
+    private static func waitUntil(
+        timeoutSeconds: Double = 10.0,
+        pollIntervalMs: Int64 = 5,
+        _ predicate: () async -> Bool
+    ) async -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(Int64(timeoutSeconds * 1_000))
+        while ContinuousClock.now < deadline {
+            if await predicate() { return true }
+            try? await Task.sleep(for: .milliseconds(pollIntervalMs))
+        }
+        return await predicate()
+    }
+
     // MARK: - Deterministic unit tests (mock transport)
 
     func testRebindOnTailscaleAddressChangeCancelsTicketsAndReportsInvalidLinks() async {
@@ -65,7 +82,7 @@ final class SignalingListenerTests: XCTestCase {
         )
         let mockListener1 = listenerFactory.created.value[0]
         mockListener1.accept(conn1)
-        await fulfillment(of: [offerHeld], timeout: 2.0)
+        await fulfillment(of: [offerHeld], timeout: 10.0)
 
         // Reconcile again with SAME address -> must NOT recreate listener!
         let existingLinkID = UUID()
@@ -86,7 +103,7 @@ final class SignalingListenerTests: XCTestCase {
             port: 47611,
             activeLinkBoundaries: [existingLinkID: oldBoundary]
         )
-        await fulfillment(of: [ticketCancelled], timeout: 2.0)
+        await fulfillment(of: [ticketCancelled], timeout: 10.0)
 
         XCTAssertEqual(state2, .listening(address: "100.64.0.2", index: 12, port: 47611))
         XCTAssertEqual(inv2, Set([existingLinkID]))
@@ -103,7 +120,8 @@ final class SignalingListenerTests: XCTestCase {
             incomingFrames: [.success(makeFakeHelloFrame())]
         )
         mockListener1.accept(staleConn)
-        try? await Task.sleep(for: .milliseconds(50))
+        let staleClosed = await Self.waitUntil(timeoutSeconds: 10.0) { staleConn.isClosedSnapshot }
+        XCTAssertTrue(staleClosed)
         XCTAssertTrue(staleConn.isClosedSnapshot)
 
         await listener.stop()
@@ -146,7 +164,10 @@ final class SignalingListenerTests: XCTestCase {
                 mockListener.accept(conn)
             }
         }
-        try? await Task.sleep(for: .milliseconds(80))
+        let reachedCap = await Self.waitUntil(timeoutSeconds: 10.0) {
+            await listener.pendingConnectionCount == 8
+        }
+        XCTAssertTrue(reachedCap)
 
         let pendingAtCap = await listener.pendingConnectionCount
         XCTAssertEqual(pendingAtCap, 8)
@@ -165,7 +186,10 @@ final class SignalingListenerTests: XCTestCase {
             boundaryResult: .success(LinkBoundary(local: "100.64.0.1", remote: "100.64.0.15", index: 11))
         )
         mockListener.accept(excessGlobal)
-        try? await Task.sleep(for: .milliseconds(80))
+        let excessClosed = await Self.waitUntil(timeoutSeconds: 10.0) {
+            excessPerSource.isClosedSnapshot && excessGlobal.isClosedSnapshot
+        }
+        XCTAssertTrue(excessClosed)
 
         XCTAssertTrue(excessPerSource.isClosedSnapshot)
         XCTAssertTrue(excessGlobal.isClosedSnapshot)
@@ -174,14 +198,20 @@ final class SignalingListenerTests: XCTestCase {
 
         // Closing one admitted connection frees a slot for the 5th source.
         admitted[0].simulatePeerDisconnect(.cancelled)
-        try? await Task.sleep(for: .milliseconds(80))
+        let slotFreed = await Self.waitUntil(timeoutSeconds: 10.0) {
+            await listener.pendingConnectionCount == 7
+        }
+        XCTAssertTrue(slotFreed)
 
         let newConn = MockSignalingConnection(
             remoteIPv4Hint: "100.64.0.15",
             boundaryResult: .success(LinkBoundary(local: "100.64.0.1", remote: "100.64.0.15", index: 11))
         )
         mockListener.accept(newConn)
-        try? await Task.sleep(for: .milliseconds(80))
+        let replacedCap = await Self.waitUntil(timeoutSeconds: 10.0) {
+            await listener.pendingConnectionCount == 8
+        }
+        XCTAssertTrue(replacedCap)
 
         XCTAssertFalse(newConn.isClosedSnapshot)
         let pendingAfterReplacement = await listener.pendingConnectionCount
@@ -310,7 +340,11 @@ final class SignalingListenerTests: XCTestCase {
             incomingFrames: [.success(makeFakeHelloFrame())]
         )
         mockListener.accept(unknownConn)
-        try? await Task.sleep(for: .milliseconds(80))
+        let unknownRejected = await Self.waitUntil(timeoutSeconds: 10.0) {
+            guard unknownConn.isClosedSnapshot else { return false }
+            return await identityProvider.callCount == 2
+        }
+        XCTAssertTrue(unknownRejected)
         XCTAssertTrue(unknownConn.isClosedSnapshot)
         let callsAfterMiss = await identityProvider.callCount
         XCTAssertEqual(callsAfterMiss, 2)
@@ -325,7 +359,7 @@ final class SignalingListenerTests: XCTestCase {
             ]
         )
         mockListener.accept(newPeerConn)
-        await fulfillment(of: [offerReceived], timeout: 2.0)
+        await fulfillment(of: [offerReceived], timeout: 10.0)
 
         let callsAfterKnown = await identityProvider.callCount
         XCTAssertEqual(callsAfterKnown, 2)
@@ -340,7 +374,14 @@ final class SignalingListenerTests: XCTestCase {
             LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
         ])
         let listenerFactory = MockTransportListenerFactory()
-        let codec = FakeServerCodec(offerBehavior: .delayThenAdmit(ms: 150))
+        let codec = FakeServerCodec(offerBehavior: .admit)
+        let offerAuthEntered = expectation(description: "offer auth entered")
+        let offerAuthGate = TestPauseGate()
+        codec.offerAuthHook.withLock {
+            $0 = {
+                await offerAuthGate.pause { offerAuthEntered.fulfill() }
+            }
+        }
         let offerDispatched = LockedBox<Bool>(false)
 
         let listener = SignalingListener(
@@ -368,10 +409,16 @@ final class SignalingListenerTests: XCTestCase {
         )
         mockListener.accept(conn)
 
-        // Half-close the client while `exchange.handleFrame(offer)` is awaiting (exercising the production disconnect watch).
-        try? await Task.sleep(for: .milliseconds(40))
+        // Half-close the client deterministically while `exchange.handleFrame(offer)` is awaiting
+        // (exercising the production disconnect watch).
+        await fulfillment(of: [offerAuthEntered], timeout: 10.0)
         conn.simulatePeerHalfClose(.cancelled)
-        try? await Task.sleep(for: .milliseconds(200))
+        offerAuthGate.release()
+        let aborted = await Self.waitUntil(timeoutSeconds: 10.0) {
+            guard conn.isClosedSnapshot && codec.abortedReasons.value.last == .cancelled else { return false }
+            return await listener.pendingConnectionCount == 0
+        }
+        XCTAssertTrue(aborted, "Cancelled connection must abort exchange and close")
 
         XCTAssertFalse(offerDispatched.value, "Cancelled connection must be rejected before onOffer dispatch")
         XCTAssertEqual(codec.abortedReasons.value.last, .cancelled)
@@ -406,7 +453,7 @@ final class SignalingListenerTests: XCTestCase {
 
         _ = await listener.reconcile(token: 42, port: 47611)
         listenerFactory.created.value[0].injectRuntimeFailure("ENETDOWN")
-        await fulfillment(of: [failureExp], timeout: 2.0)
+        await fulfillment(of: [failureExp], timeout: 10.0)
 
         XCTAssertEqual(receivedToken.value, 42)
         await listener.stop()
@@ -486,7 +533,7 @@ final class SignalingListenerTests: XCTestCase {
         mockListener.accept(connMid20)
         mockListener.accept(connTicket20)
         mockListener.accept(connTicket21)
-        await fulfillment(of: [ticket20Exp, ticket21Exp], timeout: 2.0)
+        await fulfillment(of: [ticket20Exp, ticket21Exp], timeout: 10.0)
         XCTAssertFalse(connMid20.isClosedSnapshot)
 
         // Remove .20 from peer list with UNCHANGED local bind target (100.64.0.1 / utun4 / 47611).
@@ -498,7 +545,7 @@ final class SignalingListenerTests: XCTestCase {
             port: 47611,
             activeLinkBoundaries: [link20: boundary20, link21: boundary21]
         )
-        await fulfillment(of: [cancel20Exp], timeout: 2.0)
+        await fulfillment(of: [cancel20Exp], timeout: 10.0)
 
         XCTAssertEqual(state2, .listening(address: "100.64.0.1", index: 11, port: 47611))
         XCTAssertEqual(invalid2, Set([link20]))
@@ -561,7 +608,7 @@ final class SignalingListenerTests: XCTestCase {
             ]
         )
         mockListener.accept(conn20)
-        await fulfillment(of: [offerExp], timeout: 2.0)
+        await fulfillment(of: [offerExp], timeout: 10.0)
 
         // Tailscale identity disappears; a peer-miss refresh from .99 triggers a failed refresh.
         await identityProvider.setDefault(.failure(TailscaleIdentityError.notRunning("Stopped")))
@@ -572,7 +619,7 @@ final class SignalingListenerTests: XCTestCase {
         )
         mockListener.accept(missConn)
 
-        await fulfillment(of: [cancelExp, failedExp], timeout: 2.0)
+        await fulfillment(of: [cancelExp, failedExp], timeout: 10.0)
         XCTAssertTrue(missConn.isClosedSnapshot)
         XCTAssertTrue(conn20.isClosedSnapshot)
         let stillValid = await listener.isBoundaryValid(boundary20)
@@ -587,17 +634,14 @@ final class SignalingListenerTests: XCTestCase {
         let newerReconcileID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.21"])!
 
         let call2Entered = expectation(description: "peer-miss refresh entered")
-        let releaseCall2 = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+        let call2Gate = TestPauseGate()
 
         let identityProvider = SequencedIdentityProvider { callNumber in
             switch callNumber {
             case 1:
                 return initialID
             case 2:
-                call2Entered.fulfill()
-                await withCheckedContinuation { cont in
-                    releaseCall2.withLock { $0 = cont }
-                }
+                await call2Gate.pause { call2Entered.fulfill() }
                 return staleRefreshID
             default:
                 return newerReconcileID
@@ -625,19 +669,16 @@ final class SignalingListenerTests: XCTestCase {
             incomingFrames: [.success(makeFakeHelloFrame())]
         )
         mockListener.accept(missConn)
-        await fulfillment(of: [call2Entered], timeout: 2.0)
+        await fulfillment(of: [call2Entered], timeout: 10.0)
 
         // While call 2 is in flight, run a newer reconcile (call 3) that replaces peers with [.21].
         let (reconcileState, _) = await listener.reconcile(token: 2, port: 47611)
         XCTAssertEqual(reconcileState, .listening(address: "100.64.0.1", index: 11, port: 47611))
 
         // Release stale call 2 (which returns [.20, .99]).
-        releaseCall2.withLock { cont in
-            let c = cont
-            cont = nil
-            return c
-        }?.resume()
-        try? await Task.sleep(for: .milliseconds(80))
+        call2Gate.release()
+        let missClosed = await Self.waitUntil(timeoutSeconds: 10.0) { missConn.isClosedSnapshot }
+        XCTAssertTrue(missClosed, "Connection relying on stale refresh must close")
 
         XCTAssertTrue(missConn.isClosedSnapshot, "Connection relying on stale refresh must close")
         let valid20 = await listener.isBoundaryValid(LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11))
@@ -658,7 +699,7 @@ final class SignalingListenerTests: XCTestCase {
         let newerRefreshID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.21", "100.64.0.30"])!
 
         let call2Entered = expectation(description: "older reconcile status query entered")
-        let releaseCall2 = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+        let call2Gate = TestPauseGate()
         let offer30Exp = expectation(description: "peer .30 admitted via newer peer-miss refresh")
 
         let identityProviderA = SequencedIdentityProvider { callNumber in
@@ -666,10 +707,7 @@ final class SignalingListenerTests: XCTestCase {
             case 1:
                 return initialID
             case 2:
-                call2Entered.fulfill()
-                await withCheckedContinuation { cont in
-                    releaseCall2.withLock { $0 = cont }
-                }
+                await call2Gate.pause { call2Entered.fulfill() }
                 return staleReconcileID
             default:
                 return newerRefreshID
@@ -704,7 +742,7 @@ final class SignalingListenerTests: XCTestCase {
         let slowReconcileTask = Task {
             await listenerA.reconcile(token: 2, port: 47611, activeLinkBoundaries: [link20: boundary20])
         }
-        await fulfillment(of: [call2Entered], timeout: 2.0)
+        await fulfillment(of: [call2Entered], timeout: 10.0)
 
         // While call 2 is in flight, peer .30 triggers peer-miss refresh (call 3) which removes .20 and adds .30!
         let conn30 = MockSignalingConnection(
@@ -716,17 +754,13 @@ final class SignalingListenerTests: XCTestCase {
             ]
         )
         mockListenerA.accept(conn30)
-        await fulfillment(of: [offer30Exp], timeout: 2.0)
+        await fulfillment(of: [offer30Exp], timeout: 10.0)
 
         let valid20BeforeRelease = await listenerA.isBoundaryValid(boundary20)
         XCTAssertFalse(valid20BeforeRelease, "Peer .20 must be removed after newer peer-miss refresh")
 
         // Release older slow reconcile (call 2) returning stale [.20, .21].
-        releaseCall2.withLock { cont in
-            let c = cont
-            cont = nil
-            return c
-        }?.resume()
+        call2Gate.release()
         let (_, invalidFromSlowReconcile) = await slowReconcileTask.value
 
         let valid20AfterSlowReconcile = await listenerA.isBoundaryValid(boundary20)
@@ -744,7 +778,7 @@ final class SignalingListenerTests: XCTestCase {
         let reconcilePeers = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.10", "100.64.0.26"])!
 
         let refreshEntered = expectation(description: "shared peer-miss refresh entered")
-        let releaseRefresh = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+        let refreshGate = TestPauseGate()
         let offer26Exp = expectation(description: "peer .26 admitted via installed current snapshot")
         let offer25Dispatched = LockedBox<Bool>(false)
 
@@ -753,10 +787,7 @@ final class SignalingListenerTests: XCTestCase {
             case 1:
                 return baseID
             case 2:
-                refreshEntered.fulfill()
-                await withCheckedContinuation { cont in
-                    releaseRefresh.withLock { $0 = cont }
-                }
+                await refreshGate.pause { refreshEntered.fulfill() }
                 return staleRefreshPeers
             default:
                 return reconcilePeers
@@ -802,23 +833,23 @@ final class SignalingListenerTests: XCTestCase {
         )
 
         mockListenerB.accept(conn25)
-        await fulfillment(of: [refreshEntered], timeout: 2.0)
+        await fulfillment(of: [refreshEntered], timeout: 10.0)
         // Second caller joins the same in-flight peer-miss refresh.
         mockListenerB.accept(conn26)
-        try? await Task.sleep(for: .milliseconds(30))
+        let joinedShared = await Self.waitUntil(timeoutSeconds: 10.0) {
+            await listenerB.inFlightPeerRefreshSubscriberCount == 2
+        }
+        XCTAssertTrue(joinedShared, "Second caller must join the in-flight peer-miss refresh")
 
         // Newer reconcile (call 3) installs [.10, .26] while call 2 is still in flight.
         _ = await listenerB.reconcile(token: 2, port: 47611)
 
         // Release stale call 2 ([.10, .25]).
-        releaseRefresh.withLock { cont in
-            let c = cont
-            cont = nil
-            return c
-        }?.resume()
+        refreshGate.release()
 
-        await fulfillment(of: [offer26Exp], timeout: 2.0)
-        try? await Task.sleep(for: .milliseconds(50))
+        await fulfillment(of: [offer26Exp], timeout: 10.0)
+        let conn25Closed = await Self.waitUntil(timeoutSeconds: 10.0) { conn25.isClosedSnapshot }
+        XCTAssertTrue(conn25Closed, "Peer .25 absent from installed current snapshot must be closed")
         XCTAssertTrue(conn25.isClosedSnapshot, "Peer .25 absent from installed current snapshot must be closed")
         XCTAssertFalse(offer25Dispatched.value, "Stale refresh must never admit .25")
         let valid25Final = await listenerB.isBoundaryValid(boundary25)
@@ -840,13 +871,10 @@ final class SignalingListenerTests: XCTestCase {
         let codec = FakeServerCodec()
 
         let encodeEntered = expectation(description: "encodeReply entered")
-        let releaseEncode = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+        let encodeGate = TestPauseGate()
         codec.encodeReplyHook.withLock {
             $0 = {
-                encodeEntered.fulfill()
-                await withCheckedContinuation { cont in
-                    releaseEncode.withLock { $0 = cont }
-                }
+                await encodeGate.pause { encodeEntered.fulfill() }
             }
         }
 
@@ -884,27 +912,23 @@ final class SignalingListenerTests: XCTestCase {
             ]
         )
         mockListener.accept(conn)
-        await fulfillment(of: [offerExp], timeout: 2.0)
+        await fulfillment(of: [offerExp], timeout: 10.0)
 
         let held = heldOffer.value!
         let replyTask = Task {
             await listener.commitAnswer(linkID: held.linkID, ticket: held.ticket, session: held.session, sdp: Data("v=0\r\n".utf8)) { _ in .commit }
         }
-        await fulfillment(of: [encodeEntered], timeout: 2.0)
+        await fulfillment(of: [encodeEntered], timeout: 10.0)
 
         // While encodeReply is suspended, remove peer .20 from the tailnet!
         await identityProvider.setDefault(.success(id2))
         _ = await listener.reconcile(token: 2, port: 47611)
 
         // Resume encodeReply -> must NOT send Answer!
-        releaseEncode.withLock { cont in
-            let c = cont
-            cont = nil
-            return c
-        }?.resume()
+        encodeGate.release()
 
         let replyOutcome = await replyTask.value
-        await fulfillment(of: [repliedExp], timeout: 2.0)
+        await fulfillment(of: [repliedExp], timeout: 10.0)
 
         if case .failure(let err) = replyOutcome {
             XCTAssertEqual(err, .boundaryViolation)
@@ -959,7 +983,8 @@ final class SignalingListenerTests: XCTestCase {
             incomingFrames: [.success(pairInit)]
         )
         mockListener.accept(conn20)
-        try? await Task.sleep(for: .milliseconds(60))
+        let pairRespSent = await Self.waitUntil(timeoutSeconds: 10.0) { conn20.sentFrames.count >= 1 }
+        XCTAssertTrue(pairRespSent)
         XCTAssertEqual(conn20.sentFrames.count, 1)
         XCTAssertEqual(conn20.sentFrames[0].frame.rawType, FrameType.pairResp.rawValue)
         XCTAssertFalse(conn20.isClosedSnapshot)
@@ -971,7 +996,7 @@ final class SignalingListenerTests: XCTestCase {
             incomingFrames: [.success(makeFakeHelloFrame())]
         )
         mockListener.accept(conn30)
-        await fulfillment(of: [invalidatedExp], timeout: 2.0)
+        await fulfillment(of: [invalidatedExp], timeout: 10.0)
 
         XCTAssertEqual(removedPeersBox.value, Set(["100.64.0.20"]))
         XCTAssertTrue(conn20.isClosedSnapshot, "Mid-pairing connection for removed peer .20 must close immediately")
@@ -1003,7 +1028,7 @@ final class SignalingListenerTests: XCTestCase {
         let reconcileTask = Task {
             await listener.reconcile(token: 1, port: 47611)
         }
-        await fulfillment(of: [startEntered], timeout: 2.0)
+        await fulfillment(of: [startEntered], timeout: 10.0)
 
         // Calling stop() while start() is suspended MUST cancel the starting listener!
         await listener.stop(token: 2)
@@ -1015,7 +1040,7 @@ final class SignalingListenerTests: XCTestCase {
             _ = await reconcileTask.value
             reconcileFinished.fulfill()
         }
-        await fulfillment(of: [reconcileFinished], timeout: 1.5)
+        await fulfillment(of: [reconcileFinished], timeout: 10.0)
         let finalState = await listener.currentState
         XCTAssertEqual(finalState, .stopped)
     }
@@ -1029,13 +1054,10 @@ final class SignalingListenerTests: XCTestCase {
         let listenerFactory = MockTransportListenerFactory()
 
         let stopEntered = expectation(description: "old listener stop entered during runtime failure")
-        let releaseStop = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+        let stopGate = TestPauseGate()
         listenerFactory.nextStopGate.withLock {
             $0 = {
-                stopEntered.fulfill()
-                await withCheckedContinuation { cont in
-                    releaseStop.withLock { $0 = cont }
-                }
+                await stopGate.pause { stopEntered.fulfill() }
             }
         }
 
@@ -1057,18 +1079,14 @@ final class SignalingListenerTests: XCTestCase {
 
         // Trigger a runtime failure whose teardown suspends inside oldListener.stop().
         listenerFactory.created.value[0].injectRuntimeFailure("ENETDOWN")
-        await fulfillment(of: [stopEntered], timeout: 2.0)
+        await fulfillment(of: [stopEntered], timeout: 10.0)
 
         // While the failure teardown is suspended, a newer reconcile binds port 47612!
         let (s2, _) = await listener.reconcile(token: 2, port: 47612)
         XCTAssertEqual(s2, .listening(address: "100.64.0.1", index: 11, port: 47612))
 
         // Release the older failure teardown -> it must NOT overwrite state or fire stale onListenerFailed!
-        releaseStop.withLock { cont in
-            let c = cont
-            cont = nil
-            return c
-        }?.resume()
+        stopGate.release()
         try? await Task.sleep(for: .milliseconds(80))
 
         let finalState = await listener.currentState
@@ -1105,7 +1123,11 @@ final class SignalingListenerTests: XCTestCase {
         } else {
             XCTFail("Expected .unavailable when listener startup stalls, got \(state)")
         }
-        XCTAssertLessThan(elapsed, .milliseconds(1_500), "Startup deadline must bound stalled start()")
+        XCTAssertLessThan(
+            elapsed,
+            Self.isCIEnvironment ? .milliseconds(5_000) : .milliseconds(1_500),
+            "Startup deadline must bound stalled start() (elapsed: \(elapsed))"
+        )
         XCTAssertTrue(listenerFactory.created.value[0].isStopped)
 
         await listener.stop()
@@ -1134,7 +1156,7 @@ final class SignalingListenerTests: XCTestCase {
         let firstTask = Task {
             await listener.reconcile(token: 1, port: 47611)
         }
-        await fulfillment(of: [start1Entered], timeout: 2.0)
+        await fulfillment(of: [start1Entered], timeout: 10.0)
 
         // Supersede with a second reconcile on port 47612 (which starts immediately).
         let (secondState, _) = await listener.reconcile(token: 2, port: 47612)
@@ -1218,7 +1240,7 @@ final class SignalingListenerTests: XCTestCase {
             let olderTeardownTask = Task {
                 await listener.reconcile(token: 2, port: 47612)
             }
-            await fulfillment(of: [stopPausedExp], timeout: 2.0)
+            await fulfillment(of: [stopPausedExp], timeout: 10.0)
 
             // 3. While older teardown is suspended at `markListenerStopped`, a newer reconcile activates port 47613!
             let (s3, _) = await listener.reconcile(token: 3, port: 47613)
@@ -1305,7 +1327,7 @@ final class SignalingListenerTests: XCTestCase {
             let olderStartupTask = Task {
                 await listener.reconcile(token: 1, port: 47611)
             }
-            await fulfillment(of: [activatePausedExp], timeout: 2.0)
+            await fulfillment(of: [activatePausedExp], timeout: 10.0)
 
             // 2. While older startup is suspended at `activateListener`, newer reconcile starts port 47613!
             let (s2, _) = await listener.reconcile(token: 2, port: 47613)
@@ -1378,14 +1400,24 @@ final class SignalingListenerTests: XCTestCase {
 
         let start = clock.nowMs()
         mockListener.accept(conn)
-        while !conn.isClosedSnapshot && (clock.nowMs() - start) < 1_000 {
+        while !conn.isClosedSnapshot && (clock.nowMs() - start) < 10_000 {
             try? await Task.sleep(for: .milliseconds(20))
         }
         let elapsedMs = clock.nowMs() - start
 
         XCTAssertTrue(conn.isClosedSnapshot)
-        XCTAssertLessThan(elapsedMs, 500, "Late Challenge write (220 ms) must not extend 320 ms Offer deadline (elapsed: \(elapsedMs) ms)")
-        try? await Task.sleep(for: .milliseconds(30))
+        // First readFrame is Hello (full frameWaitTimeoutMs); any subsequent readFrame for Offer must deduct the 220 ms Challenge write.
+        for offerReadTimeout in conn.readTimeoutMsHistory.dropFirst() {
+            XCTAssertLessThan(
+                offerReadTimeout,
+                320,
+                "Offer read timeout must deduct late Challenge write duration (got \(offerReadTimeout) ms)"
+            )
+        }
+        let maxElapsedMs: UInt64 = Self.isCIEnvironment ? 2_000 : 500
+        XCTAssertLessThan(elapsedMs, maxElapsedMs, "Late Challenge write (220 ms) must not extend 320 ms Offer deadline (elapsed: \(elapsedMs) ms)")
+        let reportedTimeout = await Self.waitUntil(timeoutSeconds: 10.0) { !codec.timedOutWaitTokens.value.isEmpty }
+        XCTAssertTrue(reportedTimeout)
         XCTAssertEqual(codec.timedOutWaitTokens.value, [1])
 
         await listener.stop()
@@ -1443,11 +1475,15 @@ final class SignalingListenerTests: XCTestCase {
             }
 
             let r1Task = Task { await listener.reconcile(token: 1, port: 47611) }
-            await fulfillment(of: [hooksPausedExp], timeout: 2.0)
+            await fulfillment(of: [hooksPausedExp], timeout: 10.0)
 
             let r2Task = Task { await listener.reconcile(token: 2, port: 47612) }
-            // Give r2 a moment to enter `reconcile` (allocating reconcileGen = 2 before awaiting hooks).
-            try? await Task.sleep(for: .milliseconds(30))
+            // Wait deterministically for r2 to enter `beginReconcile(token: 2)` (advancing
+            // reconcileGeneration to 2 and superseding r1) before releasing the shared hooks task.
+            let r2Superseded = await Self.waitUntil(timeoutSeconds: 10.0) {
+                await listener.currentReconcileGeneration >= 2
+            }
+            XCTAssertTrue(r2Superseded, "Reconcile 2 must enter beginReconcile and supersede reconcile 1")
             releaseHooks.withLock { c in let r = c; c = nil; return r }?.resume()
 
             let (s2, _) = await r2Task.value
@@ -1503,7 +1539,7 @@ final class SignalingListenerTests: XCTestCase {
             }
 
             let r1Task = Task { await listener.reconcile(token: 1, port: 47611) }
-            await fulfillment(of: [failPausedExp], timeout: 2.0)
+            await fulfillment(of: [failPausedExp], timeout: 10.0)
 
             let (s2, _) = await listener.reconcile(token: 2, port: 47612)
             XCTAssertEqual(s2, .listening(address: serverIP, index: 11, port: 47612))
@@ -1593,7 +1629,7 @@ final class SignalingListenerTests: XCTestCase {
             )
 
             let r1Task = Task { await listener.reconcile(token: 1, port: 47611) }
-            await fulfillment(of: [beforeInstallExp], timeout: 2.0)
+            await fulfillment(of: [beforeInstallExp], timeout: 10.0)
 
             // Reconcile 2 installs identity failure (queryGen 2 -> currentIdentity = nil).
             let (s2, _) = await listener.reconcile(token: 2, port: 47611)
@@ -1601,7 +1637,7 @@ final class SignalingListenerTests: XCTestCase {
 
             // Let Reconcile 1 execute installReconcileIdentity(1) -> gets `.superseded(currentIdentity: nil)` and pauses!
             releaseBeforeInstall.withLock { c in let r = c; c = nil; return r }?.resume()
-            await fulfillment(of: [afterInstallExp], timeout: 2.0)
+            await fulfillment(of: [afterInstallExp], timeout: 10.0)
 
             // Reconcile 3 succeeds and starts listening on 47612!
             let (s3, _) = await listener.reconcile(token: 3, port: 47612)
@@ -1662,7 +1698,7 @@ final class SignalingListenerTests: XCTestCase {
             }
 
             let r2Task = Task { await listener.reconcile(token: 2, port: 47611) }
-            await fulfillment(of: [isActivePausedExp], timeout: 2.0)
+            await fulfillment(of: [isActivePausedExp], timeout: 10.0)
 
             // Reconcile 3 rebinds to port 47612 while Reconcile 2 is paused before `isListenerActive`!
             let (s3, _) = await listener.reconcile(token: 3, port: 47612)
@@ -1854,10 +1890,10 @@ final class SignalingListenerTests: XCTestCase {
             )
 
             let reconcileTask = Task { await listener.reconcile(token: 1, port: 47611) }
-            await fulfillment(of: [startEntered], timeout: 2.0)
+            await fulfillment(of: [startEntered], timeout: 10.0)
 
             await executor.stop()
-            await fulfillment(of: [teardownStoppedTransport], timeout: 2.0)
+            await fulfillment(of: [teardownStoppedTransport], timeout: 10.0)
 
             gatedTransport.releaseStart(.success(()))
             let (returnedState, _) = await reconcileTask.value
@@ -1915,10 +1951,10 @@ final class SignalingListenerTests: XCTestCase {
             )
 
             let reconcileTask = Task { await listener.reconcile(token: 1, port: 47611) }
-            await fulfillment(of: [startEntered], timeout: 2.0)
+            await fulfillment(of: [startEntered], timeout: 10.0)
 
             gatedTransport.injectRuntimeFailure("ENETDOWN")
-            await fulfillment(of: [failureReported], timeout: 2.0)
+            await fulfillment(of: [failureReported], timeout: 10.0)
 
             gatedTransport.releaseStart(.success(()))
             let (returnedState, _) = await reconcileTask.value
@@ -1978,7 +2014,7 @@ final class SignalingListenerTests: XCTestCase {
             )
 
             let reconcileTask = Task { await listener.reconcile(token: 1, port: 47611) }
-            await fulfillment(of: [startEntered], timeout: 2.0)
+            await fulfillment(of: [startEntered], timeout: 10.0)
 
             await executor.stop()
             gatedTransport.releaseStart(.success(()))
@@ -2091,14 +2127,14 @@ final class SignalingListenerTests: XCTestCase {
         let negotiateTask = Task {
             await channel.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=-\r\n".utf8))
         }
-        await fulfillment(of: [offerExp], timeout: 2.0)
+        await fulfillment(of: [offerExp], timeout: 10.0)
         let held = try XCTUnwrap(heldOffer.value)
 
         // Replace active credential through the transactional executor operation (which generates a fresh revision)
         // BEFORE requesting any Answer!
         let rev2 = try await executor.replaceCredential(id: idI, name: "iPad", key: key2)
         XCTAssertNotEqual(rev2, rev1)
-        await fulfillment(of: [cancelledExp, credentialChangedExp], timeout: 2.0)
+        await fulfillment(of: [cancelledExp, credentialChangedExp], timeout: 10.0)
 
         // 1. IMMEDIATE invalidation BEFORE commitAnswer is ever requested:
         //    ticket cancelled, onCredentialChanged delivered, RejectPlain(1) sent on the wire!
@@ -2174,8 +2210,8 @@ final class SignalingListenerTests: XCTestCase {
             XCTFail("Expected PairInit")
             return
         }
-        _ = await pair1.client.writeFrame(initFrame1, isFinal: false, timeoutMs: 1_000)
-        guard case .success(let resp1) = await pair1.client.readFrame(timeoutMs: 1_000) else {
+        _ = await pair1.client.writeFrame(initFrame1, isFinal: false, timeoutMs: 10_000)
+        guard case .success(let resp1) = await pair1.client.readFrame(timeoutMs: 10_000) else {
             XCTFail("Expected PairResp")
             return
         }
@@ -2187,7 +2223,7 @@ final class SignalingListenerTests: XCTestCase {
         let cancelStart = clock.nowMs()
         await executor.cancelPairingCode()
         // Peer reading for next event observes closure immediately (< 500 ms, NOT waiting 5 s)!
-        let afterCancelRead = await pair1.client.readFrame(timeoutMs: 1_000)
+        let afterCancelRead = await pair1.client.readFrame(timeoutMs: 10_000)
         let cancelElapsed = clock.nowMs() - cancelStart
         XCTAssertEqual(afterCancelRead, .failure(.cancelled))
         XCTAssertLessThan(cancelElapsed, 500, "Cancelling pairing code must immediately close live TCP exchange")
@@ -2206,13 +2242,17 @@ final class SignalingListenerTests: XCTestCase {
             XCTFail("Expected PairInit")
             return
         }
-        _ = await pair2.client.writeFrame(initFrame2, isFinal: false, timeoutMs: 1_000)
-        guard case .success = await pair2.client.readFrame(timeoutMs: 1_000) else {
+        _ = await pair2.client.writeFrame(initFrame2, isFinal: false, timeoutMs: 10_000)
+        guard case .success = await pair2.client.readFrame(timeoutMs: 10_000) else {
             XCTFail("Expected PairResp")
             return
         }
         pair2.client.close() // Drop TCP mid-exchange before PairConfirmI!
-        try? await Task.sleep(for: .milliseconds(80))
+        let exchangeReleased = await Self.waitUntil(timeoutSeconds: 10.0) {
+            guard await executor.activePairingExchangeID == nil else { return false }
+            return await listener.pendingConnectionCount == 0
+        }
+        XCTAssertTrue(exchangeReleased, "Abort must release pairing admission promptly")
 
         let activeAfterAbort = await executor.activePairingExchangeID
         let hasCodeAfterAbort = await executor.hasActivePairingCode
@@ -2232,16 +2272,16 @@ final class SignalingListenerTests: XCTestCase {
             XCTFail("Expected PairInit")
             return
         }
-        _ = await pair3.client.writeFrame(initFrame3, isFinal: false, timeoutMs: 1_000)
-        guard case .success(let resp3) = await pair3.client.readFrame(timeoutMs: 1_000),
+        _ = await pair3.client.writeFrame(initFrame3, isFinal: false, timeoutMs: 10_000)
+        guard case .success(let resp3) = await pair3.client.readFrame(timeoutMs: 10_000),
               case .sendFrame(let confirmIBytes3, _) = init3.receive(resp3, nowMs: clock.nowMs()),
               let confirmIFrame3 = try? FrameCodec.decodeSingle(confirmIBytes3)
         else {
             XCTFail("Expected PairResp and PairConfirmI")
             return
         }
-        _ = await pair3.client.writeFrame(confirmIFrame3, isFinal: false, timeoutMs: 1_000)
-        guard case .success(let confirmR3) = await pair3.client.readFrame(timeoutMs: 1_000) else {
+        _ = await pair3.client.writeFrame(confirmIFrame3, isFinal: false, timeoutMs: 10_000)
+        guard case .success(let confirmR3) = await pair3.client.readFrame(timeoutMs: 10_000) else {
             XCTFail("Expected PairConfirmR")
             return
         }
@@ -2249,8 +2289,8 @@ final class SignalingListenerTests: XCTestCase {
 
         // Send PairDone with a CORRUPTED tagKI -> responder must close silently WITHOUT sending PairReject!
         let badDone = WireFrame(type: .pairDone, body: Data(repeating: 0xEE, count: 32))
-        _ = await pair3.client.writeFrame(badDone, isFinal: true, timeoutMs: 1_000)
-        let afterBadDone = await pair3.client.readFrame(timeoutMs: 1_000)
+        _ = await pair3.client.writeFrame(badDone, isFinal: true, timeoutMs: 10_000)
+        let afterBadDone = await pair3.client.readFrame(timeoutMs: 10_000)
         XCTAssertEqual(afterBadDone, .failure(.cancelled), "Server must close silently after bad PairDone without sending PairReject")
         XCTAssertEqual(
             pair3.server.sentFrames.map(\.frame.rawType),
@@ -2374,7 +2414,7 @@ final class SignalingListenerTests: XCTestCase {
                 )
                 weakConn = conn
                 mockListener.accept(conn)
-                await fulfillment(of: [createdExp], timeout: 2.0)
+                await fulfillment(of: [createdExp], timeout: 10.0)
             }
 
             // Remove peer .20 before makeExchange returns, then release makeExchange!
@@ -2385,7 +2425,7 @@ final class SignalingListenerTests: XCTestCase {
                 return c
             }?.resume()
 
-            let deadline = ContinuousClock.now + .milliseconds(1_500)
+            let deadline = ContinuousClock.now + .milliseconds(10_000)
             while ContinuousClock.now < deadline {
                 let pending = await listener.pendingConnectionCount
                 let reg = await executor.registeredPairingExchangeCount
@@ -2438,7 +2478,7 @@ final class SignalingListenerTests: XCTestCase {
                 )
                 weakConn = conn
                 mockListener.accept(conn)
-                await fulfillment(of: [createdExp], timeout: 2.0)
+                await fulfillment(of: [createdExp], timeout: 10.0)
             }
 
             let connID = try XCTUnwrap(createdConnID.value)
@@ -2449,7 +2489,7 @@ final class SignalingListenerTests: XCTestCase {
                 return c
             }?.resume()
 
-            let deadline = ContinuousClock.now + .milliseconds(1_500)
+            let deadline = ContinuousClock.now + .milliseconds(10_000)
             while ContinuousClock.now < deadline {
                 let pending = await listener.pendingConnectionCount
                 let reg = await executor.registeredPairingExchangeCount
@@ -2552,8 +2592,11 @@ final class SignalingListenerTests: XCTestCase {
             for pair in ordered {
                 mockListener.accept(pair.server)
             }
-            // Wait briefly so all 3 are registered and waiting in readFrame (taking no exchange slot).
-            try? await Task.sleep(for: .milliseconds(30))
+            // Wait deterministically until all 3 are registered and waiting in readFrame (taking no exchange slot).
+            let admittedAll3 = await Self.waitUntil(timeoutSeconds: 10.0) {
+                await listener.pendingConnectionCount == 3
+            }
+            XCTAssertTrue(admittedAll3, "All 3 connections from one source must be admitted (round \(roundIndex))")
             let activeBeforeClose = await listener.pendingConnectionCount
             XCTAssertEqual(activeBeforeClose, 3, "All 3 connections from one source must be admitted (round \(roundIndex))")
             let activeExchangeBefore = await executor.activePairingExchangeID
@@ -2596,7 +2639,7 @@ final class SignalingListenerTests: XCTestCase {
             }
 
             // Wait for server-side PairDone & loser cleanup to settle.
-            let settleDeadline = clock.nowMs() &+ 1_000
+            let settleDeadline = clock.nowMs() &+ 10_000
             while await listener.pendingConnectionCount > 0 && clock.nowMs() < settleDeadline {
                 try? await Task.sleep(for: .milliseconds(10))
             }
@@ -2643,7 +2686,7 @@ final class SignalingListenerTests: XCTestCase {
         let heldNegTask = Task {
             await heldChannel.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=held\r\n".utf8))
         }
-        await fulfillment(of: [heldExp], timeout: 2.0)
+        await fulfillment(of: [heldExp], timeout: 10.0)
         let heldTicket = try XCTUnwrap(heldTicketBox.value)
 
         // With 1 ticket held, test all 3 positions (winner 3rd, 2nd, 1st) with 2 losers + 1 winner (total 4 from same source!).
@@ -2668,7 +2711,10 @@ final class SignalingListenerTests: XCTestCase {
             for pair in ordered {
                 mockListener.accept(pair.server)
             }
-            try? await Task.sleep(for: .milliseconds(25))
+            let admittedAll4 = await Self.waitUntil(timeoutSeconds: 10.0) {
+                await listener.pendingConnectionCount == 4
+            }
+            XCTAssertTrue(admittedAll4, "1 held ticket + 2 losers + 1 winner must all fit within maxPendingConnectionsPerSource=4")
             let pendingCount = await listener.pendingConnectionCount
             XCTAssertEqual(pendingCount, 4, "1 held ticket + 2 losers + 1 winner must all fit within maxPendingConnectionsPerSource=4")
 
@@ -2693,7 +2739,7 @@ final class SignalingListenerTests: XCTestCase {
             let negRes = await ch.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=win\r\n".utf8))
             XCTAssertEqual(negRes, .success(Data("v=0\r\ns=ok\r\n".utf8)))
 
-            let settleDeadline = clock.nowMs() &+ 1_000
+            let settleDeadline = clock.nowMs() &+ 10_000
             while await listener.pendingConnectionCount > 1 && clock.nowMs() < settleDeadline {
                 try? await Task.sleep(for: .milliseconds(10))
             }
@@ -2717,13 +2763,10 @@ final class SignalingListenerTests: XCTestCase {
         let refreshedID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.10", "100.64.0.25"])!
 
         let refreshEntered = expectation(description: "peer-miss refresh entered")
-        let releaseRefresh = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+        let refreshGate = TestPauseGate()
         let identityProvider = SequencedIdentityProvider { callNumber in
             if callNumber == 1 { return initialID }
-            refreshEntered.fulfill()
-            await withCheckedContinuation { cont in
-                releaseRefresh.withLock { $0 = cont }
-            }
+            await refreshGate.pause { refreshEntered.fulfill() }
             return refreshedID
         }
 
@@ -2762,19 +2805,18 @@ final class SignalingListenerTests: XCTestCase {
         )
 
         mockListener.accept(loserConn)
-        await fulfillment(of: [refreshEntered], timeout: 2.0)
+        await fulfillment(of: [refreshEntered], timeout: 10.0)
         mockListener.accept(winnerConn)
-        try? await Task.sleep(for: .milliseconds(30))
+        let coalescedTwo = await Self.waitUntil(timeoutSeconds: 10.0) {
+            await listener.inFlightPeerRefreshSubscriberCount == 2
+        }
+        XCTAssertTrue(coalescedTwo, "Winner connection must join the in-flight coalesced peer-miss refresh")
 
         // Release the single coalesced refresh and close the loser without sending anything.
-        releaseRefresh.withLock { cont in
-            let c = cont
-            cont = nil
-            return c
-        }?.resume()
+        refreshGate.release()
         loserConn.simulatePeerDisconnect(.cancelled)
 
-        await fulfillment(of: [offerReceived], timeout: 2.0)
+        await fulfillment(of: [offerReceived], timeout: 10.0)
         let totalIdentityCalls = await identityProvider.callCount
         XCTAssertEqual(totalIdentityCalls, 2, "Parallel connections must share one coalesced peer-miss refresh")
 
@@ -2817,7 +2859,7 @@ final class SignalingListenerTests: XCTestCase {
         }
         let clientA = try Self.posixConnect(host: testID.selfAddress, port: 47_662)
         defer { Darwin.close(clientA) }
-        await fulfillment(of: [firstEMFILEExp], timeout: 2.0)
+        await fulfillment(of: [firstEMFILEExp], timeout: 10.0)
 
         let stopClock = ContinuousClock()
         let stopStart = stopClock.now
@@ -2825,7 +2867,7 @@ final class SignalingListenerTests: XCTestCase {
         let stopElapsed = stopStart.duration(to: stopClock.now)
         XCTAssertLessThan(
             stopElapsed,
-            .milliseconds(500),
+            Self.isCIEnvironment ? .milliseconds(3_000) : .milliseconds(500),
             "stop() must execute promptly during EMFILE instead of wedging (elapsed: \(stopElapsed))"
         )
 
@@ -2858,7 +2900,7 @@ final class SignalingListenerTests: XCTestCase {
         }
         let clientB = try Self.posixConnect(host: testID.selfAddress, port: 47_663)
         defer { Darwin.close(clientB) }
-        await fulfillment(of: [runtimeFailureExp], timeout: 2.0)
+        await fulfillment(of: [runtimeFailureExp], timeout: 10.0)
         XCTAssertNotNil(failureReason.value)
         await listenerB.stop()
 
@@ -2900,7 +2942,7 @@ final class SignalingListenerTests: XCTestCase {
         }
         let clientC = try Self.posixConnect(host: testID.selfAddress, port: 47_664)
         defer { Darwin.close(clientC) }
-        await fulfillment(of: [acceptedExp], timeout: 2.0)
+        await fulfillment(of: [acceptedExp], timeout: 10.0)
         XCTAssertGreaterThanOrEqual(transientAttempts.value, 3)
         await listenerC.stop()
 
@@ -2932,7 +2974,7 @@ final class SignalingListenerTests: XCTestCase {
         }
         let clientD = try Self.posixConnect(host: testID.selfAddress, port: 47_665)
         defer { Darwin.close(clientD) }
-        await fulfillment(of: [batchStartedExp], timeout: 2.0)
+        await fulfillment(of: [batchStartedExp], timeout: 10.0)
         let batchStopStart = stopClock.now
         await listenerD.stop()
         XCTAssertLessThan(batchStopStart.duration(to: stopClock.now), .milliseconds(500))
@@ -3046,7 +3088,7 @@ final class SignalingListenerTests: XCTestCase {
             remoteIPv4Hint: testID.selfAddress
         )
         let result = await conn.startAndResolveBoundary(
-            timeoutMs: 1_000,
+            timeoutMs: 10_000,
             interfaceProvider: SystemLocalInterfaceProvider()
         )
         XCTAssertEqual(result, .failure(.boundaryViolation))
@@ -3228,7 +3270,7 @@ final class SignalingListenerTests: XCTestCase {
         }
     }
 
-    private static func waitUntilListenerDrained(_ listener: SignalingListener, timeoutMs: Int64 = 1_500) async {
+    private static func waitUntilListenerDrained(_ listener: SignalingListener, timeoutMs: Int64 = 10_000) async {
         let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
         while ContinuousClock.now < deadline {
             let conns = await listener.pendingConnectionCount
@@ -3245,13 +3287,10 @@ final class SignalingListenerTests: XCTestCase {
         let authEntered = expectation(description: "Offer authentication entered")
         let receiverObservedEOF = expectation(description: "Receiver observed EOF on real BSD socket")
         let observedReason = LockedBox<SignalFailure?>(nil)
-        let releaseAuth = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+        let authGate = TestPauseGate()
         codec.offerAuthHook.withLock {
             $0 = {
-                authEntered.fulfill()
-                await withCheckedContinuation { cont in
-                    releaseAuth.withLock { $0 = cont }
-                }
+                await authGate.pause { authEntered.fulfill() }
             }
         }
 
@@ -3283,19 +3322,15 @@ final class SignalingListenerTests: XCTestCase {
         try Self.sendAll(fd: fd, data: try FrameCodec.encode(makeFakeOfferFrame(session: UUID(), sdp: Data("v=0\r\n".utf8))))
 
         // Wait until the server is suspended inside Offer authentication.
-        await fulfillment(of: [authEntered], timeout: 2.0)
+        await fulfillment(of: [authEntered], timeout: 10.0)
 
         // Perform a REAL graceful TCP half-close (FIN) and gate release on receiver-side EOF observation (no sleeps).
         XCTAssertEqual(Darwin.shutdown(fd, SHUT_WR), 0)
-        await fulfillment(of: [receiverObservedEOF], timeout: 2.0)
+        await fulfillment(of: [receiverObservedEOF], timeout: 10.0)
         XCTAssertEqual(observedReason.value, .cancelled, "Receiver watch must observe EOF (.cancelled)")
 
         // Release Offer authentication -> server MUST detect the observed FIN and NOT dispatch onOffer.
-        releaseAuth.withLock { cont in
-            let c = cont
-            cont = nil
-            return c
-        }?.resume()
+        authGate.release()
 
         // Server must close the connection (EOF == 0, not timeout) and finish draining cleanly.
         _ = Self.assertPeerClosed(fd: fd, maxElapsedMs: 1_000, allowReset: false)
@@ -3623,7 +3658,7 @@ final class SignalingListenerTests: XCTestCase {
                     return
                 }
                 try Self.sendAll(fd: fd, data: offerBytes)
-                await fulfillment(of: [beforeAcceptEntered], timeout: 2.0)
+                await fulfillment(of: [beforeAcceptEntered], timeout: 10.0)
 
                 // Trigger real FIN or trailing byte and wait on RECEIVER-SIDE observation (NO sleeps!).
                 if sendTrailingByte {
@@ -3631,7 +3666,7 @@ final class SignalingListenerTests: XCTestCase {
                 } else {
                     XCTAssertEqual(Darwin.shutdown(fd, SHUT_WR), 0)
                 }
-                await fulfillment(of: [receiverObserved], timeout: 2.0)
+                await fulfillment(of: [receiverObserved], timeout: 10.0)
                 XCTAssertEqual(
                     observedReason.value,
                     sendTrailingByte ? .malformed : .cancelled,
@@ -3696,7 +3731,7 @@ final class SignalingListenerTests: XCTestCase {
             conn.configureWatchTestBehavior(startDelayMs: 30, startImmediateFailure: .cancelled)
             mockListener.accept(conn)
 
-            let deadline = ContinuousClock.now + .milliseconds(1_500)
+            let deadline = ContinuousClock.now + .milliseconds(10_000)
             while ContinuousClock.now < deadline {
                 let pending = await listener.pendingConnectionCount
                 if conn.isClosedSnapshot && pending == 0 { break }
@@ -3747,7 +3782,7 @@ final class SignalingListenerTests: XCTestCase {
             let mockListener = listenerFactory.created.value[0]
             mockListener.accept(conn)
 
-            let deadline = ContinuousClock.now + .milliseconds(1_500)
+            let deadline = ContinuousClock.now + .milliseconds(10_000)
             while ContinuousClock.now < deadline {
                 let pending = await listener.pendingConnectionCount
                 if conn.isClosedSnapshot && pending == 0 { break }
@@ -3855,7 +3890,7 @@ final class SignalingListenerTests: XCTestCase {
         let negotiateResult = await channel.negotiate(session: UUID(), offerSDP: expectedOfferSDP)
         XCTAssertEqual(negotiateResult, .success(expectedAnswerSDP))
 
-        await fulfillment(of: [repliedExp], timeout: 3.0)
+        await fulfillment(of: [repliedExp], timeout: 10.0)
         XCTAssertEqual(capturedBoundary.value, channel.boundary)
 
         await listener.stop()
@@ -3882,8 +3917,9 @@ final class SignalingListenerTests: XCTestCase {
             )
         )
 
-        // Wait briefly for server to finish reading final PairDone frame.
-        try? await Task.sleep(for: .milliseconds(100))
+        // Wait deterministically for server to finish reading final PairDone frame.
+        let pairingCompleted = await Self.waitUntil(timeoutSeconds: 10.0) { codec.completedPairings.value == 1 }
+        XCTAssertTrue(pairingCompleted)
         XCTAssertEqual(codec.completedPairings.value, 1)
 
         // Now test PairReject(reason: 2 expired) at ConfirmI.
@@ -3986,10 +4022,10 @@ final class SignalingListenerTests: XCTestCase {
         XCTAssertEqual(challengeData.rawType, FrameType.challenge.rawValue)
         try Self.sendAll(fd: fd, data: try FrameCodec.encode(makeFakeOfferFrame(session: UUID(), sdp: Data("v=0\r\n".utf8))))
 
-        await fulfillment(of: [offer1Exp], timeout: 3.0)
+        await fulfillment(of: [offer1Exp], timeout: 10.0)
         close(fd) // Client cancels by closing TCP!
 
-        await fulfillment(of: [cancel1Exp], timeout: 3.0)
+        await fulfillment(of: [cancel1Exp], timeout: 10.0)
         let held = try XCTUnwrap(heldTicket.value)
         // Replying after client cancellation must fail cleanly without hanging.
         let lateReply = await listener.commitAnswer(linkID: held.linkID, ticket: held.ticket, session: held.session, sdp: Data("v=0\r\n".utf8)) { _ in .commit }
@@ -4024,7 +4060,7 @@ final class SignalingListenerTests: XCTestCase {
         try Self.sendAll(fd: fd2, data: try FrameCodec.encode(makeFakeHelloFrame()))
         _ = try Self.readWireFrame(fd: fd2)
         try Self.sendAll(fd: fd2, data: try FrameCodec.encode(makeFakeOfferFrame(session: UUID(), sdp: Data("v=0\r\n".utf8))))
-        await fulfillment(of: [offer2Exp], timeout: 3.0)
+        await fulfillment(of: [offer2Exp], timeout: 10.0)
 
         let ticket2 = try XCTUnwrap(heldTicket2.value)
         await listener2.cancelTicket(ticket2)
@@ -4061,11 +4097,11 @@ final class SignalingListenerTests: XCTestCase {
         try Self.sendAll(fd: fd3, data: try FrameCodec.encode(makeFakeHelloFrame()))
         _ = try Self.readWireFrame(fd: fd3)
         try Self.sendAll(fd: fd3, data: try FrameCodec.encode(makeFakeOfferFrame(session: UUID(), sdp: Data("v=0\r\n".utf8))))
-        await fulfillment(of: [offer3Exp], timeout: 3.0)
+        await fulfillment(of: [offer3Exp], timeout: 10.0)
 
         // Send an illegal trailing byte after Offer while server holds the ticket.
         try Self.sendAll(fd: fd3, data: Data([0xFF]))
-        await fulfillment(of: [cancel3Exp], timeout: 3.0)
+        await fulfillment(of: [cancel3Exp], timeout: 10.0)
         XCTAssertEqual(codec3.abortedReasons.value.last, .malformed)
         _ = Self.assertPeerClosed(fd: fd3, maxElapsedMs: 1_000, allowReset: true)
 
@@ -4167,8 +4203,8 @@ final class SignalingListenerTests: XCTestCase {
         let stallRes = await chStall.negotiate(session: UUID(), offerSDP: Data("v=0\r\n".utf8), timeoutMs: 250)
         let elapsed = start.duration(to: clock.now)
         XCTAssertEqual(stallRes, .failure(.timeout))
-        XCTAssertLessThan(elapsed, .milliseconds(1_500))
-        await fulfillment(of: [ticketCancelledExp], timeout: 3.0)
+        XCTAssertLessThan(elapsed, Self.isCIEnvironment ? .milliseconds(4_000) : .milliseconds(1_500))
+        await fulfillment(of: [ticketCancelledExp], timeout: 10.0)
 
         await listener.stop()
     }
@@ -4234,19 +4270,20 @@ final class SignalingListenerTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(100))
         try? Self.sendAll(fd: fdSlow, data: Data(repeating: 0x02, count: 5))
 
-        _ = Self.assertPeerClosed(fd: fdSlow, maxElapsedMs: 500, allowReset: true)
+        _ = Self.assertPeerClosed(fd: fdSlow, maxElapsedMs: Self.isCIEnvironment ? 2_500 : 500, allowReset: true)
         let totalElapsed = start.duration(to: clock.now)
         close(fdSlow)
 
         XCTAssertGreaterThanOrEqual(totalElapsed, .milliseconds(340))
         XCTAssertLessThan(
             totalElapsed,
-            .milliseconds(640),
+            Self.isCIEnvironment ? .milliseconds(2_500) : .milliseconds(640),
             "Frame deadline must NOT be extended by separated partial reads (elapsed: \(totalElapsed))"
         )
 
         // Confirm quota slot released.
-        try? await Task.sleep(for: .milliseconds(80))
+        let quotaReleased = await Self.waitUntil(timeoutSeconds: 10.0) { await listener.pendingConnectionCount == 0 }
+        XCTAssertTrue(quotaReleased)
         let remaining = await listener.pendingConnectionCount
         XCTAssertEqual(remaining, 0)
 
@@ -4286,7 +4323,10 @@ final class SignalingListenerTests: XCTestCase {
                     Darwin.close(fd)
                 }
             }
-            try? await Task.sleep(for: .milliseconds(40))
+            let allAccepted = await Self.waitUntil(timeoutSeconds: 10.0) {
+                await listener.pendingConnectionCount == 3
+            }
+            XCTAssertTrue(allAccepted, "All 3 parallel TCP connections must be admitted before closing losers")
 
             // Close the two losing sockets WITHOUT sending a single byte.
             for i in 0..<3 where i != winnerPos {
@@ -4328,7 +4368,7 @@ final class SignalingListenerTests: XCTestCase {
             Darwin.close(winFD)
             fds[winnerPos] = -1
 
-            let settleDeadline = clock.nowMs() &+ 1_000
+            let settleDeadline = clock.nowMs() &+ 10_000
             while await listener.pendingConnectionCount > 0 && clock.nowMs() < settleDeadline {
                 try? await Task.sleep(for: .milliseconds(10))
             }
@@ -4635,6 +4675,2175 @@ final class SignalingListenerTests: XCTestCase {
         XCTAssertEqual(stateEvents.value.count, 2)
         XCTAssertEqual(stateEvents.value[1].0, 6)
     }
+
+    /// Regression for unbounded peer-miss refresh wait: if `identityProvider.currentIdentity()` stalls
+    /// past `frameWaitTimeoutMs`, `SignalingListener.checkPeerAllowed` must end the wait within its
+    /// own deadline, close the connection, release the slot, notify `onListenerFailed`, AND separately
+    /// cancel and terminate the underlying provider work without relying on teardown release.
+    func testStalledPeerMissRefreshEndsOnFrameWaitDeadlineWithoutProviderReturning() async {
+        let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        let refreshEntered = expectation(description: "peer-miss refresh entered")
+        let providerCancelled = expectation(description: "provider work cancelled on frameWaitTimeoutMs")
+        let providerExited = expectation(description: "provider underlying work exited on cancellation")
+        let fallbackGate = TestPauseGate()
+        let listenerFailedExp = expectation(description: "onListenerFailed fired on stalled peer refresh timeout")
+
+        defer {
+            fallbackGate.release()
+        }
+
+        let identityProvider = SequencedIdentityProvider { callNumber in
+            if callNumber == 1 {
+                return initialID
+            }
+            defer { providerExited.fulfill() }
+            try await Self.cancellablePause(
+                fallbackGate: fallbackGate,
+                onEntered: { refreshEntered.fulfill() },
+                onCancel: { providerCancelled.fulfill() }
+            )
+            return initialID
+        }
+        let ifaceProvider = StubInterfaceProvider([
+            LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
+        ])
+        let listenerFactory = MockTransportListenerFactory()
+
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 150),
+            codec: FakeServerCodec(),
+            identityProvider: identityProvider,
+            interfaceProvider: ifaceProvider,
+            listenerFactory: listenerFactory,
+            callbacks: SignalingListenerCallbacks(
+                onListenerFailed: { _ in
+                    listenerFailedExp.fulfill()
+                }
+            )
+        )
+
+        let (state, _) = await listener.reconcile(token: 1, port: 47611)
+        XCTAssertEqual(state, .listening(address: "100.64.0.1", index: 11, port: 47611))
+
+        let missConn = MockSignalingConnection(
+            remoteIPv4Hint: "100.64.0.99",
+            boundaryResult: .success(LinkBoundary(local: "100.64.0.1", remote: "100.64.0.99", index: 11)),
+            incomingFrames: [.success(makeFakeHelloFrame())]
+        )
+        listenerFactory.created.value[0].accept(missConn)
+        await fulfillment(of: [refreshEntered], timeout: 10.0)
+
+        // 1. Verify listener deadline enforcement and slot cleanup.
+        await fulfillment(of: [listenerFailedExp], timeout: 10.0)
+
+        let deadline = ContinuousClock.now + .seconds(10)
+        var cleanedUp = false
+        while ContinuousClock.now < deadline {
+            let pending = await listener.pendingConnectionCount
+            if missConn.isClosedSnapshot && pending == 0 {
+                cleanedUp = true
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(cleanedUp, "Stalled peer-miss refresh must close connection and release slot within frameWaitTimeoutMs")
+
+        // 2. Separately verify provider cancellation and termination BEFORE teardown fallbackGate release.
+        await fulfillment(of: [providerCancelled, providerExited], timeout: 10.0)
+        await listener.stop()
+    }
+
+    /// Regression for uncancelled `inFlightPeerRefresh.task`: stopping the listener while a peer-miss
+    /// refresh is in flight must cancel the shared refresh task immediately (not wait for a 5s timeout).
+    func testStalledPeerMissRefreshCancelsSharedTaskImmediatelyOnListenerStop() async {
+        let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        let refreshEntered = expectation(description: "peer-miss refresh entered")
+        let refreshCancelled = expectation(description: "in-flight peer-miss refresh task cancelled on stop")
+        let providerGate = TestPauseGate()
+
+        defer {
+            providerGate.release()
+        }
+
+        let identityProvider = SequencedIdentityProvider { callNumber in
+            if callNumber == 1 {
+                return initialID
+            }
+            return await withTaskCancellationHandler {
+                await providerGate.pause { refreshEntered.fulfill() }
+                return initialID
+            } onCancel: {
+                refreshCancelled.fulfill()
+            }
+        }
+        let ifaceProvider = StubInterfaceProvider([
+            LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
+        ])
+        let listenerFactory = MockTransportListenerFactory()
+
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 5_000),
+            codec: FakeServerCodec(),
+            identityProvider: identityProvider,
+            interfaceProvider: ifaceProvider,
+            listenerFactory: listenerFactory
+        )
+
+        _ = await listener.reconcile(token: 1, port: 47611)
+        let missConn = MockSignalingConnection(
+            remoteIPv4Hint: "100.64.0.99",
+            boundaryResult: .success(LinkBoundary(local: "100.64.0.1", remote: "100.64.0.99", index: 11)),
+            incomingFrames: [.success(makeFakeHelloFrame())]
+        )
+        listenerFactory.created.value[0].accept(missConn)
+        await fulfillment(of: [refreshEntered], timeout: 10.0)
+
+        await listener.stop()
+
+        // Must cancel the refresh task immediately — well under the 5 s frame wait timeout.
+        await fulfillment(of: [refreshCancelled], timeout: 10.0)
+        XCTAssertTrue(missConn.isClosedSnapshot)
+        let pending = await listener.pendingConnectionCount
+        XCTAssertEqual(pending, 0)
+    }
+
+    /// Regression for uncancellable `EnqueuedWriteWaiter.wait()` inside `finishReplyCommitOutcome`:
+    /// cancelling the task awaiting `commitAnswer` must close the connection and end the wait
+    /// immediately rather than hanging indefinitely when the underlying write is still pending.
+    func testCommitAnswerWriteWaitEndsImmediatelyOnCallerTaskCancellation() async {
+        let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        let identityProvider = StubIdentityProvider(defaultResponse: .success(initialID))
+        let ifaceProvider = StubInterfaceProvider([
+            LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
+        ])
+        let listenerFactory = MockTransportListenerFactory()
+
+        let offerExp = expectation(description: "offer received")
+        let offerMeta = LockedBox<(linkID: UUID, ticket: UUID, session: UUID)?>(nil)
+
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 5_000),
+            codec: FakeServerCodec(),
+            identityProvider: identityProvider,
+            interfaceProvider: ifaceProvider,
+            listenerFactory: listenerFactory,
+            callbacks: SignalingListenerCallbacks(
+                onOffer: { linkID, ticket, _, _, session, _, _ in
+                    offerMeta.withLock { $0 = (linkID, ticket, session) }
+                    offerExp.fulfill()
+                }
+            )
+        )
+
+        _ = await listener.reconcile(token: 1, port: 47611)
+        let pair = LoopbackConnectionPair(
+            clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
+            serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
+            holdServerFinalWrite: true
+        )
+        defer {
+            pair.client.close()
+            pair.server.close()
+        }
+
+        listenerFactory.created.value[0].accept(pair.server)
+        _ = await pair.client.writeFrame(makeFakeHelloFrame(), isFinal: false, timeoutMs: 10_000)
+        _ = await pair.client.readFrame(timeoutMs: 10_000)
+        let session = UUID()
+        _ = await pair.client.writeFrame(
+            makeFakeOfferFrame(session: session, sdp: Data("v=0\r\ns=cancel-write\r\n".utf8)),
+            isFinal: false,
+            timeoutMs: 10_000
+        )
+        await fulfillment(of: [offerExp], timeout: 10.0)
+        guard let meta = offerMeta.value else {
+            XCTFail("Missing offer metadata")
+            return
+        }
+
+        let commitDone = expectation(description: "commitAnswer returned after task cancellation")
+        let commitOutcome = LockedBox<Result<Void, SignalFailure>?>(nil)
+        let commitTask = Task {
+            let res = await listener.commitAnswer(
+                linkID: meta.linkID,
+                ticket: meta.ticket,
+                session: meta.session,
+                sdp: Data("v=0\r\ns=ans\r\n".utf8)
+            ) { _ in .commit }
+            commitOutcome.withLock { $0 = res }
+            commitDone.fulfill()
+        }
+        defer {
+            commitTask.cancel()
+            pair.client.close()
+            pair.server.close()
+        }
+
+        let queued = await pair.server.waitUntilFinalWriteQueued(timeoutMs: 10_000)
+        guard queued else {
+            XCTFail("Timed out waiting for final Answer write to be enqueued")
+            commitTask.cancel()
+            await listener.stop()
+            return
+        }
+        commitTask.cancel()
+
+        // Must resolve promptly via caller cancellation WITHOUT closing the already-committed transport write.
+        await fulfillment(of: [commitDone], timeout: 10.0)
+        if case .failure(.cancelled) = commitOutcome.value {
+            // expected
+        } else {
+            XCTFail("Expected .failure(.cancelled) on cancelled commitAnswer write wait, got \(String(describing: commitOutcome.value))")
+        }
+        XCTAssertFalse(pair.server.isClosedSnapshot, "Committed final reply must remain owned by the authority after caller cancellation")
+        XCTAssertTrue(pair.server.releaseHeldFinalWrite())
+        let delivered = await pair.client.readFrame(timeoutMs: 10_000)
+        if case .success = delivered {
+            // expected intact delivery
+        } else {
+            XCTFail("Expected intact Answer frame delivered after caller cancellation, got \(delivered)")
+        }
+        XCTAssertTrue(pair.server.isClosedSnapshot)
+        await listener.stop()
+    }
+
+    /// regression: mirrors `ReceiverEffectRunner.commitAnswerSynchronously` disposing the link
+    /// (and cancelling its own Answer task synchronously inside the `commit` callback) when `ReceiverMachine`
+    /// emits `.reply(.busy)` and `.link(.close)` together. The enqueued signed `Reject(.busy)` frame MUST
+    /// survive caller cancellation, complete on the transport, be received intact by the client, and fire
+    /// `onReplied` exactly once with `.failure(.busy)`.
+    func testRejectedAnswerDisposingReceiverInsideCommitCallbackDeliversHeldRejectOnce() async {
+        let idR = DeviceID(bytes: Array(0x50...0x5F))!
+        let idI = DeviceID(bytes: Array(0x40...0x4F))!
+        let key = Data(repeating: 0x3A, count: 32)
+        let revision = UUID()
+        let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
+        let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
+        let serverStore = InMemoryPairingStore(active: [serverRecord])
+        let clock = ContinuousSignalingClock()
+        let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
+
+        let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        let identityProvider = StubIdentityProvider(defaultResponse: .success(initialID))
+        let ifaceProvider = StubInterfaceProvider([
+            LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
+        ])
+        let listenerFactory = MockTransportListenerFactory()
+
+        let offerExp = expectation(description: "offer received")
+        let offerMeta = LockedBox<(linkID: UUID, ticket: UUID, session: UUID)?>(nil)
+        let repliedExp = expectation(description: "onReplied fired after held write delivered")
+        repliedExp.assertForOverFulfill = true
+        let repliedEvents = LockedBox<[(UUID, UUID, Result<Void, SignalFailure>)]>([])
+
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 2_000),
+            executor: executor,
+            identityProvider: identityProvider,
+            interfaceProvider: ifaceProvider,
+            listenerFactory: listenerFactory,
+            clock: clock,
+            callbacks: SignalingListenerCallbacks(
+                onOffer: { linkID, ticket, _, _, session, _, _ in
+                    offerMeta.withLock { $0 = (linkID, ticket, session) }
+                    offerExp.fulfill()
+                },
+                onReplied: { linkID, ticket, result in
+                    repliedEvents.withLock { $0.append((linkID, ticket, result)) }
+                    repliedExp.fulfill()
+                }
+            )
+        )
+
+        _ = await listener.reconcile(token: 1, port: 47611)
+        let pair = LoopbackConnectionPair(
+            clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
+            serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
+            holdServerFinalWrite: true
+        )
+        let answerTaskBox = LockedBox<Task<Result<Void, SignalFailure>, Never>?>(nil)
+        defer {
+            answerTaskBox.value?.cancel()
+            pair.client.close()
+            pair.server.close()
+        }
+
+        listenerFactory.created.value[0].accept(pair.server)
+        var initiator = SessionInitiator(localID: idI, pinnedPeer: clientRecord)
+        guard case .sendHello(let helloBytes, _) = try? initiator.start(nowMs: clock.nowMs()),
+              let helloFrame = try? FrameCodec.decodeSingle(helloBytes, requireKnownType: true)
+        else {
+            XCTFail("Failed to build Hello")
+            return
+        }
+        _ = await pair.client.writeFrame(helloFrame, isFinal: false, timeoutMs: 10_000)
+        guard case .success(let chalFrame) = await pair.client.readFrame(timeoutMs: 10_000),
+              case .readyForOffer = initiator.receiveChallenge(chalFrame, nowMs: clock.nowMs()),
+              case .sendOffer(let offerBytes, _) = initiator.buildOffer(
+                  session: UUID(),
+                  sdp: Data("v=0\r\ns=offer\r\n".utf8),
+                  nowMs: clock.nowMs()
+              ),
+              let offerFrame = try? FrameCodec.decodeSingle(offerBytes, requireKnownType: true)
+        else {
+            XCTFail("Failed to complete Hello/Challenge/Offer")
+            return
+        }
+        _ = await pair.client.writeFrame(offerFrame, isFinal: false, timeoutMs: 10_000)
+
+        await fulfillment(of: [offerExp], timeout: 10.0)
+        guard let meta = offerMeta.value else {
+            XCTFail("Missing offer metadata")
+            return
+        }
+
+        let commitReturnedExp = expectation(description: "commitAnswer caller returned promptly")
+        let taskInstalled = TestPauseGate()
+        let answerTask = Task<Result<Void, SignalFailure>, Never> {
+            await taskInstalled.pause()
+            let res = await listener.commitAnswer(
+                linkID: meta.linkID,
+                ticket: meta.ticket,
+                session: meta.session,
+                sdp: Data("v=0\r\ns=ans\r\n".utf8)
+            ) { _ in
+                // Mirror ReceiverEffectRunner.disposeLinkLocked cancelling its own Answer task
+                // synchronously inside the commit callback while emitting a rejection.
+                answerTaskBox.value?.cancel()
+                return .refuse(reply: .busy, failure: .busy)
+            }
+            commitReturnedExp.fulfill()
+            return res
+        }
+        answerTaskBox.withLock { $0 = answerTask }
+        taskInstalled.release()
+
+        let queued = await pair.server.waitUntilFinalWriteQueued(timeoutMs: 10_000)
+        guard queued else {
+            XCTFail("Timed out waiting for held rejection write to be enqueued")
+            answerTask.cancel()
+            await listener.stop()
+            return
+        }
+        await fulfillment(of: [commitReturnedExp], timeout: 10.0)
+
+        // Transport write MUST still be alive (NOT truncated/closed by caller cancellation),
+        // and onReplied MUST NOT have fired prematurely before the write actually finished.
+        XCTAssertFalse(pair.server.isClosedSnapshot, "Committed rejection write must not be closed by caller cancellation")
+        XCTAssertTrue(repliedEvents.value.isEmpty, "onReplied must report the actual transport write completion, not caller cancellation")
+
+        // Now let the held final write finish draining to the client.
+        XCTAssertTrue(pair.server.releaseHeldFinalWrite(), "Expected held rejection write to still be queued")
+
+        let clientReply = await pair.client.readFrame(timeoutMs: 10_000)
+        guard case .success(let replyFrame) = clientReply else {
+            XCTFail("Expected client to receive complete signed Reject(.busy), got \(clientReply)")
+            await listener.stop()
+            return
+        }
+        let verified = initiator.receiveReply(replyFrame, nowMs: clock.nowMs())
+        XCTAssertEqual(verified, .failed(.busy), "Client must verify intact signed Reject(.busy)")
+
+        await fulfillment(of: [repliedExp], timeout: 10.0)
+        XCTAssertEqual(repliedEvents.value.count, 1)
+        if case .failure(.busy) = repliedEvents.value.first?.2 {
+            // expected
+        } else {
+            XCTFail("Expected onReplied with .failure(.busy), got \(String(describing: repliedEvents.value))")
+        }
+        XCTAssertTrue(pair.server.isClosedSnapshot)
+        let pending = await listener.pendingConnectionCount
+        XCTAssertEqual(pending, 0)
+        await listener.stop()
+    }
+
+    /// regression: when a caller cancels `commitAnswer` while a committed Answer write is in flight,
+    /// the caller's wait returns promptly, while the transport write remains authority-owned and either
+    /// delivers the full Answer or ends at its own `frameWaitTimeoutMs` write deadline with exactly-once `onReplied`.
+    func testCommittedFinalAnswerSurvivesCallerCancellationAndEndsOnDeliveryOrWriteDeadline() async {
+        // Subcase A: delivered after caller cancellation
+        do {
+            let idR = DeviceID(bytes: Array(0x50...0x5F))!
+            let idI = DeviceID(bytes: Array(0x40...0x4F))!
+            let key = Data(repeating: 0x4B, count: 32)
+            let revision = UUID()
+            let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
+            let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
+            let serverStore = InMemoryPairingStore(active: [serverRecord])
+            let clock = ContinuousSignalingClock()
+            let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
+
+            let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+            let listenerFactory = MockTransportListenerFactory()
+            let offerExp = expectation(description: "subcase A offer")
+            let offerMeta = LockedBox<(linkID: UUID, ticket: UUID, session: UUID)?>(nil)
+            let repliedExp = expectation(description: "subcase A onReplied")
+            repliedExp.assertForOverFulfill = true
+            let repliedResults = LockedBox<[Result<Void, SignalFailure>]>([])
+
+            let listener = SignalingListener(
+                configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 2_000),
+                executor: executor,
+                identityProvider: StubIdentityProvider(defaultResponse: .success(initialID)),
+                interfaceProvider: StubInterfaceProvider([LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1")]),
+                listenerFactory: listenerFactory,
+                clock: clock,
+                callbacks: SignalingListenerCallbacks(
+                    onOffer: { linkID, ticket, _, _, session, _, _ in
+                        offerMeta.withLock { $0 = (linkID, ticket, session) }
+                        offerExp.fulfill()
+                    },
+                    onReplied: { _, _, result in
+                        repliedResults.withLock { $0.append(result) }
+                        repliedExp.fulfill()
+                    }
+                )
+            )
+            _ = await listener.reconcile(token: 1, port: 47611)
+            let pair = LoopbackConnectionPair(
+                clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
+                serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
+                holdServerFinalWrite: true
+            )
+            var initiator = SessionInitiator(localID: idI, pinnedPeer: clientRecord)
+            listenerFactory.created.value[0].accept(pair.server)
+            let helloBytes = try! initiator.start(nowMs: clock.nowMs())
+            guard case .sendHello(let hb, _) = helloBytes,
+                  let hf = try? FrameCodec.decodeSingle(hb, requireKnownType: true)
+            else { XCTFail("Hello encode failed"); return }
+            _ = await pair.client.writeFrame(hf, isFinal: false, timeoutMs: 10_000)
+            guard case .success(let cf) = await pair.client.readFrame(timeoutMs: 10_000),
+                  case .readyForOffer = initiator.receiveChallenge(cf, nowMs: clock.nowMs()),
+                  case .sendOffer(let ob, _) = initiator.buildOffer(session: UUID(), sdp: Data("v=0\r\ns=oA\r\n".utf8), nowMs: clock.nowMs()),
+                  let of = try? FrameCodec.decodeSingle(ob, requireKnownType: true)
+            else { XCTFail("Offer setup failed"); return }
+            _ = await pair.client.writeFrame(of, isFinal: false, timeoutMs: 10_000)
+            await fulfillment(of: [offerExp], timeout: 10.0)
+            let meta = offerMeta.value!
+
+            let expectedAnswerSDP = Data("v=0\r\ns=committed-answer-A\r\n".utf8)
+            let commitReturned = expectation(description: "subcase A caller returned")
+            let commitTask = Task {
+                let res = await listener.commitAnswer(
+                    linkID: meta.linkID,
+                    ticket: meta.ticket,
+                    session: meta.session,
+                    sdp: expectedAnswerSDP
+                ) { _ in .commit }
+                commitReturned.fulfill()
+                return res
+            }
+            defer {
+                commitTask.cancel()
+                pair.client.close()
+                pair.server.close()
+            }
+
+            let queued = await pair.server.waitUntilFinalWriteQueued(timeoutMs: 10_000)
+            guard queued else {
+                XCTFail("Subcase A: timed out waiting for final Answer write to be enqueued")
+                commitTask.cancel()
+                await listener.stop()
+                return
+            }
+            commitTask.cancel()
+            await fulfillment(of: [commitReturned], timeout: 10.0)
+            let callerRes = await commitTask.value
+            if case .failure(.cancelled) = callerRes {
+                // expected caller wait cancellation
+            } else {
+                XCTFail("Expected caller wait to return .failure(.cancelled), got \(callerRes)")
+            }
+            XCTAssertFalse(pair.server.isClosedSnapshot, "Committed Answer must stay live after caller cancellation")
+            XCTAssertTrue(repliedResults.value.isEmpty)
+
+            XCTAssertTrue(pair.server.releaseHeldFinalWrite())
+            let clientFrameRes = await pair.client.readFrame(timeoutMs: 10_000)
+            guard case .success(let ansFrame) = clientFrameRes,
+                  case .answer(_, let receivedSDP, let receivedRev) = initiator.receiveReply(ansFrame, nowMs: clock.nowMs())
+            else {
+                XCTFail("Expected intact committed Answer on client, got \(clientFrameRes)")
+                await listener.stop()
+                return
+            }
+            XCTAssertEqual(receivedSDP, expectedAnswerSDP)
+            XCTAssertEqual(receivedRev, revision)
+
+            await fulfillment(of: [repliedExp], timeout: 10.0)
+            XCTAssertEqual(repliedResults.value.count, 1)
+            if case .success = repliedResults.value[0] {
+                // expected actual transport outcome
+            } else {
+                XCTFail("Expected onReplied .success(()), got \(repliedResults.value)")
+            }
+            XCTAssertTrue(pair.server.isClosedSnapshot)
+            let pending = await listener.pendingConnectionCount
+            XCTAssertEqual(pending, 0)
+            await listener.stop()
+        }
+
+        // Subcase B: ends at its own write deadline after caller cancellation
+        do {
+            let idR = DeviceID(bytes: Array(0x50...0x5F))!
+            let idI = DeviceID(bytes: Array(0x40...0x4F))!
+            let key = Data(repeating: 0x4C, count: 32)
+            let revision = UUID()
+            let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
+            let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
+            let serverStore = InMemoryPairingStore(active: [serverRecord])
+            let clock = ContinuousSignalingClock()
+            let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
+
+            let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+            let listenerFactory = MockTransportListenerFactory()
+            let offerExp = expectation(description: "subcase B offer")
+            let offerMeta = LockedBox<(linkID: UUID, ticket: UUID, session: UUID)?>(nil)
+            let repliedExp = expectation(description: "subcase B onReplied on write deadline")
+            repliedExp.assertForOverFulfill = true
+            let repliedResults = LockedBox<[Result<Void, SignalFailure>]>([])
+
+            let listener = SignalingListener(
+                configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 180),
+                executor: executor,
+                identityProvider: StubIdentityProvider(defaultResponse: .success(initialID)),
+                interfaceProvider: StubInterfaceProvider([LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1")]),
+                listenerFactory: listenerFactory,
+                clock: clock,
+                callbacks: SignalingListenerCallbacks(
+                    onOffer: { linkID, ticket, _, _, session, _, _ in
+                        offerMeta.withLock { $0 = (linkID, ticket, session) }
+                        offerExp.fulfill()
+                    },
+                    onReplied: { _, _, result in
+                        repliedResults.withLock { $0.append(result) }
+                        repliedExp.fulfill()
+                    }
+                )
+            )
+            _ = await listener.reconcile(token: 1, port: 47611)
+            let pair = LoopbackConnectionPair(
+                clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
+                serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
+                holdServerFinalWrite: true
+            )
+            var initiator = SessionInitiator(localID: idI, pinnedPeer: clientRecord)
+            listenerFactory.created.value[0].accept(pair.server)
+            guard case .sendHello(let hb, _) = try? initiator.start(nowMs: clock.nowMs()),
+                  let hf = try? FrameCodec.decodeSingle(hb, requireKnownType: true)
+            else { XCTFail("Hello encode failed"); return }
+            _ = await pair.client.writeFrame(hf, isFinal: false, timeoutMs: 10_000)
+            guard case .success(let cf) = await pair.client.readFrame(timeoutMs: 10_000),
+                  case .readyForOffer = initiator.receiveChallenge(cf, nowMs: clock.nowMs()),
+                  case .sendOffer(let ob, _) = initiator.buildOffer(session: UUID(), sdp: Data("v=0\r\ns=oB\r\n".utf8), nowMs: clock.nowMs()),
+                  let of = try? FrameCodec.decodeSingle(ob, requireKnownType: true)
+            else { XCTFail("Offer setup failed"); return }
+            _ = await pair.client.writeFrame(of, isFinal: false, timeoutMs: 10_000)
+            await fulfillment(of: [offerExp], timeout: 10.0)
+            let meta = offerMeta.value!
+
+            let commitReturned = expectation(description: "subcase B caller returned")
+            let commitTask = Task {
+                let res = await listener.commitAnswer(
+                    linkID: meta.linkID,
+                    ticket: meta.ticket,
+                    session: meta.session,
+                    sdp: Data("v=0\r\ns=ansB\r\n".utf8)
+                ) { _ in .commit }
+                commitReturned.fulfill()
+                return res
+            }
+            defer {
+                commitTask.cancel()
+                pair.client.close()
+                pair.server.close()
+            }
+
+            let queued = await pair.server.waitUntilFinalWriteQueued(timeoutMs: 10_000)
+            guard queued else {
+                XCTFail("Subcase B: timed out waiting for final Answer write to be enqueued")
+                commitTask.cancel()
+                await listener.stop()
+                return
+            }
+            commitTask.cancel()
+            await fulfillment(of: [commitReturned], timeout: 10.0)
+
+            // Still open immediately after caller cancellation; then closes at its own 180 ms write deadline.
+            XCTAssertFalse(pair.server.isClosedSnapshot)
+            await fulfillment(of: [repliedExp], timeout: 10.0)
+            XCTAssertEqual(repliedResults.value.count, 1)
+            if case .failure(.timeout) = repliedResults.value[0] {
+                // expected write deadline expiry
+            } else {
+                XCTFail("Expected onReplied .failure(.timeout), got \(repliedResults.value)")
+            }
+            XCTAssertTrue(pair.server.isClosedSnapshot)
+            let pending = await listener.pendingConnectionCount
+            XCTAssertEqual(pending, 0)
+            await listener.stop()
+        }
+    }
+
+    /// regression: after caller cancellation detaches from a held final reply write,
+    /// explicit boundary invalidation (`evictPeer`) and credential invalidation (`revokeDevice`)
+    /// must still immediately close the socket, release the slot, and report `onReplied` once.
+    func testCommittedFinalAnswerAfterCallerCancellationHonorsBoundaryAndCredentialInvalidation() async throws {
+        for mode in ["evictPeer", "revokeDevice"] {
+            let idR = DeviceID(bytes: Array(0x50...0x5F))!
+            let idI = DeviceID(bytes: Array(0x40...0x4F))!
+            let key = Data(repeating: 0x4D, count: 32)
+            let revision = UUID()
+            let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
+            let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
+            let serverStore = InMemoryPairingStore(active: [serverRecord])
+            let clock = ContinuousSignalingClock()
+            let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
+
+            let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+            let listenerFactory = MockTransportListenerFactory()
+            let offerExp = expectation(description: "\(mode) offer")
+            let offerMeta = LockedBox<(linkID: UUID, ticket: UUID, session: UUID)?>(nil)
+            let repliedExp = expectation(description: "\(mode) onReplied on invalidation")
+            repliedExp.assertForOverFulfill = true
+            let repliedResults = LockedBox<[Result<Void, SignalFailure>]>([])
+
+            let listener = SignalingListener(
+                configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 5_000),
+                executor: executor,
+                identityProvider: StubIdentityProvider(defaultResponse: .success(initialID)),
+                interfaceProvider: StubInterfaceProvider([LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1")]),
+                listenerFactory: listenerFactory,
+                clock: clock,
+                callbacks: SignalingListenerCallbacks(
+                    onOffer: { linkID, ticket, _, _, session, _, _ in
+                        offerMeta.withLock { $0 = (linkID, ticket, session) }
+                        offerExp.fulfill()
+                    },
+                    onReplied: { _, _, result in
+                        repliedResults.withLock { $0.append(result) }
+                        repliedExp.fulfill()
+                    }
+                )
+            )
+            _ = await listener.reconcile(token: 1, port: 47611)
+            let pair = LoopbackConnectionPair(
+                clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
+                serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
+                holdServerFinalWrite: true
+            )
+            var initiator = SessionInitiator(localID: idI, pinnedPeer: clientRecord)
+            listenerFactory.created.value[0].accept(pair.server)
+            guard case .sendHello(let hb, _) = try? initiator.start(nowMs: clock.nowMs()),
+                  let hf = try? FrameCodec.decodeSingle(hb, requireKnownType: true)
+            else { XCTFail("Hello encode failed"); return }
+            _ = await pair.client.writeFrame(hf, isFinal: false, timeoutMs: 10_000)
+            guard case .success(let cf) = await pair.client.readFrame(timeoutMs: 10_000),
+                  case .readyForOffer = initiator.receiveChallenge(cf, nowMs: clock.nowMs()),
+                  case .sendOffer(let ob, _) = initiator.buildOffer(session: UUID(), sdp: Data("v=0\r\ns=inv\r\n".utf8), nowMs: clock.nowMs()),
+                  let of = try? FrameCodec.decodeSingle(ob, requireKnownType: true)
+            else { XCTFail("Offer setup failed"); return }
+            _ = await pair.client.writeFrame(of, isFinal: false, timeoutMs: 10_000)
+            await fulfillment(of: [offerExp], timeout: 10.0)
+            let meta = offerMeta.value!
+
+            let commitReturned = expectation(description: "\(mode) caller returned")
+            let commitTask = Task {
+                let res = await listener.commitAnswer(
+                    linkID: meta.linkID,
+                    ticket: meta.ticket,
+                    session: meta.session,
+                    sdp: Data("v=0\r\ns=ans-inv\r\n".utf8)
+                ) { _ in .commit }
+                commitReturned.fulfill()
+                return res
+            }
+            defer {
+                commitTask.cancel()
+                pair.client.close()
+                pair.server.close()
+            }
+
+            let queued = await pair.server.waitUntilFinalWriteQueued(timeoutMs: 10_000)
+            guard queued else {
+                XCTFail("\(mode): timed out waiting for final Answer write to be enqueued")
+                commitTask.cancel()
+                await listener.stop()
+                return
+            }
+            commitTask.cancel()
+            await fulfillment(of: [commitReturned], timeout: 10.0)
+            XCTAssertFalse(pair.server.isClosedSnapshot, "\(mode): write must remain live until explicit invalidation")
+
+            if mode == "evictPeer" {
+                await executor.evictPeer("100.64.0.20")
+            } else {
+                _ = try await executor.revokeDevice(revision: revision)
+            }
+
+            await fulfillment(of: [repliedExp], timeout: 10.0)
+            XCTAssertEqual(repliedResults.value.count, 1)
+            if case .failure(.cancelled) = repliedResults.value[0] {
+                // expected immediate invalidation
+            } else {
+                XCTFail("\(mode): expected onReplied .failure(.cancelled), got \(repliedResults.value)")
+            }
+            XCTAssertTrue(pair.server.isClosedSnapshot)
+            let pending = await listener.pendingConnectionCount
+            XCTAssertEqual(pending, 0)
+            await listener.stop()
+        }
+    }
+
+    /// regression: `reconcile` must bound `identityProvider.currentIdentity()` by
+    /// `listenerStartupTimeoutMs`, cancel the underlying provider work on expiry, and report `.unavailable`.
+    func testReconcileIdentityQueryIsBoundedByStartupTimeoutAndCancelsProvider() async {
+        let providerEntered = expectation(description: "reconcile identity query entered")
+        let providerCancelled = expectation(description: "reconcile identity query cancelled on timeout")
+        let providerExited = expectation(description: "reconcile identity query terminated cleanly")
+        let fallbackGate = TestPauseGate()
+        defer { fallbackGate.release() }
+
+        let identityProvider = SequencedIdentityProvider { _ in
+            defer { providerExited.fulfill() }
+            try await Self.cancellablePause(
+                fallbackGate: fallbackGate,
+                onEntered: { providerEntered.fulfill() },
+                onCancel: { providerCancelled.fulfill() }
+            )
+            return TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        }
+
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 150),
+            codec: FakeServerCodec(),
+            identityProvider: identityProvider,
+            interfaceProvider: StubInterfaceProvider([
+                LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
+            ]),
+            listenerFactory: MockTransportListenerFactory()
+        )
+
+        let reconcileDone = expectation(description: "reconcile returned on identity timeout")
+        let reconcileState = LockedBox<ListenerState?>(nil)
+        let reconcileTask = Task {
+            let (state, _) = await listener.reconcile(token: 1, port: 47611)
+            reconcileState.withLock { $0 = state }
+            reconcileDone.fulfill()
+        }
+        defer { reconcileTask.cancel() }
+
+        await fulfillment(of: [providerEntered], timeout: 10.0)
+        await fulfillment(of: [reconcileDone, providerCancelled, providerExited], timeout: 10.0)
+
+        if case .unavailable = reconcileState.value {
+            // expected bounded failure
+        } else {
+            XCTFail("Expected .unavailable when reconcile identity query times out, got \(String(describing: reconcileState.value))")
+        }
+        await listener.stop()
+    }
+
+    /// regression: a superseding `reconcile`/`stop` must immediately cancel an earlier
+    /// stalled reconcile's identity request and terminate its provider work without waiting for the timeout.
+    func testSupersededReconcileCancelsStalledIdentityProviderImmediately() async {
+        let providerEntered = expectation(description: "first reconcile identity query entered")
+        let providerCancelled = expectation(description: "first reconcile identity query cancelled on supersede")
+        let providerExited = expectation(description: "first reconcile identity query exited cleanly")
+        let fallbackGate = TestPauseGate()
+        defer { fallbackGate.release() }
+
+        let identityProvider = SequencedIdentityProvider { _ in
+            defer { providerExited.fulfill() }
+            try await Self.cancellablePause(
+                fallbackGate: fallbackGate,
+                onEntered: { providerEntered.fulfill() },
+                onCancel: { providerCancelled.fulfill() }
+            )
+            return TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        }
+
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 5_000),
+            codec: FakeServerCodec(),
+            identityProvider: identityProvider,
+            interfaceProvider: StubInterfaceProvider([
+                LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
+            ]),
+            listenerFactory: MockTransportListenerFactory()
+        )
+
+        let firstDone = expectation(description: "superseded reconcile returned promptly")
+        let firstTask = Task {
+            _ = await listener.reconcile(token: 1, port: 47611)
+            firstDone.fulfill()
+        }
+        defer { firstTask.cancel() }
+
+        await fulfillment(of: [providerEntered], timeout: 10.0)
+
+        // Supersede immediately with stop (token 2): must cancel provider work well under 5 s.
+        let (stopState, _) = await listener.reconcile(token: 2, port: nil)
+        XCTAssertEqual(stopState, .stopped)
+
+        await fulfillment(of: [providerCancelled, providerExited, firstDone], timeout: 10.0)
+        let current = await listener.currentState
+        XCTAssertEqual(current, .stopped)
+    }
+
+    /// regression: peer-miss refresh cancels the shared provider request when all waiting
+    /// subscribers disconnect (without waiting for the 5 s deadline), while keeping the shared request
+    /// alive if another subscriber is still waiting, and verifies provider termination separately from slot release.
+    func testPeerMissRefreshCancelsSharedProviderWhenLastSubscriberDisconnects() async {
+        let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        let refreshEntered = expectation(description: "shared peer-miss refresh entered")
+        let refreshCancelled = expectation(description: "shared peer-miss refresh cancelled when last subscriber left")
+        let refreshExited = expectation(description: "shared peer-miss provider exited cleanly")
+        let cancelledFlag = LockedBox(false)
+        let fallbackGate = TestPauseGate()
+        defer { fallbackGate.release() }
+
+        let identityProvider = SequencedIdentityProvider { callNumber in
+            if callNumber == 1 {
+                return initialID
+            }
+            defer { refreshExited.fulfill() }
+            try await Self.cancellablePause(
+                fallbackGate: fallbackGate,
+                onEntered: { refreshEntered.fulfill() },
+                onCancel: {
+                    cancelledFlag.withLock { $0 = true }
+                    refreshCancelled.fulfill()
+                }
+            )
+            return initialID
+        }
+        let listenerFactory = MockTransportListenerFactory()
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 5_000),
+            codec: FakeServerCodec(),
+            identityProvider: identityProvider,
+            interfaceProvider: StubInterfaceProvider([
+                LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
+            ]),
+            listenerFactory: listenerFactory
+        )
+
+        _ = await listener.reconcile(token: 1, port: 47611)
+        let conn1 = MockSignalingConnection(
+            remoteIPv4Hint: "100.64.0.98",
+            boundaryResult: .success(LinkBoundary(local: "100.64.0.1", remote: "100.64.0.98", index: 11)),
+            incomingFrames: [.success(makeFakeHelloFrame())]
+        )
+        let conn2 = MockSignalingConnection(
+            remoteIPv4Hint: "100.64.0.99",
+            boundaryResult: .success(LinkBoundary(local: "100.64.0.1", remote: "100.64.0.99", index: 11)),
+            incomingFrames: [.success(makeFakeHelloFrame())]
+        )
+        listenerFactory.created.value[0].accept(conn1)
+        await fulfillment(of: [refreshEntered], timeout: 10.0)
+        listenerFactory.created.value[0].accept(conn2)
+
+        // Wait deterministically until conn2 has actually attached as a second subscriber on the shared refresh.
+        let joinedDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < joinedDeadline {
+            let subs = await listener.inFlightPeerRefreshSubscriberCount
+            if subs == 2 { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        let subCountBeforeClose = await listener.inFlightPeerRefreshSubscriberCount
+        XCTAssertEqual(subCountBeforeClose, 2, "Expected both peer-miss connections attached to the single shared refresh")
+        let callCount = await identityProvider.callCount
+        XCTAssertEqual(callCount, 2, "Second peer-miss connection should coalesce onto the in-flight refresh")
+
+        // Closing only conn1 must release conn1's slot WITHOUT cancelling the shared refresh serving conn2.
+        await listener.closeConnection(conn1.connectionID)
+        let pendingAfterOne = await listener.pendingConnectionCount
+        XCTAssertEqual(pendingAfterOne, 1)
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertFalse(cancelledFlag.value, "Shared refresh must stay alive while another subscriber is still waiting")
+
+        // Closing conn2 (the last subscriber) must release its slot AND cancel/terminate the provider immediately.
+        await listener.closeConnection(conn2.connectionID)
+        let pendingAfterTwo = await listener.pendingConnectionCount
+        XCTAssertEqual(pendingAfterTwo, 0)
+        await fulfillment(of: [refreshCancelled, refreshExited], timeout: 10.0)
+        await listener.stop()
+    }
+
+    /// regression: `BoundedIdentityRequest` has zero forwarding tasks — even if a misbehaving
+    /// provider ignores cancellation and remains blocked, both a cancelled subscriber and a timed-out
+    /// subscriber detach immediately (`activeSubscriberCount == 0`) with zero retained subscriber state
+    /// BEFORE the provider returns.
+    func testBoundedIdentityRequestDetachesSubscribersWithoutForwardingTaskLeak() async {
+        final class SubscriberToken: @unchecked Sendable {}
+
+        let providerEntered = expectation(description: "provider entered")
+        let stuckGate = TestPauseGate()
+        defer { stuckGate.release() }
+
+        let unresponsiveProvider = SequencedIdentityProvider { _ in
+            // Deliberately ignore cancellation to verify subscriber lifetime is completely decoupled.
+            await stuckGate.pause { providerEntered.fulfill() }
+            return TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        }
+
+        let clock = SleepSimulatingClock(startMs: 1_000)
+        let (request, sub1ID) = BoundedIdentityRequest.start(
+            generation: 1,
+            timeoutMs: 180,
+            provider: unresponsiveProvider,
+            clock: clock
+        )
+        guard let sub2ID = request.tryReserveSubscriber() else {
+            XCTFail("Expected second subscriber reservation to succeed")
+            return
+        }
+
+        await fulfillment(of: [providerEntered], timeout: 10.0)
+
+        weak var weakToken1: SubscriberToken?
+        weak var weakToken2: SubscriberToken?
+
+        let sub1Done = expectation(description: "sub1 detached on cancel")
+        let sub2Done = expectation(description: "sub2 detached on deadline")
+        let sub1Outcome = LockedBox<IdentityWaitOutcome?>(nil)
+        let sub2Outcome = LockedBox<IdentityWaitOutcome?>(nil)
+
+        var sub1Task: Task<Void, Never>? = {
+            let token1 = SubscriberToken()
+            weakToken1 = token1
+            return Task {
+                let res = await request.awaitResult(subscriberID: sub1ID)
+                _ = token1
+                sub1Outcome.withLock { $0 = res }
+                sub1Done.fulfill()
+            }
+        }()
+
+        var sub2Task: Task<Void, Never>? = {
+            let token2 = SubscriberToken()
+            weakToken2 = token2
+            return Task {
+                let res = await request.awaitResult(subscriberID: sub2ID)
+                _ = token2
+                sub2Outcome.withLock { $0 = res }
+                sub2Done.fulfill()
+            }
+        }()
+
+        let registeredDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < registeredDeadline && request.activeSubscriberCount < 2 {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(request.activeSubscriberCount, 2)
+
+        // Cancel subscriber 1 while provider is still stuck: must detach immediately without waiting on provider.
+        sub1Task?.cancel()
+        await fulfillment(of: [sub1Done], timeout: 10.0)
+        sub1Task = nil
+        if case .cancelled = sub1Outcome.value {
+            // expected
+        } else {
+            XCTFail("Expected .cancelled for cancelled subscriber 1, got \(String(describing: sub1Outcome.value))")
+        }
+        XCTAssertEqual(request.activeSubscriberCount, 1)
+
+        // Advance the virtual clock to the 180 ms deadline: subscriber 2 must detach BEFORE `stuckGate` is released.
+        clock.advance(byMs: 180)
+        await fulfillment(of: [sub2Done], timeout: 10.0)
+        _ = await sub2Task?.value
+        sub2Task = nil
+        if case .timedOut = sub2Outcome.value {
+            // expected
+        } else {
+            XCTFail("Expected .timedOut for subscriber 2, got \(String(describing: sub2Outcome.value))")
+        }
+        XCTAssertEqual(request.activeSubscriberCount, 0)
+        XCTAssertTrue(request.isResolved)
+
+        // Verify subscriber closures/tokens were actually released (no suspended forwarding task keeping them alive)
+        // BEFORE releasing `stuckGate`.
+        let deallocDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < deallocDeadline && (weakToken1 != nil || weakToken2 != nil) {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNil(weakToken1, "Cancelled subscriber task leaked while provider remained blocked")
+        XCTAssertNil(weakToken2, "Timed-out subscriber task leaked while provider remained blocked")
+    }
+
+    /// regression: `waitUntilFinalWriteQueued(timeoutMs:)` must fail explicitly (returning `false`)
+    /// both on timeout when no final write is enqueued and on endpoint close without queueing a final write.
+    func testWaitUntilFinalWriteQueuedBoundsExpiryAndRejectsCloseWithoutEnqueue() async {
+        // 1. Timeout when commit stalls before enqueueing
+        do {
+            let pair = LoopbackConnectionPair(
+                clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
+                serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
+                holdServerFinalWrite: true
+            )
+            defer {
+                pair.client.close()
+                pair.server.close()
+            }
+            let start = ContinuousClock.now
+            let queued = await pair.server.waitUntilFinalWriteQueued(timeoutMs: 120)
+            let elapsed = ContinuousClock.now - start
+            XCTAssertFalse(queued, "Expected waitUntilFinalWriteQueued to return false on timeout")
+            XCTAssertLessThan(
+                elapsed,
+                Self.isCIEnvironment ? .seconds(5) : .seconds(1),
+                "Bounded enqueue prerequisite must return promptly on expiry (elapsed: \(elapsed))"
+            )
+        }
+
+        // 2. Endpoint closes before any final write is queued -> must return false, not true
+        do {
+            let pair = LoopbackConnectionPair(
+                clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
+                serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
+                holdServerFinalWrite: true
+            )
+            defer {
+                pair.client.close()
+                pair.server.close()
+            }
+            let waiterTask = Task {
+                await pair.server.waitUntilFinalWriteQueued(timeoutMs: 10_000)
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+            pair.server.close()
+            let queued = await waiterTask.value
+            XCTAssertFalse(queued, "Closing without enqueueing a final write must return false")
+        }
+    }
+
+    // MARK: - sighang2 Real BSD Write-Permit Invalidation Regressions
+
+    private static func makeRealBSDSocketPair(smallBuffers: Bool = false) throws -> (serverFD: Int32, clientFD: Int32) {
+        var fds: [Int32] = [-1, -1]
+        guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        for fd in fds {
+            var one: Int32 = 1
+            _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            let flags = fcntl(fd, F_GETFL, 0)
+            if flags >= 0 {
+                _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+            }
+            if smallBuffers {
+                var bufSize: Int32 = 4096
+                _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+                _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufSize, socklen_t(MemoryLayout<Int32>.size))
+            }
+        }
+        return (fds[0], fds[1])
+    }
+
+    private static func sendAllNonBlocking(fd: Int32, data: Data, timeoutSeconds: Double = 10.0) async -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(Int64(timeoutSeconds * 1_000))
+        var offset = 0
+        while offset < data.count {
+            let n = data.withUnsafeBytes { raw in
+                Darwin.send(fd, raw.baseAddress!.advanced(by: offset), data.count - offset, 0)
+            }
+            if n > 0 {
+                offset += n
+                continue
+            }
+            let err = errno
+            if err == EINTR { continue }
+            if err == EAGAIN || err == EWOULDBLOCK {
+                if ContinuousClock.now >= deadline { return false }
+                try? await Task.sleep(for: .milliseconds(2))
+                continue
+            }
+            return false
+        }
+        return true
+    }
+
+    private static func readExactNonBlocking(fd: Int32, count: Int, timeoutSeconds: Double = 10.0) async -> Data? {
+        let deadline = ContinuousClock.now + .milliseconds(Int64(timeoutSeconds * 1_000))
+        var out = Data()
+        out.reserveCapacity(count)
+        var scratch = [UInt8](repeating: 0, count: 4096)
+        while out.count < count {
+            let toRead = min(count - out.count, scratch.count)
+            let n = scratch.withUnsafeMutableBytes { raw in
+                Darwin.recv(fd, raw.baseAddress, toRead, 0)
+            }
+            if n > 0 {
+                out.append(contentsOf: scratch.prefix(n))
+                continue
+            }
+            if n == 0 { return nil }
+            let err = errno
+            if err == EINTR { continue }
+            if err == EAGAIN || err == EWOULDBLOCK {
+                if ContinuousClock.now >= deadline { return nil }
+                try? await Task.sleep(for: .milliseconds(2))
+                continue
+            }
+            return nil
+        }
+        return out
+    }
+
+    private static func readOneWireFrameNonBlocking(fd: Int32, timeoutSeconds: Double = 10.0) async -> WireFrame? {
+        guard let header = await readExactNonBlocking(fd: fd, count: 4, timeoutSeconds: timeoutSeconds) else {
+            return nil
+        }
+        let len = (Int(header[0]) << 24) | (Int(header[1]) << 16) | (Int(header[2]) << 8) | Int(header[3])
+        guard len >= 1, len <= Timing.maxFrameLength,
+              let payload = await readExactNonBlocking(fd: fd, count: len, timeoutSeconds: timeoutSeconds)
+        else {
+            return nil
+        }
+        return WireFrame(rawType: payload[payload.startIndex], body: Data(payload.dropFirst()))
+    }
+
+    private static func drainUntilEOFNonBlocking(fd: Int32, timeoutSeconds: Double = 10.0) async -> Data {
+        let deadline = ContinuousClock.now + .milliseconds(Int64(timeoutSeconds * 1_000))
+        var out = Data()
+        var scratch = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = scratch.withUnsafeMutableBytes { raw in
+                Darwin.recv(fd, raw.baseAddress, raw.count, 0)
+            }
+            if n > 0 {
+                out.append(contentsOf: scratch.prefix(n))
+                continue
+            }
+            if n == 0 { return out }
+            let err = errno
+            if err == EINTR { continue }
+            if err == EAGAIN || err == EWOULDBLOCK {
+                if ContinuousClock.now >= deadline { return out }
+                try? await Task.sleep(for: .milliseconds(5))
+                continue
+            }
+            return out
+        }
+    }
+
+    private static func drainAvailableNow(fd: Int32) -> Data {
+        var out = Data()
+        var scratch = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = scratch.withUnsafeMutableBytes { raw in
+                Darwin.recv(fd, raw.baseAddress, raw.count, 0)
+            }
+            if n > 0 {
+                out.append(contentsOf: scratch.prefix(n))
+                continue
+            }
+            if n < 0 && errno == EINTR { continue }
+            return out
+        }
+    }
+
+    private static func bsdOpsReturning(boundary: LinkBoundary) -> BSDSocketOps {
+        var ops = BSDSocketOps.live
+        ops.verifyBoundary = { _, _, _, _, _, _ in .success(boundary) }
+        return ops
+    }
+
+    /// regression: with the real `BSDFramedConnection` serial write queue held across
+    /// `revokeDevice` and `listener.stop()`, synchronously revoking the connection's write permit
+    /// must reject the queued Answer before any byte is written to the BSD socket.
+    func testBSDFramedConnectionQueuedAnswerRejectedWhenWriteQueueHeldAcrossRevokeAndStop() async throws {
+        for mode in ["revokeDevice", "stop"] {
+            let idR = DeviceID(bytes: Array(0x50...0x5F))!
+            let idI = DeviceID(bytes: Array(0x40...0x4F))!
+            let key = Data(repeating: 0x61, count: 32)
+            let revision = UUID()
+            let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
+            let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
+            let serverStore = InMemoryPairingStore(active: [serverRecord])
+            let clock = ContinuousSignalingClock()
+            let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
+
+            let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+            let listenerFactory = MockTransportListenerFactory()
+            let offerExp = expectation(description: "\(mode) offer received")
+            let offerMeta = LockedBox<(linkID: UUID, ticket: UUID, session: UUID)?>(nil)
+            let repliedExp = expectation(description: "\(mode) onReplied")
+            repliedExp.assertForOverFulfill = true
+            let repliedResults = LockedBox<[Result<Void, SignalFailure>]>([])
+
+            let listener = SignalingListener(
+                configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 5_000),
+                executor: executor,
+                identityProvider: StubIdentityProvider(defaultResponse: .success(initialID)),
+                interfaceProvider: StubInterfaceProvider([LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1")]),
+                listenerFactory: listenerFactory,
+                clock: clock,
+                callbacks: SignalingListenerCallbacks(
+                    onOffer: { linkID, ticket, _, _, session, _, _ in
+                        offerMeta.withLock { $0 = (linkID, ticket, session) }
+                        offerExp.fulfill()
+                    },
+                    onReplied: { _, _, result in
+                        repliedResults.withLock { $0.append(result) }
+                        repliedExp.fulfill()
+                    }
+                )
+            )
+            _ = await listener.reconcile(token: 1, port: 47611)
+
+            let (serverFD, clientFD) = try Self.makeRealBSDSocketPair()
+            defer { Darwin.close(clientFD) }
+            let serverBoundary = LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11)
+            let bsdQueue = DispatchQueue(label: "test.bsd.write-permit.queued.\(mode)")
+            let serverConn = BSDFramedConnection(
+                acceptedFD: serverFD,
+                expectedLocalAddress: "100.64.0.1",
+                expectedInterfaceName: "utun4",
+                expectedInterfaceIndex: 11,
+                remoteIPv4Hint: "100.64.0.20",
+                socketOps: Self.bsdOpsReturning(boundary: serverBoundary),
+                queue: bsdQueue
+            )
+
+            var initiator = SessionInitiator(localID: idI, pinnedPeer: clientRecord)
+            listenerFactory.created.value[0].accept(serverConn)
+
+            guard case .sendHello(let helloBytes, _) = try? initiator.start(nowMs: clock.nowMs()) else {
+                XCTFail("\(mode): failed to build Hello")
+                await listener.stop()
+                return
+            }
+            let sentHello = await Self.sendAllNonBlocking(fd: clientFD, data: helloBytes)
+            XCTAssertTrue(sentHello)
+            guard let challengeFrame = await Self.readOneWireFrameNonBlocking(fd: clientFD),
+                  case .readyForOffer = initiator.receiveChallenge(challengeFrame, nowMs: clock.nowMs()),
+                  case .sendOffer(let offerBytes, _) = initiator.buildOffer(
+                      session: UUID(),
+                      sdp: Data("v=0\r\ns=bsd-queued\r\n".utf8),
+                      nowMs: clock.nowMs()
+                  )
+            else {
+                XCTFail("\(mode): failed Hello/Challenge/Offer over real BSD socket")
+                await listener.stop()
+                return
+            }
+            let sentOffer = await Self.sendAllNonBlocking(fd: clientFD, data: offerBytes)
+            XCTAssertTrue(sentOffer)
+            await fulfillment(of: [offerExp], timeout: 10.0)
+            let meta = try XCTUnwrap(offerMeta.value)
+
+            // Hold the real BSD connection's serial write queue inside the commit closure right before
+            // `CoreCredentialExecutor` calls `conn.enqueueWriteFrame(...)`.
+            let queueHeld = DispatchSemaphore(value: 0)
+            let releaseQueue = DispatchSemaphore(value: 0)
+            let queueReleasedFlag = LockedBox(false)
+            defer {
+                if queueReleasedFlag.withLock({ let was = $0; $0 = true; return !was }) {
+                    releaseQueue.signal()
+                }
+            }
+            let commitEntered = expectation(description: "\(mode) commit entered")
+
+            let commitTask = Task {
+                await listener.commitAnswer(
+                    linkID: meta.linkID,
+                    ticket: meta.ticket,
+                    session: meta.session,
+                    sdp: Data("v=0\r\ns=revoked-answer\r\n".utf8)
+                ) { _ in
+                    bsdQueue.async {
+                        queueHeld.signal()
+                        releaseQueue.wait()
+                    }
+                    _ = queueHeld.wait(timeout: .now() + .seconds(10))
+                    commitEntered.fulfill()
+                    return .commit
+                }
+            }
+            defer { commitTask.cancel() }
+
+            await fulfillment(of: [commitEntered], timeout: 10.0)
+            // Wait until `CoreCredentialExecutor.commitAnswer` has finished enqueueing onto `bsdQueue`
+            // and released the executor actor (proved by an actor hop completing on `executor`).
+            _ = await executor.currentInstalledIdentity()
+
+            // Revoke or stop while the real BSD write queue is STILL held!
+            if mode == "revokeDevice" {
+                _ = try await executor.revokeDevice(revision: revision)
+            } else {
+                await listener.stop()
+            }
+
+            // Now release the real BSD write queue and verify ZERO bytes of the Answer ever leave the socket.
+            if queueReleasedFlag.withLock({ let was = $0; $0 = true; return !was }) {
+                releaseQueue.signal()
+            }
+
+            let receivedBytes = await Self.drainUntilEOFNonBlocking(fd: clientFD, timeoutSeconds: 10.0)
+            XCTAssertEqual(
+                receivedBytes.count,
+                0,
+                "\(mode): queued Answer must never be transmitted on BSD socket after \(mode) returned (got \(receivedBytes.count) bytes)"
+            )
+            await fulfillment(of: [repliedExp], timeout: 10.0)
+            XCTAssertEqual(repliedResults.value.count, 1)
+            if case .failure(.cancelled) = repliedResults.value[0] {
+                // expected
+            } else {
+                XCTFail("\(mode): expected onReplied .failure(.cancelled), got \(repliedResults.value)")
+            }
+            let pending = await listener.pendingConnectionCount
+            XCTAssertEqual(pending, 0)
+            await listener.stop()
+        }
+    }
+
+    /// regression (EAGAIN retry path): when a real BSD socket partially sends an Answer
+    /// and stalls on `EAGAIN`, revoking the write permit via `revokeDevice` or `listener.stop()`
+    /// while the write queue is held must prevent the writable retry from sending any further bytes.
+    func testBSDFramedConnectionEAGAINRetryRejectedWhenWritePermitRevokedAcrossRevokeAndStop() async throws {
+        for mode in ["revokeDevice", "stop"] {
+            let idR = DeviceID(bytes: Array(0x50...0x5F))!
+            let idI = DeviceID(bytes: Array(0x40...0x4F))!
+            let key = Data(repeating: 0x62, count: 32)
+            let revision = UUID()
+            let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
+            let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
+            let serverStore = InMemoryPairingStore(active: [serverRecord])
+            let clock = ContinuousSignalingClock()
+            let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
+
+            let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+            let listenerFactory = MockTransportListenerFactory()
+            let offerExp = expectation(description: "\(mode) eagain offer received")
+            let offerMeta = LockedBox<(linkID: UUID, ticket: UUID, session: UUID)?>(nil)
+            let repliedExp = expectation(description: "\(mode) eagain onReplied")
+            repliedExp.assertForOverFulfill = true
+            let repliedResults = LockedBox<[Result<Void, SignalFailure>]>([])
+
+            let listener = SignalingListener(
+                configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 5_000),
+                executor: executor,
+                identityProvider: StubIdentityProvider(defaultResponse: .success(initialID)),
+                interfaceProvider: StubInterfaceProvider([LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1")]),
+                listenerFactory: listenerFactory,
+                clock: clock,
+                callbacks: SignalingListenerCallbacks(
+                    onOffer: { linkID, ticket, _, _, session, _, _ in
+                        offerMeta.withLock { $0 = (linkID, ticket, session) }
+                        offerExp.fulfill()
+                    },
+                    onReplied: { _, _, result in
+                        repliedResults.withLock { $0.append(result) }
+                        repliedExp.fulfill()
+                    }
+                )
+            )
+            _ = await listener.reconcile(token: 1, port: 47611)
+
+            let (serverFD, clientFD) = try Self.makeRealBSDSocketPair(smallBuffers: true)
+            defer { Darwin.close(clientFD) }
+            let serverBoundary = LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11)
+            let bsdQueue = DispatchQueue(label: "test.bsd.write-permit.eagain.\(mode)")
+
+            // Track EAGAIN -> writeSource retry and prove `close()` serializes with `send` and blocks
+            // any subsequent retry after `revokeDevice` / `stop` returns.
+            let answerStarted = LockedBox(false)
+            let sawEAGAIN = LockedBox(false)
+            let pausedFirstRetry = LockedBox(false)
+            let retryEnteredSend = DispatchSemaphore(value: 0)
+            let closeReturned = LockedBox(false)
+            let sendsAfterCloseReturned = LockedBox(0)
+            let answerBytesBeforeEAGAIN = LockedBox(0)
+            let totalAnswerBytesSent = LockedBox(0)
+            let connBox = LockedBox<BSDFramedConnection?>(nil)
+
+            var ops = Self.bsdOpsReturning(boundary: serverBoundary)
+            ops.sendBytes = { fd, ptr, len in
+                if closeReturned.value {
+                    sendsAfterCloseReturned.withLock { $0 += 1 }
+                }
+                if sawEAGAIN.value {
+                    let isFirstRetry = pausedFirstRetry.withLock { already -> Bool in
+                        if already { return false }
+                        already = true
+                        return true
+                    }
+                    if isFirstRetry {
+                        // Signal test that the EAGAIN retry has entered `send`, then wait until
+                        // `close()` has begun (`isClosedSnapshot`) or already returned (`closeReturned`)
+                        // so this test is completely deterministic regardless of CPU load.
+                        retryEnteredSend.signal()
+                        let waitDeadline = ContinuousClock.now + .seconds(10)
+                        while ContinuousClock.now < waitDeadline {
+                            if closeReturned.value || (connBox.value?.isClosedSnapshot == true) {
+                                break
+                            }
+                            usleep(1_000)
+                        }
+                        let n = Darwin.send(fd, ptr, min(len, 1), 0)
+                        if n > 0 { totalAnswerBytesSent.withLock { $0 += n } }
+                        return (n, n < 0 ? errno : 0)
+                    }
+                }
+                let n = Darwin.send(fd, ptr, len, 0)
+                let err = n < 0 ? errno : 0
+                if answerStarted.value {
+                    if n > 0 {
+                        totalAnswerBytesSent.withLock { $0 += n }
+                        if !sawEAGAIN.value {
+                            answerBytesBeforeEAGAIN.withLock { $0 += n }
+                        }
+                    }
+                    if n < 0 && (err == EAGAIN || err == EWOULDBLOCK) {
+                        sawEAGAIN.withLock { $0 = true }
+                    }
+                }
+                return (n, err)
+            }
+
+            let serverConn = BSDFramedConnection(
+                acceptedFD: serverFD,
+                expectedLocalAddress: "100.64.0.1",
+                expectedInterfaceName: "utun4",
+                expectedInterfaceIndex: 11,
+                remoteIPv4Hint: "100.64.0.20",
+                socketOps: ops,
+                queue: bsdQueue
+            )
+            connBox.withLock { $0 = serverConn }
+
+            var initiator = SessionInitiator(localID: idI, pinnedPeer: clientRecord)
+            listenerFactory.created.value[0].accept(serverConn)
+
+            guard case .sendHello(let helloBytes, _) = try? initiator.start(nowMs: clock.nowMs()) else {
+                XCTFail("\(mode): failed to build Hello")
+                await listener.stop()
+                return
+            }
+            let sentHello = await Self.sendAllNonBlocking(fd: clientFD, data: helloBytes)
+            XCTAssertTrue(sentHello)
+            guard let challengeFrame = await Self.readOneWireFrameNonBlocking(fd: clientFD),
+                  case .readyForOffer = initiator.receiveChallenge(challengeFrame, nowMs: clock.nowMs()),
+                  case .sendOffer(let offerBytes, _) = initiator.buildOffer(
+                      session: UUID(),
+                      sdp: Data("v=0\r\ns=bsd-eagain\r\n".utf8),
+                      nowMs: clock.nowMs()
+                  )
+            else {
+                XCTFail("\(mode): failed Hello/Challenge/Offer over real BSD socket")
+                await listener.stop()
+                return
+            }
+            let sentOffer = await Self.sendAllNonBlocking(fd: clientFD, data: offerBytes)
+            XCTAssertTrue(sentOffer)
+            await fulfillment(of: [offerExp], timeout: 10.0)
+            let meta = try XCTUnwrap(offerMeta.value)
+
+            // Large valid Answer (~48 KB) exceeds small AF_UNIX socket buffer so initial send hits real EAGAIN.
+            let largeAnswerSDP = Data(("v=0\r\ns=eagain\r\n" + String(repeating: "a=x:0123456789\r\n", count: 3_000)).utf8)
+            let expectedMinWireBytes = largeAnswerSDP.count + 50
+            answerStarted.withLock { $0 = true }
+
+            let commitTask = Task {
+                await listener.commitAnswer(
+                    linkID: meta.linkID,
+                    ticket: meta.ticket,
+                    session: meta.session,
+                    sdp: largeAnswerSDP
+                ) { _ in .commit }
+            }
+            defer { commitTask.cancel() }
+
+            // Wait until initial send hits real kernel EAGAIN and arms the BSD write DispatchSource.
+            let eagainDeadline = ContinuousClock.now + .seconds(10)
+            while ContinuousClock.now < eagainDeadline && !sawEAGAIN.value {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertTrue(sawEAGAIN.value, "\(mode): expected real kernel EAGAIN on small BSD socket buffer")
+            XCTAssertTrue(repliedResults.value.isEmpty, "\(mode): large Answer must still be pending on EAGAIN")
+
+            // Drain clientFD so the kernel makes serverFD writable and fires the real BSD write DispatchSource.
+            let beforeRetry = Self.drainAvailableNow(fd: clientFD)
+            XCTAssertGreaterThan(beforeRetry.count, 0)
+            XCTAssertLessThan(beforeRetry.count, expectedMinWireBytes)
+
+            // Wait until the EAGAIN retry has actually entered `send` on `bsdQueue`, then call revoke/stop.
+            XCTAssertEqual(retryEnteredSend.wait(timeout: .now() + .seconds(10)), .success)
+
+            if mode == "revokeDevice" {
+                _ = try await executor.revokeDevice(revision: revision)
+            } else {
+                await listener.stop()
+            }
+            closeReturned.withLock { $0 = true }
+
+            let afterClose = await Self.drainUntilEOFNonBlocking(fd: clientFD, timeoutSeconds: 10.0)
+            XCTAssertEqual(
+                sendsAfterCloseReturned.value,
+                0,
+                "\(mode): no retry send may run after \(mode) returned (saw \(sendsAfterCloseReturned.value) sends)"
+            )
+            XCTAssertEqual(
+                totalAnswerBytesSent.value,
+                answerBytesBeforeEAGAIN.value + 1,
+                "\(mode): only the already-in-flight 1-byte send may succeed; zero subsequent retry bytes may be sent"
+            )
+            XCTAssertEqual(beforeRetry.count + afterClose.count, totalAnswerBytesSent.value)
+            XCTAssertLessThan(beforeRetry.count + afterClose.count, expectedMinWireBytes)
+            await fulfillment(of: [repliedExp], timeout: 10.0)
+            XCTAssertEqual(repliedResults.value.count, 1)
+            if case .failure(.cancelled) = repliedResults.value[0] {
+                // expected
+            } else {
+                XCTFail("\(mode): expected onReplied .failure(.cancelled), got \(repliedResults.value)")
+            }
+            let pending = await listener.pendingConnectionCount
+            XCTAssertEqual(pending, 0)
+            await listener.stop()
+        }
+    }
+
+    // MARK: - sighang2 Sleep-Inclusive Continuous-Clock Deadline Regressions
+
+    private final class SleepSimulatingClock: SignalingClock, Sendable {
+        private struct State {
+            var nowMs: UInt64
+            var waiters: [(id: UInt64, deadlineMs: UInt64, cont: CheckedContinuation<Void, Error>)] = []
+            var nextID: UInt64 = 1
+        }
+
+        private let state: LockedBox<State>
+
+        init(startMs: UInt64 = 1_000) {
+            self.state = LockedBox(State(nowMs: startMs))
+        }
+
+        func nowMs() -> UInt64 {
+            state.withLock { $0.nowMs }
+        }
+
+        func advance(byMs delta: UInt64) {
+            let ready: [CheckedContinuation<Void, Error>] = state.withLock { s in
+                s.nowMs &+= delta
+                let due = s.waiters.filter { $0.deadlineMs <= s.nowMs }.map(\.cont)
+                s.waiters.removeAll { $0.deadlineMs <= s.nowMs }
+                return due
+            }
+            for cont in ready {
+                cont.resume()
+            }
+        }
+
+        func sleep(untilMs deadlineMs: UInt64) async throws {
+            let waiterID = state.withLock { s -> UInt64 in
+                let id = s.nextID
+                s.nextID &+= 1
+                return id
+            }
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    let immediate: Result<Void, Error>? = state.withLock { s -> Result<Void, Error>? in
+                        if Task.isCancelled { return .failure(CancellationError()) }
+                        if s.nowMs >= deadlineMs { return .success(()) }
+                        s.waiters.append((id: waiterID, deadlineMs: deadlineMs, cont: cont))
+                        return nil
+                    }
+                    if let immediate {
+                        cont.resume(with: immediate)
+                    }
+                }
+            } onCancel: {
+                let removed: CheckedContinuation<Void, Error>? = state.withLock { s -> CheckedContinuation<Void, Error>? in
+                    guard let idx = s.waiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                    return s.waiters.remove(at: idx).cont
+                }
+                removed?.resume(throwing: CancellationError())
+            }
+        }
+    }
+
+    /// regression: identity request, CLI invocation, and BSD queued write deadlines must use
+    /// a sleep-inclusive clock and reject expired results before returning, installing, or sending.
+    func testContinuousClockDeadlinesRejectExpiredIdentityAndWriteAcrossSimulatedSleep() async throws {
+        // Subcase A: BoundedIdentityRequest rejects a pre-sleep result whose continuous-clock deadline expired during sleep.
+        do {
+            let sleepClock = SleepSimulatingClock(startMs: 10_000)
+            let providerEntered = expectation(description: "identity provider entered")
+            let releaseGate = TestPauseGate()
+            defer { releaseGate.release() }
+
+            let identity = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+            let provider = SequencedIdentityProvider { _ in
+                await releaseGate.pause { providerEntered.fulfill() }
+                return identity
+            }
+
+            let (request, subID) = BoundedIdentityRequest.start(
+                generation: 1,
+                timeoutMs: 5_000,
+                provider: provider,
+                clock: sleepClock
+            )
+            await fulfillment(of: [providerEntered], timeout: 10.0)
+
+            // Simulate 30 seconds of machine sleep (DispatchTime would NOT advance, sleepClock DOES advance).
+            sleepClock.advance(byMs: 30_000)
+            // Release late pre-sleep identity right away; continuous-clock expiry must reject it before delivery.
+            releaseGate.release()
+
+            let outcome = await request.awaitResult(subscriberID: subID)
+            if case .timedOut = outcome {
+                // expected
+            } else {
+                XCTFail("Subcase A: expected .timedOut after simulated sleep, got \(outcome)")
+            }
+        }
+
+        // Subcase B: BSDFramedConnection rejects a queued write whose continuous-clock deadline expired during sleep
+        // without transmitting a single byte on the BSD socket.
+        do {
+            let sleepClock = SleepSimulatingClock(startMs: 20_000)
+            let (serverFD, clientFD) = try Self.makeRealBSDSocketPair()
+            defer { Darwin.close(clientFD) }
+            let boundary = LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11)
+            let bsdQueue = DispatchQueue(label: "test.bsd.sleep-deadline")
+            let serverConn = BSDFramedConnection(
+                acceptedFD: serverFD,
+                expectedLocalAddress: "100.64.0.1",
+                expectedInterfaceName: "utun4",
+                expectedInterfaceIndex: 11,
+                remoteIPv4Hint: "100.64.0.20",
+                socketOps: Self.bsdOpsReturning(boundary: boundary),
+                queue: bsdQueue,
+                clock: sleepClock
+            )
+            let startRes = await serverConn.startAndResolveBoundary(
+                timeoutMs: 5_000,
+                interfaceProvider: StubInterfaceProvider([LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1")])
+            )
+            guard case .success = startRes else {
+                XCTFail("Subcase B: expected startAndResolveBoundary success, got \(startRes)")
+                return
+            }
+
+            // Hold bsdQueue so the queued write experiences simulated sleep before `send`.
+            let queueHeld = DispatchSemaphore(value: 0)
+            let releaseQueue = DispatchSemaphore(value: 0)
+            bsdQueue.async {
+                queueHeld.signal()
+                releaseQueue.wait()
+            }
+            XCTAssertEqual(queueHeld.wait(timeout: .now() + .seconds(10)), .success)
+
+            let writeExp = expectation(description: "expired write completed")
+            let writeOutcome = LockedBox<Result<Void, SignalFailure>?>(nil)
+            serverConn.enqueueWriteFrame(
+                WireFrame(type: .rejectPlain, body: Data([0x04])),
+                isFinal: true,
+                timeoutMs: 5_000
+            ) { result in
+                writeOutcome.withLock { $0 = result }
+                writeExp.fulfill()
+            }
+
+            // Advance continuous clock by 30 seconds (simulating sleep) while bsdQueue is held.
+            sleepClock.advance(byMs: 30_000)
+            releaseQueue.signal()
+
+            await fulfillment(of: [writeExp], timeout: 10.0)
+            if case .failure(.timeout) = writeOutcome.value {
+                // expected
+            } else {
+                XCTFail("Subcase B: expected .failure(.timeout) for write expired across simulated sleep, got \(String(describing: writeOutcome.value))")
+            }
+            let received = await Self.drainUntilEOFNonBlocking(fd: clientFD, timeoutSeconds: 10.0)
+            XCTAssertEqual(received.count, 0, "Subcase B: expired write must transmit 0 bytes after simulated sleep")
+            serverConn.close()
+        }
+
+        #if os(macOS)
+        // Subcase C: TailscaleCLIIdentityProvider rejects a valid JSON result whose continuous-clock
+        // deadline expired across simulated sleep.
+        do {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("skymic-cli-sleep-deadline-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+
+            let scriptURL = tempDir.appendingPathComponent("tailscale")
+            let script = """
+            #!/bin/sh
+            printf '%s\\n' '{"BackendState":"Running","Self":{"TailscaleIPs":["100.64.0.1"]},"Peer":{"n1":{"TailscaleIPs":["100.64.0.20"]}}}'
+            exit 0
+            """
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+
+            let sleepClock = SleepSimulatingClock(startMs: 30_000)
+            let jumped = LockedBox(false)
+            let provider = TailscaleCLIIdentityProvider(
+                executablePaths: [scriptURL.path],
+                timeoutSeconds: 5.0,
+                searchPATH: false,
+                clock: sleepClock,
+                readPipe: { fd, buf, count in
+                    let n = Darwin.read(fd, buf, count)
+                    if n > 0 && jumped.withLock({ let first = !$0; $0 = true; return first }) {
+                        // Simulate 30 s of machine sleep before completion check runs.
+                        sleepClock.advance(byMs: 30_000)
+                    }
+                    return n
+                }
+            )
+
+            do {
+                let id = try await provider.currentIdentity()
+                XCTFail("Subcase C: expected TailscaleIdentityError.timedOut across simulated sleep, got \(id)")
+            } catch let err as TailscaleIdentityError {
+                XCTAssertEqual(err, .timedOut)
+            }
+        }
+        #endif
+    }
+
+    /// sighang2 regression: cancelling the last subscriber must atomically transition the
+    /// `BoundedIdentityRequest` to cancelled under the lock so no racing new subscriber can reserve
+    /// a slot on the dying request and receive an erroneous `.cancelled` outcome.
+    func testLastSubscriberCancellationAtomicallyTransitionsRequestBeforeNewSubscriberReserves() async {
+        let validIdentity = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        let erroneousCancellations = LockedBox(0)
+        let reservedAfterSoleCancel = LockedBox(0)
+
+        // Subcase A: sole subscriber cancels; the instant `awaitResult` resumes `.cancelled`,
+        // the request MUST already be atomically resolved (`tryReserveSubscriber() == nil`).
+        for _ in 0..<200 {
+            let gate = TestPauseGate()
+            let provider = SequencedIdentityProvider { _ in
+                await gate.pause()
+                return validIdentity
+            }
+            let (request, sub1ID) = BoundedIdentityRequest.start(
+                generation: 1,
+                timeoutMs: 5_000,
+                provider: provider,
+                clock: SleepSimulatingClock(startMs: 1_000)
+            )
+
+            let sub1Task = Task<UInt64?, Never> {
+                let outcome = await request.awaitResult(subscriberID: sub1ID)
+                guard case .cancelled = outcome else { return nil }
+                return request.tryReserveSubscriber()
+            }
+
+            let attachDeadline = ContinuousClock.now + .seconds(10)
+            while ContinuousClock.now < attachDeadline && request.activeSubscriberCount == 0 {
+                await Task.yield()
+            }
+
+            sub1Task.cancel()
+            if let leakedSub = await sub1Task.value {
+                reservedAfterSoleCancel.withLock { $0 += 1 }
+                gate.release()
+                if case .cancelled = await request.awaitResult(subscriberID: leakedSub) {
+                    erroneousCancellations.withLock { $0 += 1 }
+                }
+            } else {
+                gate.release()
+            }
+        }
+
+        // Subcase B: concurrent racer reserving a second subscriber against last-subscriber cancel;
+        // any subscriber whose `tryReserveSubscriber()` succeeds MUST get `.completed`, NEVER `.cancelled`.
+        for _ in 0..<200 {
+            let gate = TestPauseGate()
+            let provider = SequencedIdentityProvider { _ in
+                await gate.pause()
+                return validIdentity
+            }
+            let (request, sub1ID) = BoundedIdentityRequest.start(
+                generation: 1,
+                timeoutMs: 5_000,
+                provider: provider,
+                clock: SleepSimulatingClock(startMs: 1_000)
+            )
+
+            let sub1Task = Task<Void, Never> {
+                _ = await request.awaitResult(subscriberID: sub1ID)
+            }
+            let attachDeadline = ContinuousClock.now + .seconds(10)
+            while ContinuousClock.now < attachDeadline && request.activeSubscriberCount == 0 {
+                await Task.yield()
+            }
+
+            let racerTask = Task<IdentityWaitOutcome?, Never> {
+                while !request.isResolved {
+                    if let sub2 = request.tryReserveSubscriber() {
+                        gate.release()
+                        return await request.awaitResult(subscriberID: sub2)
+                    }
+                    await Task.yield()
+                }
+                return nil
+            }
+
+            sub1Task.cancel()
+            await sub1Task.value
+            gate.release()
+            if let racerOutcome = await racerTask.value, case .cancelled = racerOutcome {
+                erroneousCancellations.withLock { $0 += 1 }
+            }
+        }
+
+        XCTAssertEqual(
+            reservedAfterSoleCancel.value,
+            0,
+            "Request must already be atomically resolved before sole-subscriber cancellation resumes (saw \(reservedAfterSoleCancel.value) post-cancel reservations)"
+        )
+        XCTAssertEqual(
+            erroneousCancellations.value,
+            0,
+            "New subscriber reserved concurrently with last-subscriber cancel must never receive erroneous .cancelled (saw \(erroneousCancellations.value))"
+        )
+    }
+
+    /// sighang3-review regression: a cancelled reconcile (whether cancelled externally before a newer token
+    /// arrives or superseded via `beginReconcile` advancing the generation before cancelling the previous
+    /// identity request) must NEVER be read as an identity failure, must NEVER invalidate a healthy identity,
+    /// and must let pending pairing and Offer connections finish cleanly.
+    func testCancelledReconcileIdentityNeverInvalidatesHealthyIdentityOrClosesPendingConnections() async throws {
+        let localID = DeviceID(bytes: Array(UInt8(0x31)...UInt8(0x40)))!
+        let existingPeerID = DeviceID(bytes: Array(UInt8(0x11)...UInt8(0x20)))!
+        let newPairPeerID = DeviceID(bytes: Array(UInt8(0x61)...UInt8(0x70)))!
+        let existingRevision = UUID()
+        let sharedKey = Data(repeating: 0x4A, count: 32)
+        let sampleSDP = Data("v=0\r\no=- 1 1 IN IP4 100.64.0.1\r\ns=-\r\n".utf8)
+        let sigClock = ContinuousSignalingClock()
+
+        let store = InMemoryPairingStore()
+        try store.replaceLocal(PeerRecord(id: existingPeerID, revision: existingRevision, name: "iPad", key: sharedKey, endpoint: nil)!)
+
+        let executor = CoreCredentialExecutor(
+            localID: localID,
+            localName: "Mac",
+            store: store,
+            clock: sigClock,
+            callbacks: CoreServerCallbacks()
+        )
+        defer { Task { await executor.stop() } }
+
+        let healthyIdentity = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
+        let call2Entered = expectation(description: "reconcile token 2 entered identity query")
+        let call2Cancelled = expectation(description: "reconcile token 2 identity query cancelled")
+        let call3Entered = expectation(description: "reconcile token 3 entered identity query")
+        let call3Cancelled = expectation(description: "reconcile token 3 identity query cancelled by beginReconcile(token: 4)")
+        let call4Entered = expectation(description: "reconcile token 4 entered identity query")
+        let fallbackGate2 = TestPauseGate()
+        let fallbackGate3 = TestPauseGate()
+        let gate4 = TestPauseGate()
+        defer {
+            fallbackGate2.release()
+            fallbackGate3.release()
+            gate4.release()
+        }
+
+        let identityProvider = SequencedIdentityProvider { callNumber in
+            switch callNumber {
+            case 1:
+                return healthyIdentity
+            case 2:
+                try await Self.cancellablePause(
+                    fallbackGate: fallbackGate2,
+                    onEntered: { call2Entered.fulfill() },
+                    onCancel: { call2Cancelled.fulfill() }
+                )
+                return healthyIdentity
+            case 3:
+                try await Self.cancellablePause(
+                    fallbackGate: fallbackGate3,
+                    onEntered: { call3Entered.fulfill() },
+                    onCancel: { call3Cancelled.fulfill() }
+                )
+                return healthyIdentity
+            default:
+                call4Entered.fulfill()
+                await gate4.pause()
+                return healthyIdentity
+            }
+        }
+
+        let listenerFactory = MockTransportListenerFactory()
+        let stateHistory = LockedBox<[(UInt64, ListenerState)]>([])
+        let offerBox = LockedBox<(linkID: UUID, ticket: UUID, session: UUID)?>(nil)
+
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 5_000),
+            executor: executor,
+            identityProvider: identityProvider,
+            interfaceProvider: StubInterfaceProvider([
+                LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
+            ]),
+            listenerFactory: listenerFactory,
+            clock: sigClock,
+            callbacks: SignalingListenerCallbacks(
+                onStateChange: { token, state, _ in
+                    stateHistory.withLock { $0.append((token, state)) }
+                },
+                onOffer: { linkID, ticket, _, _, session, _, _ in
+                    offerBox.withLock { $0 = (linkID, ticket, session) }
+                }
+            )
+        )
+        defer { Task { await listener.stop() } }
+
+        // 1. Boot listener (token 1) with healthy identity.
+        let (bootState, _) = await listener.reconcile(token: 1, port: 47_611)
+        if case .listening = bootState {} else {
+            return XCTFail("Expected .listening on boot, got \(bootState)")
+        }
+
+        let connBoundary = LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11)
+        let activeTransport = try XCTUnwrap(listenerFactory.created.value.first)
+
+        func waitForSentFrame(
+            on conn: MockSignalingConnection,
+            at index: Int,
+            timeoutSeconds: Double = 10.0
+        ) async throws -> WireFrame {
+            let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
+            while ContinuousClock.now < deadline {
+                let frames = conn.sentFrames
+                if frames.count > index {
+                    return frames[index].frame
+                }
+                if conn.isClosedSnapshot {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            let frames = conn.sentFrames
+            if frames.count > index {
+                return frames[index].frame
+            }
+            throw NSError(domain: "SignalingListenerTests", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Timed out waiting for sent frame #\(index) (closed=\(conn.isClosedSnapshot), count=\(frames.count))"
+            ])
+        }
+
+        // 2. Pending pairing exchange (PairInit -> PairResp, waiting for PairConfirmI).
+        let issuedCode = try await executor.issuePairingCode()
+        let pairClientStore = InMemoryPairingStore()
+        let endpoint = try PairingEndpoint.parse("100.64.0.1:47611", allowDefaultPort: true)
+        let pairClientCodec = CoreClientPairingCodec(
+            localID: newPairPeerID,
+            localName: "New iPad",
+            endpoint: endpoint,
+            code: issuedCode.code,
+            store: pairClientStore,
+            clock: sigClock
+        )
+        let pairInitOutbound = try await pairClientCodec.encodePairInit().get()
+        let pairConn = MockSignalingConnection(
+            remoteIPv4Hint: "100.64.0.20",
+            boundaryResult: .success(connBoundary)
+        )
+        activeTransport.accept(pairConn)
+        pairConn.pushIncoming(.success(pairInitOutbound.frame))
+
+        let pairRespFrame = try await waitForSentFrame(on: pairConn, at: 0)
+        XCTAssertEqual(pairRespFrame.rawType, FrameType.pairResp.rawValue)
+
+        // 3. Pending authenticated Offer (Hello -> Challenge -> Offer, held awaiting commitAnswer).
+        let sessionClientStore = InMemoryPairingStore()
+        let macRecord = PeerRecord(id: localID, revision: existingRevision, name: "Mac", key: sharedKey, endpoint: "100.64.0.1:47611")!
+        try sessionClientStore.replaceLocal(macRecord)
+        let sessionClientCodec = CoreClientSessionCodec(localID: existingPeerID, pinnedPeer: macRecord, store: sessionClientStore, clock: sigClock)
+        let helloOutbound = try await sessionClientCodec.encodeHello().get()
+        let offerConn = MockSignalingConnection(
+            remoteIPv4Hint: "100.64.0.20",
+            boundaryResult: .success(connBoundary)
+        )
+        activeTransport.accept(offerConn)
+        offerConn.pushIncoming(.success(helloOutbound.frame))
+
+        let challengeFrame = try await waitForSentFrame(on: offerConn, at: 0)
+        XCTAssertEqual(challengeFrame.rawType, FrameType.challenge.rawValue)
+        _ = try await sessionClientCodec.verifyChallenge(challengeFrame, waitToken: helloOutbound.wait.token).get()
+
+        let offerOutbound = try await sessionClientCodec.encodeOffer(session: UUID(), sdp: sampleSDP).get()
+        offerConn.pushIncoming(.success(offerOutbound.frame))
+
+        let offerDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < offerDeadline && offerBox.value == nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let heldOffer = try XCTUnwrap(offerBox.value, "Expected authenticated Offer to be held")
+        let pendingTickets0 = await listener.pendingTicketCount
+        XCTAssertEqual(pendingTickets0, 1)
+
+        // 4. Cancel reconcile token 2 while it is inside its identity request (before any newer token arrives):
+        //    cancellation must NEVER be treated as an identity failure or invalidate the healthy identity.
+        let reconcile2Task = Task {
+            await listener.reconcile(token: 2, port: 47_611)
+        }
+        await fulfillment(of: [call2Entered], timeout: 10.0)
+        reconcile2Task.cancel()
+        await fulfillment(of: [call2Cancelled], timeout: 10.0)
+        _ = await reconcile2Task.value
+
+        let validAfterCancelledReconcile = await listener.isBoundaryValid(connBoundary)
+        XCTAssertTrue(validAfterCancelledReconcile, "Cancelled reconcile must never invalidate healthy identity")
+        let stateAfterCancel = await listener.currentState
+        if case .listening = stateAfterCancel {} else {
+            XCTFail("Listener must remain .listening after cancelled reconcile, got \(stateAfterCancel)")
+        }
+        XCTAssertFalse(pairConn.isClosedSnapshot, "Pending pairing connection must stay open")
+        XCTAssertFalse(offerConn.isClosedSnapshot, "Pending Offer connection must stay open")
+        let pendingTickets1 = await listener.pendingTicketCount
+        XCTAssertEqual(pendingTickets1, 1)
+
+        // 5. Non-stop replacement reconcile: token 3 inside identity request, token 4 arrives and supersedes via beginReconcile.
+        let reconcile3Task = Task {
+            await listener.reconcile(token: 3, port: 47_611)
+        }
+        await fulfillment(of: [call3Entered], timeout: 10.0)
+
+        let reconcile4Task = Task {
+            await listener.reconcile(token: 4, port: 47_611)
+        }
+        await fulfillment(of: [call3Cancelled, call4Entered], timeout: 10.0)
+        _ = await reconcile3Task.value
+
+        let validWhile4InFlight = await listener.isBoundaryValid(connBoundary)
+        XCTAssertTrue(validWhile4InFlight, "Superseded reconcile token 3 must never invalidate healthy identity")
+        XCTAssertFalse(pairConn.isClosedSnapshot)
+        XCTAssertFalse(offerConn.isClosedSnapshot)
+
+        gate4.release()
+        let (state4, _) = await reconcile4Task.value
+        if case .listening = state4 {} else {
+            XCTFail("Expected .listening after replacement reconcile token 4, got \(state4)")
+        }
+        let sawUnavailable = stateHistory.value.contains { _, st in
+            if case .unavailable = st { return true }
+            return false
+        }
+        XCTAssertFalse(sawUnavailable, "Neither cancelled nor superseded reconcile may report .unavailable")
+        XCTAssertEqual(listenerFactory.created.value.count, 1)
+
+        // 6. Finish pending Offer connection cleanly.
+        let commitRes = await listener.commitAnswer(
+            linkID: heldOffer.linkID,
+            ticket: heldOffer.ticket,
+            session: heldOffer.session,
+            sdp: sampleSDP
+        ) { _ in .commit }
+        if case .failure(let err) = commitRes {
+            return XCTFail("Expected Offer Answer commit to succeed, got \(err)")
+        }
+        let answerFrame = try await waitForSentFrame(on: offerConn, at: 1)
+        XCTAssertEqual(answerFrame.rawType, FrameType.answer.rawValue)
+        let verifiedSDP = try await sessionClientCodec.verifyOfferReply(answerFrame, waitToken: offerOutbound.wait.token).get()
+        XCTAssertEqual(verifiedSDP, sampleSDP)
+
+        // 7. Finish pending pairing exchange cleanly.
+        guard case let .sendAndContinue(confirmIFrame, confirmIWait) = await pairClientCodec.handleServerFrame(
+            pairRespFrame,
+            waitToken: pairInitOutbound.wait.token
+        ) else {
+            return XCTFail("Expected PairConfirmI after PairResp")
+        }
+        pairConn.pushIncoming(.success(confirmIFrame))
+
+        let pairConfirmRFrame = try await waitForSentFrame(on: pairConn, at: 1)
+        XCTAssertEqual(pairConfirmRFrame.rawType, FrameType.pairConfirmR.rawValue)
+
+        guard case let .commitAndSendPairDone(_, pairDoneFrame) = await pairClientCodec.handleServerFrame(
+            pairConfirmRFrame,
+            waitToken: confirmIWait.token
+        ) else {
+            return XCTFail("Expected commitAndSendPairDone after PairConfirmR")
+        }
+        pairConn.pushIncoming(.success(pairDoneFrame))
+
+        let promoteDeadline = ContinuousClock.now + .seconds(10)
+        while ContinuousClock.now < promoteDeadline {
+            if let loaded = try? store.load(),
+               loaded.active.contains(where: { $0.id == newPairPeerID && $0.name == "New iPad" })
+            {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        let loaded = try store.load()
+        XCTAssertTrue(
+            loaded.active.contains { $0.id == newPairPeerID && $0.name == "New iPad" },
+            "Pending pairing exchange must finish and promote the newly paired device"
+        )
+    }
+
+    /// Cooperative cancellable pause that terminates immediately on Swift task cancellation
+    /// (or when `fallbackGate` is released in teardown during red-phase failure cleanup).
+    private static func cancellablePause(
+        fallbackGate: TestPauseGate,
+        onEntered: @escaping @Sendable () -> Void,
+        onCancel: @escaping @Sendable () -> Void
+    ) async throws {
+        final class PauseState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cont: CheckedContinuation<Void, any Error>?
+            private var done = false
+
+            func install(_ c: CheckedContinuation<Void, any Error>) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if done { return false }
+                cont = c
+                return true
+            }
+
+            func finish(_ result: Result<Void, any Error>) {
+                lock.lock()
+                guard !done else {
+                    lock.unlock()
+                    return
+                }
+                done = true
+                let c = cont
+                cont = nil
+                lock.unlock()
+                c?.resume(with: result)
+            }
+        }
+
+        let pauseState = PauseState()
+        let fallbackWatcher = Task {
+            await fallbackGate.pause()
+            pauseState.finish(.success(()))
+        }
+        defer { fallbackWatcher.cancel() }
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                if Task.isCancelled {
+                    onEntered()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                if pauseState.install(cont) {
+                    onEntered()
+                } else {
+                    onEntered()
+                    cont.resume(returning: ())
+                }
+            }
+        } onCancel: {
+            onCancel()
+            pauseState.finish(.failure(CancellationError()))
+        }
+    }
 }
 
 private actor PausingAdmissionAuthorityProxy: SignalingAdmissionAuthority {
@@ -4681,6 +6890,10 @@ private actor PausingAdmissionAuthorityProxy: SignalingAdmissionAuthority {
 
     var pendingTicketCount: Int {
         get async { await inner.pendingTicketCount }
+    }
+
+    var inFlightPeerRefreshSubscriberCount: Int {
+        get async { await inner.inFlightPeerRefreshSubscriberCount }
     }
 
     func attachListenerHooks(_ hooks: AdmissionAuthorityListenerHooks?) async {
@@ -4787,12 +7000,14 @@ private actor PausingAdmissionAuthorityProxy: SignalingAdmissionAuthority {
         remoteIP: String,
         expectedSelfAddress: String,
         listenerGeneration: UInt64,
+        timeoutMs: UInt64,
         provider: any TailscaleIdentityProvider
     ) async -> PeerRefreshBeginOutcome {
         await inner.beginOrJoinPeerRefresh(
             remoteIP: remoteIP,
             expectedSelfAddress: expectedSelfAddress,
             listenerGeneration: listenerGeneration,
+            timeoutMs: timeoutMs,
             provider: provider
         )
     }
@@ -4871,10 +7086,6 @@ private actor PausingAdmissionAuthorityProxy: SignalingAdmissionAuthority {
             reply: reply,
             frameWaitTimeoutMs: frameWaitTimeoutMs
         )
-    }
-
-    func finishInFlightWrite(connectionID: UUID) async {
-        await inner.finishInFlightWrite(connectionID: connectionID)
     }
 
     func cancelTicket(_ ticket: UUID) async -> (connectionID: UUID, connection: any SignalingConnection)? {

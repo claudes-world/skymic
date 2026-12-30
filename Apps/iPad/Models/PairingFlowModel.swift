@@ -163,12 +163,12 @@ public enum PairingResult: Equatable, Sendable {
         case .paired(let macName, _):
             return "Your device is paired with \(macName) over Tailscale. Tap Done, then tap Start whenever you want to send your microphone."
         case .pairedPendingMacConfirmation(let macName, _):
-            return "This device saved the pairing for \(macName), but could not check the Mac's final confirmation. Tap Start within 10 minutes to finish confirming, or pair again if it does not connect."
+            return "This device saved the pairing for \(macName), but your Mac may not have confirmed it yet. Keep the app open on your Mac and tap Start here within 10 minutes to finish pairing. If it does not connect, open Pair Device on your Mac for a new code."
         case .pairedMetadataUnavailable(_, let pendingMacConfirmation):
             if pendingMacConfirmation {
-                return "This device saved your new pairing to Keychain, but could not check the Mac's final confirmation or reload the saved Mac details yet. Tap Retry to finish loading it."
+                return "This device saved the pairing, but could not load it yet and your Mac may not have confirmed it. Tap Retry to finish loading. Then keep the app open on your Mac and tap Start within 10 minutes, or open Pair Device on your Mac for a new code."
             }
-            return "This device saved your new pairing to Keychain, but could not reload the saved Mac details yet. Tap Retry to finish loading it so you can tap Start."
+            return "This device saved your new pairing, but could not load it yet. Tap Retry to finish loading so you can tap Start."
         case .wrongCode:
             return "The code did not match the one shown on your Mac. Check the 12-character code and try again."
         case .codeExpired:

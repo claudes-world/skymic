@@ -370,7 +370,6 @@ final class iPadPairingController {
         let generation: UInt64
         let expectedRevision: UUID
         let endpoint: PairingEndpoint
-        let unconfirmedPairDone: Bool
     }
 
     private let localID: DeviceID
@@ -385,7 +384,17 @@ final class iPadPairingController {
     private let metadataRetryBaseDelayMs: UInt64
 
     private(set) var currentPeer: PeerRecord?
-    private(set) var pendingMacConfirmation: Bool = false
+    /// Committed credential revision whose PairDone delivery was not confirmed by the Mac.
+    /// Kept independently of pairing sheet presentation so closing/dismissing the sheet before
+    /// metadata recovery never discards the confirmation warning.
+    private var unconfirmedMacConfirmationRevision: UUID?
+    private var lastConfirmedConnectionRevision: UUID?
+    var pendingMacConfirmation: Bool {
+        guard let currentPeer, let unconfirmedRev = unconfirmedMacConfirmationRevision else {
+            return false
+        }
+        return currentPeer.revision == unconfirmedRev
+    }
     private(set) var needsMetadataRecovery: Bool = false
     private(set) var pairingModel: PairingFlowModel = PairingFlowModel(step: .entry(addressText: "", codeText: ""))
 
@@ -431,6 +440,8 @@ final class iPadPairingController {
         attemptGeneration &+= 1
         isSheetPresented = false
         pendingMetadataRecoveryAttempt = nil
+        unconfirmedMacConfirmationRevision = nil
+        lastConfirmedConnectionRevision = nil
         cancelMetadataRetry()
         pairingOpenHandle?.close()
         pairingOpenHandle = nil
@@ -442,9 +453,19 @@ final class iPadPairingController {
         Task { await coord.shutdown() }
     }
 
-    func clearPendingMacConfirmationIfConnected() {
-        if pendingMacConfirmation {
-            pendingMacConfirmation = false
+    func clearPendingMacConfirmationIfConnected(revision: UUID? = nil) {
+        if let revision {
+            lastConfirmedConnectionRevision = revision
+        } else if let currentRev = currentPeer?.revision {
+            lastConfirmedConnectionRevision = currentRev
+        }
+        guard let unconfirmedRev = unconfirmedMacConfirmationRevision else { return }
+        if let revision, revision != unconfirmedRev {
+            return
+        }
+        let wasPending = pendingMacConfirmation
+        unconfirmedMacConfirmationRevision = nil
+        if wasPending {
             onPeerUpdated(currentPeer, false)
         }
     }
@@ -459,12 +480,17 @@ final class iPadPairingController {
                 guard self.acceptSequence(seq) else { return }
                 self.markMetadataHealthy()
                 self.currentPeer = peer
+                if peer?.revision != self.unconfirmedMacConfirmationRevision {
+                    self.unconfirmedMacConfirmationRevision = nil
+                }
                 self.onPeerUpdated(peer, self.pendingMacConfirmation)
             case let .failed(seq, authRev, _):
                 guard self.acceptSequence(seq) else { return }
+                if authRev != self.unconfirmedMacConfirmationRevision {
+                    self.unconfirmedMacConfirmationRevision = nil
+                }
                 if self.currentPeer?.revision != authRev {
                     self.currentPeer = nil
-                    self.pendingMacConfirmation = false
                 }
                 self.markNeedsMetadataRecovery()
                 self.onPeerUpdated(self.currentPeer, self.pendingMacConfirmation)
@@ -576,50 +602,50 @@ final class iPadPairingController {
         case .loaded(let peer):
             markMetadataHealthy()
             currentPeer = peer
+            if peer?.revision != unconfirmedMacConfirmationRevision {
+                unconfirmedMacConfirmationRevision = nil
+            }
+            let isPendingConfirmation = pendingMacConfirmation
+            onPeerUpdated(peer, isPendingConfirmation)
+
             let recoveredPendingAttempt = pendingMetadataRecoveryAttempt
-            if let pending = recoveredPendingAttempt {
-                pendingMetadataRecoveryAttempt = nil
-                if let matched = peer, matched.revision == pending.expectedRevision {
-                    pendingMacConfirmation = pending.unconfirmedPairDone
-                    onPeerUpdated(matched, pendingMacConfirmation)
-                    if isSheetPresented && pending.generation == attemptGeneration {
-                        let macName = matched.name.isEmpty ? "Mac" : matched.name
-                        let endpointStr = matched.endpoint ?? pending.endpoint.canonicalString
-                        let stepResult: PairingResult = pending.unconfirmedPairDone
-                            ? .pairedPendingMacConfirmation(macName: macName, endpoint: endpointStr)
-                            : .paired(macName: macName, endpoint: endpointStr)
-                        setPairingModel(PairingFlowModel(step: .result(stepResult), replacingMacName: nil))
-                    }
-                    return
-                }
-            }
-            if peer?.revision != authoritativeRevision || peer == nil {
-                pendingMacConfirmation = false
-            }
-            onPeerUpdated(peer, pendingMacConfirmation)
+            pendingMetadataRecoveryAttempt = nil
             if let pending = recoveredPendingAttempt,
                isSheetPresented && pending.generation == attemptGeneration
             {
-                // Committed revision was superseded or removed before reload succeeded.
-                setPairingModel(
-                    PairingFlowModel(step: .result(.connectionInterrupted), replacingMacName: peer?.name)
-                )
+                if let matched = peer, matched.revision == pending.expectedRevision {
+                    let macName = matched.name.isEmpty ? "Mac" : matched.name
+                    let endpointStr = matched.endpoint ?? pending.endpoint.canonicalString
+                    let stepResult: PairingResult = isPendingConfirmation
+                        ? .pairedPendingMacConfirmation(macName: macName, endpoint: endpointStr)
+                        : .paired(macName: macName, endpoint: endpointStr)
+                    setPairingModel(PairingFlowModel(step: .result(stepResult), replacingMacName: nil))
+                } else {
+                    // Committed revision was superseded or removed before reload succeeded.
+                    setPairingModel(
+                        PairingFlowModel(step: .result(.connectionInterrupted), replacingMacName: peer?.name)
+                    )
+                }
             }
 
         case .refreshFailed:
             guard let authRev = authoritativeRevision else {
                 // Launch read failure where authoritative revision is still unknown: keep retrying!
                 currentPeer = nil
-                pendingMacConfirmation = false
+                unconfirmedMacConfirmationRevision = nil
                 markNeedsMetadataRecovery()
                 onPeerUpdated(nil, false)
                 return
+            }
+            // Preserve revision-keyed pending confirmation whenever `authRev` still matches the
+            // committed unconfirmed revision, even across repeated transient Keychain read failures.
+            if authRev != unconfirmedMacConfirmationRevision {
+                unconfirmedMacConfirmationRevision = nil
             }
             // Keep cached `currentPeer` ONLY when it matches the surviving authoritative revision;
             // clear it if it belonged to a replaced/removed revision so Start cannot use a dead peer.
             if currentPeer?.revision != authRev {
                 currentPeer = nil
-                pendingMacConfirmation = false
                 markNeedsMetadataRecovery()
                 onPeerUpdated(nil, false)
             } else {
@@ -848,8 +874,20 @@ final class iPadPairingController {
             if acceptSequence(seq) {
                 markMetadataHealthy()
                 currentPeer = actualActive
-                pendingMacConfirmation = (matchedExpected != nil) && unconfirmedPairDone
+                if let matched = matchedExpected {
+                    unconfirmedMacConfirmationRevision = (unconfirmedPairDone && lastConfirmedConnectionRevision != matched.revision)
+                        ? matched.revision
+                        : nil
+                } else if actualActive?.revision != unconfirmedMacConfirmationRevision {
+                    unconfirmedMacConfirmationRevision = nil
+                }
                 onPeerUpdated(actualActive, pendingMacConfirmation)
+            } else if unconfirmedPairDone,
+                      currentPeer?.revision == expectedRevision,
+                      lastConfirmedConnectionRevision != expectedRevision
+            {
+                unconfirmedMacConfirmationRevision = expectedRevision
+                onPeerUpdated(currentPeer, true)
             }
 
             // Suppress obsolete presentation updates if this attempt was superseded or dismissed.
@@ -858,7 +896,7 @@ final class iPadPairingController {
             if let matched = matchedExpected {
                 let macName = matched.name.isEmpty ? "Mac" : matched.name
                 let endpointStr = matched.endpoint ?? endpoint.canonicalString
-                let stepResult: PairingResult = unconfirmedPairDone
+                let stepResult: PairingResult = (unconfirmedPairDone && lastConfirmedConnectionRevision != matched.revision)
                     ? .pairedPendingMacConfirmation(macName: macName, endpoint: endpointStr)
                     : .paired(macName: macName, endpoint: endpointStr)
                 setPairingModel(PairingFlowModel(step: .result(stepResult), replacingMacName: nil))
@@ -870,14 +908,20 @@ final class iPadPairingController {
             }
 
         case let .metadataRefreshFailed(seq, authoritativeRevision, _):
-            // The new pairing committed locally and already became authoritative. Never claim
-            // `.storageFailed` ("Your previous pairing was kept") — clear stale peer metadata,
-            // present `.pairedMetadataUnavailable`, and automatically retry through the coordinator
-            // (as well as via the visible Retry button) to restore Start once readable.
+            // The new pairing committed locally and already became authoritative. Preserve
+            // confirmation status keyed by committed revision independently of sheet presentation
+            // BEFORE checking `isSheetPresented`, so closing/dismissing the sheet before recovery
+            // keeps the warning once metadata reloads.
             if acceptSequence(seq) {
+                if authoritativeRevision == expectedRevision {
+                    unconfirmedMacConfirmationRevision = (unconfirmedPairDone && lastConfirmedConnectionRevision != expectedRevision)
+                        ? expectedRevision
+                        : nil
+                } else if authoritativeRevision != unconfirmedMacConfirmationRevision {
+                    unconfirmedMacConfirmationRevision = nil
+                }
                 if currentPeer?.revision != authoritativeRevision {
                     currentPeer = nil
-                    pendingMacConfirmation = false
                     onPeerUpdated(nil, false)
                 } else {
                     onPeerUpdated(currentPeer, pendingMacConfirmation)
@@ -885,14 +929,19 @@ final class iPadPairingController {
                 if authoritativeRevision != nil {
                     markNeedsMetadataRecovery()
                 }
+            } else if unconfirmedPairDone,
+                      currentPeer?.revision == expectedRevision,
+                      lastConfirmedConnectionRevision != expectedRevision
+            {
+                unconfirmedMacConfirmationRevision = expectedRevision
+                onPeerUpdated(currentPeer, true)
             }
             guard generation == attemptGeneration, isSheetPresented else { return }
             if authoritativeRevision == expectedRevision {
                 pendingMetadataRecoveryAttempt = PendingMetadataRecoveryAttempt(
                     generation: generation,
                     expectedRevision: expectedRevision,
-                    endpoint: endpoint,
-                    unconfirmedPairDone: unconfirmedPairDone
+                    endpoint: endpoint
                 )
                 setPairingModel(
                     PairingFlowModel(

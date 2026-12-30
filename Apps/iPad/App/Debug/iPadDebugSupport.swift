@@ -525,7 +525,12 @@ extension iPadAppComposer {
         let cmd = request["cmd"] as? String ?? ""
         switch cmd {
         case "ping":
-            return ["ok": true, "simTone": MicrophoneCapture.isSimulatorToneEnabled, "hostNs": DebugHostClock.nowNs()]
+            return [
+                "ok": true,
+                "pid": Int(getpid()),
+                "simTone": MicrophoneCapture.isSimulatorToneEnabled,
+                "hostNs": DebugHostClock.nowNs(),
+            ]
 
         case "state":
             let snap = runner.currentSnapshot()
@@ -551,6 +556,7 @@ extension iPadAppComposer {
             }
             return [
                 "ok": true,
+                "pid": Int(getpid()),
                 "monotonicMs": snap.nowMs,
                 "hostNs": DebugHostClock.nowNs(),
                 "simulatorTone": MicrophoneCapture.isSimulatorToneEnabled,

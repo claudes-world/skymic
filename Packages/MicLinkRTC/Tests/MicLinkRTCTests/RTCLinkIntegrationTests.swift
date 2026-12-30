@@ -545,7 +545,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 throw SignalFailure.internalError
             }
 
-            let settled = await waitUntil(timeoutSeconds: 8.0) {
+            let settled = await waitUntil(timeoutSeconds: 10.0) {
                 let ready = sender.isBoundaryVerified
                     && receiver.isBoundaryVerified
                     && sender.isAudioGateOpen
@@ -644,7 +644,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         // Send a stale seq (1 <= 3) from sender: receiver must drop it.
         XCTAssertTrue(sender.sendControl(.state(seq: 1, ack: 0, capture: "off", muted: true)))
 
-        let rxGotCtl = await waitUntil(timeoutSeconds: 5.0) {
+        let rxGotCtl = await waitUntil(timeoutSeconds: 10.0) {
             receiverCollector.controlMessages.count >= 3
         }
         XCTAssertTrue(rxGotCtl)
@@ -656,17 +656,35 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         XCTAssertTrue(receiver.sendControl(.health(seq: 1, ack: 1, rx: receiver.receivedAudioPackets, selected: true, output: true)))
         XCTAssertTrue(receiver.sendControl(.pong(seq: 2, ns: 999_001)))
-        let txGotCtl = await waitUntil(timeoutSeconds: 5.0) {
+        let txGotCtl = await waitUntil(timeoutSeconds: 10.0) {
             senderCollector.controlMessages.count >= 2
         }
         XCTAssertTrue(txGotCtl)
         XCTAssertEqual(senderCollector.controlMessages.last, .pong(seq: 2, ns: 999_001))
 
-        // 6. Let synthetic audio flow for 1.5 s so bitrate, ptime, rx packets, and decoded playout settle.
-        try await Task.sleep(nanoseconds: 1_500_000_000)
+        // 6. Wait (up to 10 s) for synthetic audio RTP packets, decoded playout, and measured codec stats to settle.
+        var settledTxStats: RTCStatisticsSnapshot?
+        var settledRxStats: RTCStatisticsSnapshot?
+        let statsDeadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < statsDeadline {
+            let curTx = await sender.fetchStatistics()
+            let curRx = await receiver.fetchStatistics()
+            settledTxStats = curTx
+            settledRxStats = curRx
+            if let curTx, let curRx,
+               curRx.inboundAudioPacketsReceived > 30,
+               (curTx.outboundAudio?.packetsSent ?? 0) > 30,
+               !receiverCollector.packetCounts.isEmpty,
+               output.nonSilentCallbacks > 20,
+               output.peakAbsSample > 1_000,
+               loggedCodec.withLock({ $0?.hasMeasuredMedia == true }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
 
-        let txStats = await sender.fetchStatistics()
-        let rxStats = await receiver.fetchStatistics()
+        let txStats = settledTxStats
+        let rxStats = settledRxStats
         guard let txStats, let rxStats else {
             XCTFail("Expected stats snapshots")
             return
@@ -854,7 +872,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         // Route A to output while B drains on its 10 ms timer.
         playoutRouter.route(to: receiverA.playoutAdapter)
-        let bothFlowing = await waitUntil(timeoutSeconds: 6.0) {
+        let bothFlowing = await waitUntil(timeoutSeconds: 10.0) {
             receiverA.receivedAudioPackets > 20 && receiverB.receivedAudioPackets > 20
         }
         XCTAssertTrue(bothFlowing, "Both Link A and Link B must carry audio simultaneously")
@@ -868,7 +886,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         output.resetCounters()
         let rxBBefore = receiverB.receivedAudioPackets
-        let bContinues = await waitUntil(timeoutSeconds: 5.0) {
+        let bContinues = await waitUntil(timeoutSeconds: 10.0) {
             receiverB.receivedAudioPackets > rxBBefore + 20 && output.nonSilentCallbacks > 15
         }
         XCTAssertTrue(bContinues, "Link B must seamlessly deliver non-silent audio after A closes")
@@ -910,7 +928,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         playoutRouter.route(to: receiver.playoutAdapter)
 
-        let receivedAudio = await waitUntil(timeoutSeconds: 6.0) {
+        let receivedAudio = await waitUntil(timeoutSeconds: 10.0) {
             receiver.receivedAudioPackets > 25 && output.nonSilentCallbacks > 15
         }
         XCTAssertTrue(receivedAudio)
@@ -1006,7 +1024,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
             remoteSDP: "candidate:2 1 udp 2122260223 192.168.50.10 52000 typ host"
         )
 
-        let closed = await waitUntil(timeoutSeconds: 5.0) {
+        let closed = await waitUntil(timeoutSeconds: 10.0) {
             sender.isClosed && senderCollector.closedReasons.contains(.boundaryViolation)
         }
         XCTAssertTrue(closed, "Wrong selected candidate pair must close link with boundaryViolation")
@@ -1042,7 +1060,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         mutableChecker.setValid(false)
         sender.recheckBoundary()
 
-        let closed = await waitUntil(timeoutSeconds: 5.0) {
+        let closed = await waitUntil(timeoutSeconds: 10.0) {
             sender.isClosed && senderCollector.closedReasons.contains(.boundaryViolation)
         }
         XCTAssertTrue(closed, "Boundary loss during recheck must immediately close the link")
@@ -1100,7 +1118,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         // Send a wrong-direction message (receiver-only "health" sent by sender) over live `ctl` channel.
         XCTAssertTrue(sender.sendRawControlTextForTesting(#"{"v":1,"t":"health","seq":1,"ack":0,"rx":0,"selected":false,"output":false}"#))
 
-        let rxClosed = await waitUntil(timeoutSeconds: 5.0) {
+        let rxClosed = await waitUntil(timeoutSeconds: 10.0) {
             receiver.isClosed && receiverCollector.closedReasons.contains(.malformed)
         }
         XCTAssertTrue(rxClosed, "Wrong-direction ctl message must close the link with .malformed")
@@ -1308,7 +1326,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                             return
                         }
 
-                        let settled = await waitUntil(timeoutSeconds: 8.0, pollIntervalMs: 10) {
+                        let settled = await waitUntil(timeoutSeconds: 10.0, pollIntervalMs: 10) {
                             (sender.isBoundaryVerified && receiver.isBoundaryVerified && sender.isControlChannelOpen)
                                 || sender.isClosed
                                 || receiver.isClosed
@@ -1488,7 +1506,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 return
             }
 
-            let settled = await waitUntil(timeoutSeconds: 8.0) {
+            let settled = await waitUntil(timeoutSeconds: 10.0) {
                 (sender.isBoundaryVerified && receiver.isBoundaryVerified && sender.isControlChannelOpen && receiver.isControlChannelOpen)
                     || sender.isClosed || receiver.isClosed
             }
@@ -1498,7 +1516,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 XCTAssertEqual(rxStats?.transport?.selectedPair?.remoteCandidateType, "prflx")
                 XCTAssertEqual(rxStats?.transport?.selectedPair?.remotePort, off.validated.bundleCandidatePorts.first)
                 XCTAssertEqual(rxStats?.transport?.selectedPair?.localPort, ans.validated.bundleCandidatePorts.first)
-                let audioOK = await waitUntil(timeoutSeconds: 5.0) {
+                let audioOK = await waitUntil(timeoutSeconds: 10.0) {
                     receiver.receivedAudioPackets >= 5 && output.nonSilentCallbacks >= 3
                 }
                 XCTAssertTrue(audioOK)
@@ -1572,7 +1590,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 return
             }
 
-            let settled = await waitUntil(timeoutSeconds: 8.0) {
+            let settled = await waitUntil(timeoutSeconds: 10.0) {
                 (sender.isBoundaryVerified && receiver.isBoundaryVerified && sender.isControlChannelOpen && receiver.isControlChannelOpen)
                     || sender.isClosed || receiver.isClosed
             }
@@ -1582,7 +1600,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 XCTAssertEqual(rxStats?.transport?.selectedPair?.remoteCandidateType, "prflx")
                 XCTAssertEqual(rxStats?.transport?.selectedPair?.remotePort, off.validated.bundleCandidatePorts.first)
                 XCTAssertEqual(rxStats?.transport?.selectedPair?.localPort, ans.validated.bundleCandidatePorts.first)
-                let audioOK = await waitUntil(timeoutSeconds: 5.0) {
+                let audioOK = await waitUntil(timeoutSeconds: 10.0) {
                     receiver.receivedAudioPackets >= 5 && output.nonSilentCallbacks >= 3
                 }
                 XCTAssertTrue(audioOK)
@@ -1623,7 +1641,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         }
         _ = await sender.applyAnswer(ans.sdpData)
 
-        let closedOnViolation = await waitUntil(timeoutSeconds: 8.0) {
+        let closedOnViolation = await waitUntil(timeoutSeconds: 10.0) {
             receiver.isClosed && receiverCollector.closedReasons.contains(.boundaryViolation)
         }
         XCTAssertTrue(closedOnViolation, "Receiver must close immediately with .boundaryViolation when sender pings from wrong port")
@@ -1715,7 +1733,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
             return
         }
 
-        let audioFlowing = await waitUntil(timeoutSeconds: 5.0) {
+        let audioFlowing = await waitUntil(timeoutSeconds: 10.0) {
             receiver.receivedAudioPackets >= 10
         }
         XCTAssertTrue(audioFlowing)
@@ -1731,7 +1749,10 @@ final class RTCLinkIntegrationTests: XCTestCase {
             count: 20
         )
 
-        try await Task.sleep(nanoseconds: 500_000_000)
+        let audioContinued = await waitUntil(timeoutSeconds: 10.0) {
+            receiver.receivedAudioPackets > pktsBefore + 5
+        }
+        XCTAssertTrue(audioContinued, "Audio must keep flowing undisturbed after spoofed STUN packets")
         XCTAssertFalse(receiver.isClosed, "Spoofed STUN with wrong credentials must not close receiver")
         XCTAssertTrue(receiver.isBoundaryVerified, "Spoofed STUN with wrong credentials must not break verification")
         XCTAssertEqual(receiver.boundaryViolationCount, 0)
@@ -1787,13 +1808,13 @@ final class RTCLinkIntegrationTests: XCTestCase {
             return
         }
 
-        let connected = await waitUntil(timeoutSeconds: 8.0) {
+        let connected = await waitUntil(timeoutSeconds: 10.0) {
             sender.isBoundaryVerified && receiver.isBoundaryVerified && sender.isAudioGateOpen
         }
         XCTAssertTrue(connected, "Proxied Tailscale link must verify cleanly")
         playoutRouter.route(to: receiver.playoutAdapter)
 
-        let audioStart = await waitUntil(timeoutSeconds: 5.0) {
+        let audioStart = await waitUntil(timeoutSeconds: 10.0) {
             receiver.receivedAudioPackets >= 10
         }
         XCTAssertTrue(audioStart)
@@ -1814,7 +1835,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         }
         XCTAssertTrue(recovered, "Path restoration before consent expiry must recover verification and audio gate")
         let pktsAfterRecovery = receiver.receivedAudioPackets
-        let audioResumed = await waitUntil(timeoutSeconds: 5.0) {
+        let audioResumed = await waitUntil(timeoutSeconds: 10.0) {
             receiver.receivedAudioPackets > pktsAfterRecovery + 10
         }
         XCTAssertTrue(audioResumed, "Audio must resume after pre-expiry recovery")

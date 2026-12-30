@@ -1323,6 +1323,1399 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         XCTAssertEqual(box.offersReceived.withLock { $0 }, 0, "Pre-sleep connection must never be able to submit an Offer after wake")
     }
 
+    /// sighang2 regression: tests the exact order sleep -> wake -> late pre-sleep identity result.
+    /// Sleep MUST supersede a running reconcile immediately (without waiting for its stalled identity query)
+    /// and invalidate its listener generation; wake starts a fresh identity query after sleep's stop barrier;
+    /// and a late pre-sleep identity result completing after wake MUST NOT restore or retain the old listener.
+    func testSleepImmediatelySupersedesRunningReconcileInvalidatesListenerAndRejectsLatePreSleepIdentityAfterWake() async throws {
+        final class FakePreSleepConn: SignalingConnection, @unchecked Sendable {
+            let connectionID = UUID()
+            let remoteIPv4Hint: String?
+            let boundary: LinkBoundary
+            private let lock = NSLock()
+            private var closed = false
+            private var inboundQueue: [WireFrame] = []
+            private var readWaiter: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?
+            private(set) var writtenFrames: [WireFrame] = []
+
+            init(boundary: LinkBoundary) {
+                self.boundary = boundary
+                self.remoteIPv4Hint = boundary.remoteAddress
+            }
+            var isClosedSnapshot: Bool { lock.withLock { closed } }
+            var recordedWrites: [WireFrame] { lock.withLock { writtenFrames } }
+
+            func pushInbound(_ frame: WireFrame) {
+                let waiter: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>? = lock.withLock {
+                    guard !closed else { return nil }
+                    if let w = readWaiter { readWaiter = nil; return w }
+                    inboundQueue.append(frame)
+                    return nil
+                }
+                waiter?.resume(returning: .success(frame))
+            }
+
+            func startAndResolveBoundary(timeoutMs: UInt64, interfaceProvider: any LocalInterfaceProvider) async -> Result<LinkBoundary, SignalFailure> {
+                lock.withLock { closed } ? .failure(.cancelled) : .success(boundary)
+            }
+            func connectAndResolveBoundary(timeoutMs: UInt64, interfaceProvider: any LocalInterfaceProvider) async -> SignalingConnectResult {
+                .connected(boundary)
+            }
+            func readFrame(timeoutMs: UInt64) async -> Result<WireFrame, SignalFailure> {
+                let immediate: Result<WireFrame, SignalFailure>? = lock.withLock {
+                    if closed { return .failure(.cancelled) }
+                    if !inboundQueue.isEmpty { return .success(inboundQueue.removeFirst()) }
+                    return nil
+                }
+                if let immediate { return immediate }
+                return await withCheckedContinuation { cont in
+                    let alreadyClosed: Bool = lock.withLock {
+                        if closed { return true }
+                        if !inboundQueue.isEmpty {
+                            let f = inboundQueue.removeFirst()
+                            cont.resume(returning: .success(f))
+                            return false
+                        }
+                        readWaiter = cont
+                        return false
+                    }
+                    if alreadyClosed { cont.resume(returning: .failure(.cancelled)) }
+                }
+            }
+            func writeFrame(_ frame: WireFrame, isFinal: Bool, timeoutMs: UInt64) async -> Result<Void, SignalFailure> {
+                lock.withLock {
+                    guard !closed else { return .failure(.cancelled) }
+                    writtenFrames.append(frame)
+                    return .success(())
+                }
+            }
+            func enqueueWriteFrame(_ frame: WireFrame, isFinal: Bool, timeoutMs: UInt64, completion: @escaping @Sendable (Result<Void, SignalFailure>) -> Void) {
+                let res: Result<Void, SignalFailure> = lock.withLock {
+                    guard !closed else { return .failure(.cancelled) }
+                    writtenFrames.append(frame)
+                    return .success(())
+                }
+                completion(res)
+            }
+            func startDisconnectWatch(onEvent: @escaping @Sendable (SignalFailure) -> Void) async -> SignalFailure? {
+                lock.withLock { closed ? .cancelled : nil }
+            }
+            func checkLiveBeforeTicketTransfer() -> SignalFailure? {
+                lock.withLock { closed ? .cancelled : nil }
+            }
+            func stopDisconnectWatch() {}
+            func close() {
+                let waiter: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>? = lock.withLock {
+                    closed = true
+                    let w = readWaiter
+                    readWaiter = nil
+                    return w
+                }
+                waiter?.resume(returning: .failure(.cancelled))
+            }
+            func closeAndWaitForDescriptorClosed() async { close() }
+        }
+
+        final class FakeTransport: SignalingTransportListener, @unchecked Sendable {
+            private let lock = NSLock()
+            var onNewConnection: (@Sendable (any SignalingConnection) -> Void)?
+            private(set) var stopped = false
+            func start(
+                onNewConnection: @escaping @Sendable (any SignalingConnection) -> Void,
+                onRuntimeFailure: @escaping @Sendable (String) -> Void
+            ) async -> Result<Void, SignalingBindError> {
+                lock.withLock { self.onNewConnection = onNewConnection }
+                return .success(())
+            }
+            func stop() async {
+                lock.withLock { stopped = true; onNewConnection = nil }
+            }
+            func inject(_ conn: any SignalingConnection) {
+                let cb = lock.withLock { onNewConnection }
+                cb?(conn)
+            }
+        }
+
+        final class FakeFactory: SignalingTransportListenerFactory, @unchecked Sendable {
+            private let lock = NSLock()
+            private var created: [FakeTransport] = []
+            func makeListener(localAddress: String, interfaceName: String, interfaceIndex: UInt32, port: UInt16) throws -> any SignalingTransportListener {
+                let t = FakeTransport()
+                lock.withLock { created.append(t) }
+                return t
+            }
+            var allCreated: [FakeTransport] { lock.withLock { created } }
+        }
+
+        // Stubborn identity provider: calls #2 (pre-sleep recheck) and #3 (post-wake) intentionally
+        // ignore cancellation and only resolve when explicitly released by the test, allowing exact
+        // ordering: sleep -> wake -> late pre-sleep identity result -> fresh post-wake identity result.
+        final class ScriptedIdentityProvider: TailscaleIdentityProvider, @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            private var enteredCalls: Set<Int> = []
+            private var waiters: [Int: CheckedContinuation<TailscaleIdentity, Error>] = [:]
+            let initialIdentity: TailscaleIdentity
+
+            init(initialIdentity: TailscaleIdentity) { self.initialIdentity = initialIdentity }
+
+            func hasEntered(call n: Int) -> Bool { lock.withLock { enteredCalls.contains(n) } }
+            func totalCalls() -> Int { lock.withLock { callCount } }
+
+            func release(call n: Int, with identity: TailscaleIdentity) {
+                let waiter = lock.withLock { waiters.removeValue(forKey: n) }
+                waiter?.resume(returning: identity)
+            }
+
+            func releaseAllPending(with identity: TailscaleIdentity) {
+                let all = lock.withLock { () -> [CheckedContinuation<TailscaleIdentity, Error>] in
+                    let values = Array(waiters.values)
+                    waiters.removeAll()
+                    return values
+                }
+                for w in all { w.resume(returning: identity) }
+            }
+
+            func currentIdentity() async throws -> TailscaleIdentity {
+                let n = lock.withLock { () -> Int in
+                    callCount += 1
+                    return callCount
+                }
+                if n == 1 {
+                    lock.withLock { _ = enteredCalls.insert(1) }
+                    return initialIdentity
+                }
+                return try await withCheckedThrowingContinuation { cont in
+                    lock.withLock {
+                        enteredCalls.insert(n)
+                        waiters[n] = cont
+                    }
+                }
+            }
+        }
+
+        struct FixedIfaceProvider: LocalInterfaceProvider {
+            let iface: LocalInterfaceAddress
+            func ipv4Interfaces() -> [LocalInterfaceAddress] { [iface] }
+        }
+
+        let localID = DeviceID(bytes: Array(UInt8(0x21)...UInt8(0x30)))!
+        let peerRevision = UUID()
+        let sharedKey = Data(repeating: 0x5B, count: 32)
+        let peerRecord = PeerRecord(id: peerID, revision: peerRevision, name: "iPad", key: sharedKey, endpoint: nil)!
+        let store = InMemoryPairingStore()
+        try store.replaceLocal(peerRecord)
+
+        let clock = FakeReceiverClock(startMs: 1_000)
+        let sigClock = ContinuousSignalingClock()
+        let alarms = FakeReceiverAlarmScheduler()
+        let rtcFactory = FakeReceiverRTCLinkFactory()
+        let router = FakePlayoutRouter()
+        let output = FakeReceiverOutput()
+
+        let preSleepIdentity = TailscaleIdentity(selfAddress: "100.64.10.1", peerAddresses: ["100.64.10.2"])!
+        let postWakeIdentity = TailscaleIdentity(selfAddress: "100.64.10.1", peerAddresses: ["100.64.10.2", "100.64.10.3"])!
+        let idProvider = ScriptedIdentityProvider(initialIdentity: preSleepIdentity)
+        defer { idProvider.releaseAllPending(with: postWakeIdentity) }
+
+        let ifProvider = FixedIfaceProvider(iface: LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.10.1"))
+        let listenerFactory = FakeFactory()
+        let executor = CoreCredentialExecutor(
+            localID: localID,
+            localName: "Mac",
+            store: store,
+            clock: sigClock,
+            callbacks: CoreServerCallbacks()
+        )
+
+        final class RunnerBox: @unchecked Sendable {
+            weak var runner: ReceiverEffectRunner?
+            let offersReceived = OSAllocatedUnfairLock<Int>(initialState: 0)
+        }
+        let box = RunnerBox()
+
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 5_000),
+            executor: executor,
+            identityProvider: idProvider,
+            interfaceProvider: ifProvider,
+            listenerFactory: listenerFactory,
+            clock: sigClock,
+            callbacks: SignalingListenerCallbacks(
+                onStateChange: { token, state, invalidLinks in
+                    box.runner?.send(.listener(token: token, state, invalidLinks: invalidLinks))
+                },
+                onListenerFailed: { token in
+                    box.runner?.send(.listenerFailed(token))
+                },
+                onBoundaryInvalidated: nil,
+                onOffer: { linkID, ticket, peer, rev, session, boundary, sdp in
+                    box.offersReceived.withLock { $0 += 1 }
+                    box.runner?.send(.offer(id: linkID, ticket: ticket, peer: peer, revision: rev, session: session, boundary: boundary, sdp: sdp))
+                },
+                onTicketCancelled: { linkID, ticket in
+                    box.runner?.send(.cancelled(id: linkID, ticket: ticket))
+                },
+                onReplied: { linkID, ticket, result in
+                    box.runner?.send(.replied(id: linkID, ticket: ticket, result))
+                }
+            )
+        )
+
+        let driver = ProductionReceiverSignalingDriver(listener: listener, executor: executor)
+        let runner = ReceiverEffectRunner(
+            signaling: driver,
+            rtcFactory: rtcFactory,
+            router: router,
+            output: output,
+            clock: clock,
+            alarmScheduler: alarms
+        )
+        box.runner = runner
+        defer {
+            runner.shutdown()
+            Task {
+                await listener.stop()
+                await executor.stop()
+            }
+        }
+
+        // 1. Boot succeeds on listener generation 1 and admits a pre-sleep connection through Hello -> Challenge.
+        runner.sendSync(.credential(active: peerRevision))
+        runner.sendSync(.boot(47_611))
+        let listening1 = await waitUntil {
+            if case .listening = runner.currentSnapshot().machine.state.listener { return true }
+            return false
+        }
+        XCTAssertTrue(listening1)
+        XCTAssertEqual(listenerFactory.allCreated.count, 1)
+
+        let connBoundary = LinkBoundary(local: "100.64.10.1", remote: "100.64.10.2", index: 11)
+        let preSleepConn = FakePreSleepConn(boundary: connBoundary)
+        let clientStore = InMemoryPairingStore()
+        let macRecord = PeerRecord(id: localID, revision: peerRevision, name: "Mac", key: sharedKey, endpoint: "100.64.10.1:47611")!
+        try clientStore.replaceLocal(macRecord)
+        let clientCodec = CoreClientSessionCodec(localID: peerID, pinnedPeer: macRecord, store: clientStore, clock: sigClock)
+        let helloFrame = try await clientCodec.encodeHello().get().frame
+        listenerFactory.allCreated[0].inject(preSleepConn)
+        preSleepConn.pushInbound(helloFrame)
+
+        let gotChallenge = await waitUntil { preSleepConn.recordedWrites.contains { $0.rawType == FrameType.challenge.rawValue } }
+        XCTAssertTrue(gotChallenge)
+        let challengeFrame = try XCTUnwrap(preSleepConn.recordedWrites.first { $0.rawType == FrameType.challenge.rawValue })
+        _ = try await clientCodec.verifyChallenge(challengeFrame, waitToken: 1).get()
+
+        // 2. Start a pre-sleep reconcile (pathChanged -> call #2) that remains stalled in Tailscale identity lookup.
+        runner.sendSync(.pathChanged)
+        let enteredPreSleepQuery = await waitUntil { idProvider.hasEntered(call: 2) }
+        XCTAssertTrue(enteredPreSleepQuery)
+
+        // 3. SLEEP: MUST supersede running reconcile AT ONCE and tear down/invalidate listener generation 1
+        //    WITHOUT waiting for call #2 to return!
+        runner.sendSync(.sleep)
+
+        let tornDownOnSleep = await waitUntil(timeoutSeconds: 1.0) {
+            listenerFactory.allCreated[0].stopped && preSleepConn.isClosedSnapshot
+        }
+        XCTAssertTrue(
+            tornDownOnSleep,
+            "Sleep must immediately supersede running reconcile and stop pre-sleep listener + connections while pre-sleep identity is still pending"
+        )
+        let stateDuringSleep = await listener.currentState
+        XCTAssertEqual(stateDuringSleep, .stopped)
+        let boundaryValidDuringSleep = await listener.isBoundaryValid(connBoundary)
+        XCTAssertFalse(boundaryValidDuringSleep, "Sleep must invalidate installed Tailscale identity before wake")
+
+        // 4. WAKE: Starts fresh post-wake reconcile (call #3), STILL while pre-sleep call #2 has not returned.
+        runner.sendSync(.wake)
+        let enteredPostWakeQuery = await waitUntil(timeoutSeconds: 1.5) { idProvider.hasEntered(call: 3) }
+        XCTAssertTrue(enteredPostWakeQuery, "Wake must start a fresh post-wake identity query after sleep's stop barrier")
+        XCTAssertEqual(listenerFactory.allCreated.count, 1, "No listener may be active before fresh post-wake identity succeeds")
+
+        // 5. LATE PRE-SLEEP IDENTITY RESULT (call #2 returns AFTER wake while call #3 is still pending):
+        //    MUST be ignored — must NOT install pre-sleep identity, must NOT restore or retain old listener!
+        idProvider.release(call: 2, with: preSleepIdentity)
+        try? await Task.sleep(for: .milliseconds(80))
+
+        let stateAfterLatePreSleep = await listener.currentState
+        XCTAssertEqual(stateAfterLatePreSleep, .stopped, "Late pre-sleep identity result after wake must never restore or start a listener")
+        let boundaryValidAfterLatePreSleep = await listener.isBoundaryValid(connBoundary)
+        XCTAssertFalse(boundaryValidAfterLatePreSleep, "Late pre-sleep identity result after wake must never install identity")
+        XCTAssertEqual(listenerFactory.allCreated.count, 1)
+
+        // Pre-sleep connection must still be dead and unable to submit an Offer.
+        let offerFrame = try await clientCodec.encodeOffer(session: UUID(), sdp: sampleSDP).get().frame
+        preSleepConn.pushInbound(offerFrame)
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(box.offersReceived.withLock { $0 }, 0)
+
+        // 6. Fresh post-wake identity result (call #3) succeeds -> creates brand-new listener generation 2.
+        idProvider.release(call: 3, with: postWakeIdentity)
+        let listeningAfterWake = await waitUntil(timeoutSeconds: 2.0) {
+            if case .listening = runner.currentSnapshot().machine.state.listener,
+               listenerFactory.allCreated.count == 2
+            {
+                return true
+            }
+            return false
+        }
+        XCTAssertTrue(listeningAfterWake, "Fresh post-wake identity result must start a new listener generation")
+        let newPeerBoundary = LinkBoundary(local: "100.64.10.1", remote: "100.64.10.3", index: 11)
+        let newPeerValidAfterWake = await listener.isBoundaryValid(newPeerBoundary)
+        XCTAssertTrue(newPeerValidAfterWake, "Post-wake listener must reflect fresh post-wake peer allowlist")
+    }
+
+    /// sighang3-review regression: a non-stop replacement reconcile arriving while an earlier reconcile
+    /// is inside its Tailscale identity request must NOT cancel its predecessor before the listener has
+    /// accepted the newer token, must NEVER treat cancellation as an identity failure or invalidate a
+    /// healthy identity, and must let pending pairing and Offer connections finish cleanly.
+    func testNonStopReplacementReconcileKeepsHealthyIdentityAndFinishesPendingPairingAndOffer() async throws {
+        final class FakePendingConn: SignalingConnection, @unchecked Sendable {
+            let connectionID = UUID()
+            let remoteIPv4Hint: String?
+            let boundary: LinkBoundary
+            private let lock = NSLock()
+            private var closed = false
+            private var inboundQueue: [WireFrame] = []
+            private var readWaiter: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?
+            private(set) var writtenFrames: [WireFrame] = []
+
+            init(boundary: LinkBoundary) {
+                self.boundary = boundary
+                self.remoteIPv4Hint = boundary.remoteAddress
+            }
+            var isClosedSnapshot: Bool { lock.withLock { closed } }
+            var recordedWrites: [WireFrame] { lock.withLock { writtenFrames } }
+
+            func pushInbound(_ frame: WireFrame) {
+                let waiter: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>? = lock.withLock {
+                    guard !closed else { return nil }
+                    if let w = readWaiter { readWaiter = nil; return w }
+                    inboundQueue.append(frame)
+                    return nil
+                }
+                waiter?.resume(returning: .success(frame))
+            }
+
+            func startAndResolveBoundary(timeoutMs: UInt64, interfaceProvider: any LocalInterfaceProvider) async -> Result<LinkBoundary, SignalFailure> {
+                lock.withLock { closed } ? .failure(.cancelled) : .success(boundary)
+            }
+            func connectAndResolveBoundary(timeoutMs: UInt64, interfaceProvider: any LocalInterfaceProvider) async -> SignalingConnectResult {
+                .connected(boundary)
+            }
+            func readFrame(timeoutMs: UInt64) async -> Result<WireFrame, SignalFailure> {
+                let immediate: Result<WireFrame, SignalFailure>? = lock.withLock {
+                    if closed { return .failure(.cancelled) }
+                    if !inboundQueue.isEmpty { return .success(inboundQueue.removeFirst()) }
+                    return nil
+                }
+                if let immediate { return immediate }
+                return await withCheckedContinuation { cont in
+                    let alreadyClosed: Bool = lock.withLock {
+                        if closed { return true }
+                        if !inboundQueue.isEmpty {
+                            let f = inboundQueue.removeFirst()
+                            cont.resume(returning: .success(f))
+                            return false
+                        }
+                        readWaiter = cont
+                        return false
+                    }
+                    if alreadyClosed { cont.resume(returning: .failure(.cancelled)) }
+                }
+            }
+            func writeFrame(_ frame: WireFrame, isFinal: Bool, timeoutMs: UInt64) async -> Result<Void, SignalFailure> {
+                lock.withLock {
+                    guard !closed else { return .failure(.cancelled) }
+                    writtenFrames.append(frame)
+                    return .success(())
+                }
+            }
+            func enqueueWriteFrame(_ frame: WireFrame, isFinal: Bool, timeoutMs: UInt64, completion: @escaping @Sendable (Result<Void, SignalFailure>) -> Void) {
+                let res: Result<Void, SignalFailure> = lock.withLock {
+                    guard !closed else { return .failure(.cancelled) }
+                    writtenFrames.append(frame)
+                    return .success(())
+                }
+                completion(res)
+            }
+            func startDisconnectWatch(onEvent: @escaping @Sendable (SignalFailure) -> Void) async -> SignalFailure? {
+                lock.withLock { closed ? .cancelled : nil }
+            }
+            func checkLiveBeforeTicketTransfer() -> SignalFailure? {
+                lock.withLock { closed ? .cancelled : nil }
+            }
+            func stopDisconnectWatch() {}
+            func close() {
+                let waiter: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>? = lock.withLock {
+                    closed = true
+                    let w = readWaiter
+                    readWaiter = nil
+                    return w
+                }
+                waiter?.resume(returning: .failure(.cancelled))
+            }
+            func closeAndWaitForDescriptorClosed() async { close() }
+        }
+
+        final class FakeTransport: SignalingTransportListener, @unchecked Sendable {
+            private let lock = NSLock()
+            var onNewConnection: (@Sendable (any SignalingConnection) -> Void)?
+            private(set) var stopped = false
+            func start(
+                onNewConnection: @escaping @Sendable (any SignalingConnection) -> Void,
+                onRuntimeFailure: @escaping @Sendable (String) -> Void
+            ) async -> Result<Void, SignalingBindError> {
+                lock.withLock { self.onNewConnection = onNewConnection }
+                return .success(())
+            }
+            func stop() async {
+                lock.withLock { stopped = true; onNewConnection = nil }
+            }
+            func inject(_ conn: any SignalingConnection) {
+                let cb = lock.withLock { onNewConnection }
+                cb?(conn)
+            }
+        }
+
+        final class FakeFactory: SignalingTransportListenerFactory, @unchecked Sendable {
+            private let lock = NSLock()
+            private var created: [FakeTransport] = []
+            func makeListener(localAddress: String, interfaceName: String, interfaceIndex: UInt32, port: UInt16) throws -> any SignalingTransportListener {
+                let t = FakeTransport()
+                lock.withLock { created.append(t) }
+                return t
+            }
+            var allCreated: [FakeTransport] { lock.withLock { created } }
+        }
+
+        final class CancellableIdentityProvider: TailscaleIdentityProvider, @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            private var enteredCalls: Set<Int> = []
+            private var cancelledCalls: Set<Int> = []
+            private var waiters: [Int: CheckedContinuation<TailscaleIdentity, Error>] = [:]
+            let identity: TailscaleIdentity
+
+            init(identity: TailscaleIdentity) { self.identity = identity }
+
+            func hasEntered(call n: Int) -> Bool { lock.withLock { enteredCalls.contains(n) } }
+            func wasCancelled(call n: Int) -> Bool { lock.withLock { cancelledCalls.contains(n) } }
+
+            func release(call n: Int, with value: TailscaleIdentity) {
+                let waiter = lock.withLock { waiters.removeValue(forKey: n) }
+                waiter?.resume(returning: value)
+            }
+
+            func releaseAllPending() {
+                let all = lock.withLock { () -> [CheckedContinuation<TailscaleIdentity, Error>] in
+                    let values = Array(waiters.values)
+                    waiters.removeAll()
+                    return values
+                }
+                for w in all { w.resume(returning: identity) }
+            }
+
+            func currentIdentity() async throws -> TailscaleIdentity {
+                let n = lock.withLock { () -> Int in
+                    callCount += 1
+                    return callCount
+                }
+                if n == 1 {
+                    lock.withLock { _ = enteredCalls.insert(1) }
+                    return identity
+                }
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { cont in
+                        let cancelNow: Bool = lock.withLock {
+                            enteredCalls.insert(n)
+                            if Task.isCancelled {
+                                cancelledCalls.insert(n)
+                                return true
+                            }
+                            waiters[n] = cont
+                            return false
+                        }
+                        if cancelNow {
+                            cont.resume(throwing: CancellationError())
+                        }
+                    }
+                } onCancel: {
+                    let waiter: CheckedContinuation<TailscaleIdentity, Error>? = lock.withLock {
+                        cancelledCalls.insert(n)
+                        return waiters.removeValue(forKey: n)
+                    }
+                    waiter?.resume(throwing: CancellationError())
+                }
+            }
+        }
+
+        final class GatedSignalingDriver: ReceiverSignalingDriving, @unchecked Sendable {
+            private let inner: ProductionReceiverSignalingDriver
+            private let gatedToken: UInt64
+            private let lock = NSLock()
+            private var reachedGatedToken = false
+            private var released = false
+            private var gateWaiter: CheckedContinuation<Void, Never>?
+
+            init(inner: ProductionReceiverSignalingDriver, gatedToken: UInt64) {
+                self.inner = inner
+                self.gatedToken = gatedToken
+            }
+
+            var didReachGatedToken: Bool { lock.withLock { reachedGatedToken } }
+
+            func releaseGate() {
+                let w = lock.withLock { () -> CheckedContinuation<Void, Never>? in
+                    released = true
+                    let c = gateWaiter
+                    gateWaiter = nil
+                    return c
+                }
+                w?.resume()
+            }
+
+            func reconcile(token: UInt64, port: UInt16?, activeLinkBoundaries: [UUID: LinkBoundary]) async {
+                if token == gatedToken, port != nil {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        let resumeNow: Bool = lock.withLock {
+                            reachedGatedToken = true
+                            if released { return true }
+                            gateWaiter = cont
+                            return false
+                        }
+                        if resumeNow { cont.resume() }
+                    }
+                }
+                await inner.reconcile(token: token, port: port, activeLinkBoundaries: activeLinkBoundaries)
+            }
+
+            func commitAnswer(
+                linkID: UUID,
+                ticket: UUID,
+                session: UUID,
+                sdp: Data,
+                commit: @escaping @Sendable (AnswerCommitContext) -> AnswerCommitDecision
+            ) async -> Result<Void, SignalFailure> {
+                await inner.commitAnswer(linkID: linkID, ticket: ticket, session: session, sdp: sdp, commit: commit)
+            }
+
+            func reject(
+                linkID: UUID,
+                ticket: UUID,
+                session: UUID,
+                reply: NonAnswerReply
+            ) async -> Result<Void, SignalFailure> {
+                await inner.reject(linkID: linkID, ticket: ticket, session: session, reply: reply)
+            }
+
+            func cancelAllPairing() async {
+                await inner.cancelAllPairing()
+            }
+        }
+
+        struct FixedIfaceProvider: LocalInterfaceProvider {
+            let iface: LocalInterfaceAddress
+            func ipv4Interfaces() -> [LocalInterfaceAddress] { [iface] }
+        }
+
+        let localID = DeviceID(bytes: Array(UInt8(0x21)...UInt8(0x30)))!
+        let newPairPeerID = DeviceID(bytes: Array(UInt8(0x71)...UInt8(0x80)))!
+        let peerRevision = UUID()
+        let sharedKey = Data(repeating: 0x5C, count: 32)
+        let peerRecord = PeerRecord(id: peerID, revision: peerRevision, name: "iPad", key: sharedKey, endpoint: nil)!
+        let store = InMemoryPairingStore()
+        try store.replaceLocal(peerRecord)
+
+        let clock = FakeReceiverClock(startMs: 1_000)
+        let sigClock = ContinuousSignalingClock()
+        let alarms = FakeReceiverAlarmScheduler()
+        let rtcFactory = FakeReceiverRTCLinkFactory()
+        let router = FakePlayoutRouter()
+        let output = FakeReceiverOutput()
+
+        let answerEntered = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let answerCont = OSAllocatedUnfairLock<CheckedContinuation<Result<Data, SignalFailure>, Never>?>(initialState: nil)
+        let answerSDP = sampleSDP
+        rtcFactory.onCreate = { link in
+            link.answerHandler = { _ in
+                await withCheckedContinuation { (cont: CheckedContinuation<Result<Data, SignalFailure>, Never>) in
+                    answerCont.withLock { $0 = cont }
+                    answerEntered.withLock { $0 = true }
+                }
+            }
+        }
+        defer {
+            answerCont.withLock { c -> CheckedContinuation<Result<Data, SignalFailure>, Never>? in let v = c; c = nil; return v }?.resume(returning: .failure(.cancelled))
+        }
+
+        let healthyIdentity = TailscaleIdentity(selfAddress: "100.64.10.1", peerAddresses: ["100.64.10.2"])!
+        let idProvider = CancellableIdentityProvider(identity: healthyIdentity)
+        defer { idProvider.releaseAllPending() }
+
+        let ifProvider = FixedIfaceProvider(iface: LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.10.1"))
+        let listenerFactory = FakeFactory()
+        let executor = CoreCredentialExecutor(
+            localID: localID,
+            localName: "Mac",
+            store: store,
+            clock: sigClock,
+            callbacks: CoreServerCallbacks()
+        )
+
+        final class RunnerBox: @unchecked Sendable {
+            weak var runner: ReceiverEffectRunner?
+            let stateHistory = OSAllocatedUnfairLock<[(UInt64, ListenerState)]>(initialState: [])
+        }
+        let box = RunnerBox()
+
+        let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 5_000),
+            executor: executor,
+            identityProvider: idProvider,
+            interfaceProvider: ifProvider,
+            listenerFactory: listenerFactory,
+            clock: sigClock,
+            callbacks: SignalingListenerCallbacks(
+                onStateChange: { token, state, invalidLinks in
+                    box.stateHistory.withLock { $0.append((token, state)) }
+                    box.runner?.send(.listener(token: token, state, invalidLinks: invalidLinks))
+                },
+                onListenerFailed: { token in
+                    box.runner?.send(.listenerFailed(token))
+                },
+                onBoundaryInvalidated: nil,
+                onOffer: { linkID, ticket, peer, rev, session, boundary, sdp in
+                    box.runner?.send(.offer(id: linkID, ticket: ticket, peer: peer, revision: rev, session: session, boundary: boundary, sdp: sdp))
+                },
+                onTicketCancelled: { linkID, ticket in
+                    box.runner?.send(.cancelled(id: linkID, ticket: ticket))
+                },
+                onReplied: { linkID, ticket, result in
+                    box.runner?.send(.replied(id: linkID, ticket: ticket, result))
+                }
+            )
+        )
+
+        let gatedDriver = GatedSignalingDriver(
+            inner: ProductionReceiverSignalingDriver(listener: listener, executor: executor),
+            gatedToken: 3
+        )
+        defer { gatedDriver.releaseGate() }
+
+        let runner = ReceiverEffectRunner(
+            signaling: gatedDriver,
+            rtcFactory: rtcFactory,
+            router: router,
+            output: output,
+            clock: clock,
+            alarmScheduler: alarms
+        )
+        box.runner = runner
+        defer {
+            runner.shutdown()
+            Task {
+                await listener.stop()
+                await executor.stop()
+            }
+        }
+
+        // 1. Boot listener (token 1) and wait until listening with healthy identity.
+        runner.sendSync(.credential(active: peerRevision))
+        runner.sendSync(.boot(47_611))
+        let listening1 = await waitUntil {
+            if case .listening = runner.currentSnapshot().machine.state.listener { return true }
+            return false
+        }
+        XCTAssertTrue(listening1)
+        XCTAssertEqual(listenerFactory.allCreated.count, 1)
+
+        let connBoundary = LinkBoundary(local: "100.64.10.1", remote: "100.64.10.2", index: 11)
+
+        // 2. Start a pending pairing exchange (PairInit -> PairResp, awaiting PairConfirmI).
+        let issuedCode = try await executor.issuePairingCode()
+        let pairClientStore = InMemoryPairingStore()
+        let endpoint = try PairingEndpoint.parse("100.64.10.1:47611", allowDefaultPort: true)
+        let pairClientCodec = CoreClientPairingCodec(
+            localID: newPairPeerID,
+            localName: "New iPad",
+            endpoint: endpoint,
+            code: issuedCode.code,
+            store: pairClientStore,
+            clock: sigClock
+        )
+        let pairInitOutbound = try await pairClientCodec.encodePairInit().get()
+        let pairConn = FakePendingConn(boundary: connBoundary)
+        listenerFactory.allCreated[0].inject(pairConn)
+        pairConn.pushInbound(pairInitOutbound.frame)
+
+        let gotPairResp = await waitUntil {
+            pairConn.recordedWrites.contains { $0.rawType == FrameType.pairResp.rawValue }
+        }
+        XCTAssertTrue(gotPairResp, "Pairing exchange must reach pending state after PairResp")
+        let pairRespFrame = try XCTUnwrap(pairConn.recordedWrites.first { $0.rawType == FrameType.pairResp.rawValue })
+
+        // 3. Start a pending authenticated Offer (Hello -> Challenge -> Offer, held awaiting Answer commit).
+        let sessionClientStore = InMemoryPairingStore()
+        let macRecord = PeerRecord(id: localID, revision: peerRevision, name: "Mac", key: sharedKey, endpoint: "100.64.10.1:47611")!
+        try sessionClientStore.replaceLocal(macRecord)
+        let sessionClientCodec = CoreClientSessionCodec(localID: peerID, pinnedPeer: macRecord, store: sessionClientStore, clock: sigClock)
+        let helloOutbound = try await sessionClientCodec.encodeHello().get()
+        let offerConn = FakePendingConn(boundary: connBoundary)
+        listenerFactory.allCreated[0].inject(offerConn)
+        offerConn.pushInbound(helloOutbound.frame)
+
+        let gotChallenge = await waitUntil {
+            offerConn.recordedWrites.contains { $0.rawType == FrameType.challenge.rawValue }
+        }
+        XCTAssertTrue(gotChallenge)
+        let challengeFrame = try XCTUnwrap(offerConn.recordedWrites.first { $0.rawType == FrameType.challenge.rawValue })
+        _ = try await sessionClientCodec.verifyChallenge(challengeFrame, waitToken: helloOutbound.wait.token).get()
+
+        let offerOutbound = try await sessionClientCodec.encodeOffer(session: UUID(), sdp: sampleSDP).get()
+        offerConn.pushInbound(offerOutbound.frame)
+
+        let offerHeld = await waitUntil { answerEntered.withLock { $0 } }
+        XCTAssertTrue(offerHeld, "Authenticated Offer must be held pending Answer preparation")
+        let ticketsBeforeReconcile = await listener.pendingTicketCount
+        XCTAssertEqual(ticketsBeforeReconcile, 1)
+
+        // 4. First non-stop reconcile (token 2) enters its Tailscale identity request and pauses there.
+        runner.sendSync(.pathChanged)
+        let enteredReconcile1 = await waitUntil { idProvider.hasEntered(call: 2) }
+        XCTAssertTrue(enteredReconcile1)
+
+        // 5. Second non-stop replacement reconcile (token 3) arrives while token 2 is inside its identity request,
+        //    held just before `listener.reconcile(token: 3)` accepts the newer token.
+        runner.sendSync(.pathChanged)
+        let reachedToken3 = await waitUntil { gatedDriver.didReachGatedToken }
+        XCTAssertTrue(reachedToken3)
+
+        // Give any eager predecessor cancellation a window to misfire before token 3 enters the listener.
+        try? await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertFalse(
+            idProvider.wasCancelled(call: 2),
+            "Non-stop replacement reconcile must NOT cancel its predecessor before listener accepts the newer token"
+        )
+        let validBeforeAccept = await listener.isBoundaryValid(connBoundary)
+        XCTAssertTrue(validBeforeAccept, "Healthy identity must stay valid before newer reconcile token is accepted")
+        XCTAssertFalse(pairConn.isClosedSnapshot, "Pending pairing connection must stay open")
+        XCTAssertFalse(offerConn.isClosedSnapshot, "Pending Offer connection must stay open")
+        let ticketsBeforeAccept = await listener.pendingTicketCount
+        XCTAssertEqual(ticketsBeforeAccept, 1, "Pending Offer ticket must remain held")
+
+        // 6. Now let token 3 enter `SignalingListener.beginReconcile(token: 3)`: it advances the generation first,
+        //    then cancels token 2's identity request without invalidating the healthy identity.
+        gatedDriver.releaseGate()
+
+        let token2CancelledAndToken3Entered = await waitUntil(timeoutSeconds: 2.0) {
+            idProvider.wasCancelled(call: 2) && idProvider.hasEntered(call: 3)
+        }
+        XCTAssertTrue(
+            token2CancelledAndToken3Entered,
+            "beginReconcile(token: 3) must advance generation, cancel token 2's identity request, and start token 3's request"
+        )
+        try? await Task.sleep(for: .milliseconds(40))
+
+        let validWhileToken3InFlight = await listener.isBoundaryValid(connBoundary)
+        XCTAssertTrue(validWhileToken3InFlight, "Cancelled predecessor must never invalidate healthy identity")
+        XCTAssertFalse(pairConn.isClosedSnapshot, "Pending pairing connection must stay open after predecessor cancellation")
+        XCTAssertFalse(offerConn.isClosedSnapshot, "Pending Offer connection must stay open after predecessor cancellation")
+        let ticketsWhileToken3InFlight = await listener.pendingTicketCount
+        XCTAssertEqual(ticketsWhileToken3InFlight, 1)
+
+        // Complete token 3's identity request with the same healthy identity.
+        idProvider.release(call: 3, with: healthyIdentity)
+        let token3Reported = await waitUntil(timeoutSeconds: 2.0) {
+            box.stateHistory.withLock { history in
+                history.contains { tok, st in
+                    guard tok == 3 else { return false }
+                    if case .listening = st { return true }
+                    return false
+                }
+            }
+        }
+        XCTAssertTrue(token3Reported, "Replacement reconcile (token 3) must report .listening")
+
+        let sawUnavailable = box.stateHistory.withLock { history in
+            history.contains { _, st in
+                if case .unavailable = st { return true }
+                return false
+            }
+        }
+        XCTAssertFalse(sawUnavailable, "Cancelled predecessor must never report .unavailable")
+        XCTAssertEqual(listenerFactory.allCreated.count, 1, "Unchanged target must keep listener generation 1 undisturbed")
+        XCTAssertFalse(listenerFactory.allCreated[0].stopped)
+        let validAfterToken3 = await listener.isBoundaryValid(connBoundary)
+        XCTAssertTrue(validAfterToken3)
+
+        // 7. Finish the pending Offer connection cleanly (signed Answer delivered and verified).
+        answerCont.withLock { c -> CheckedContinuation<Result<Data, SignalFailure>, Never>? in let v = c; c = nil; return v }?.resume(returning: .success(answerSDP))
+
+        let gotAnswer = await waitUntil(timeoutSeconds: 2.0) {
+            offerConn.recordedWrites.contains { $0.rawType == FrameType.answer.rawValue }
+        }
+        XCTAssertTrue(gotAnswer, "Pending Offer connection must finish with a signed Answer")
+        let answerFrame = try XCTUnwrap(offerConn.recordedWrites.first { $0.rawType == FrameType.answer.rawValue })
+        let verifiedSDP = try await sessionClientCodec.verifyOfferReply(answerFrame, waitToken: offerOutbound.wait.token).get()
+        XCTAssertEqual(verifiedSDP, answerSDP)
+
+        // 8. Finish the pending pairing exchange cleanly (PairConfirmI -> PairConfirmR -> PairDone -> promoted).
+        guard case let .sendAndContinue(confirmIFrame, confirmIWait) = await pairClientCodec.handleServerFrame(
+            pairRespFrame,
+            waitToken: pairInitOutbound.wait.token
+        ) else {
+            return XCTFail("Expected PairConfirmI after PairResp")
+        }
+        pairConn.pushInbound(confirmIFrame)
+
+        let gotPairConfirmR = await waitUntil(timeoutSeconds: 2.0) {
+            pairConn.recordedWrites.contains { $0.rawType == FrameType.pairConfirmR.rawValue }
+        }
+        XCTAssertTrue(gotPairConfirmR, "Pending pairing exchange must receive PairConfirmR")
+        let pairConfirmRFrame = try XCTUnwrap(pairConn.recordedWrites.first { $0.rawType == FrameType.pairConfirmR.rawValue })
+
+        guard case let .commitAndSendPairDone(_, pairDoneFrame) = await pairClientCodec.handleServerFrame(
+            pairConfirmRFrame,
+            waitToken: confirmIWait.token
+        ) else {
+            return XCTFail("Expected commitAndSendPairDone after PairConfirmR")
+        }
+        pairConn.pushInbound(pairDoneFrame)
+
+        let pairingPromoted = await waitUntil(timeoutSeconds: 2.0) {
+            guard let loaded = try? store.load() else { return false }
+            return loaded.active.contains { $0.id == newPairPeerID && $0.name == "New iPad" }
+        }
+        XCTAssertTrue(pairingPromoted, "Pending pairing exchange must finish and promote the newly paired device")
+    }
+
+    /// Fake signaling driver that NEVER cancels any in-flight `reconcile` call on its own
+    /// (neither on stop nor on a newer non-stop reconcile). Only Swift Task cancellation
+    /// driven by `ReceiverEffectRunner` can end a hanging call.
+    private final class NonCancellingFakeSignaling: ReceiverSignalingDriving, @unchecked Sendable {
+        private struct State {
+            var hangNonStop: Bool
+            var enteredNonStopTokens: Set<UInt64> = []
+            var cancelledNonStopTokens: Set<UInt64> = []
+            var finishedNonStopTokens: Set<UInt64> = []
+            var completedNonStopCount: Int = 0
+            var stopTokens: [UInt64] = []
+            var hangingContinuations: [UInt64: CheckedContinuation<Void, Never>] = [:]
+            var finishWaiters: [UInt64: [CheckedContinuation<Void, Never>]] = [:]
+        }
+
+        private let state: OSAllocatedUnfairLock<State>
+
+        init(hangNonStop: Bool) {
+            self.state = OSAllocatedUnfairLock(initialState: State(hangNonStop: hangNonStop))
+        }
+
+        func hasEnteredNonStop(token: UInt64) -> Bool {
+            state.withLock { $0.enteredNonStopTokens.contains(token) }
+        }
+
+        func wasCancelledNonStop(token: UInt64) -> Bool {
+            state.withLock { $0.cancelledNonStopTokens.contains(token) }
+        }
+
+        func hasFinishedNonStop(token: UInt64) -> Bool {
+            state.withLock { $0.finishedNonStopTokens.contains(token) }
+        }
+
+        var completedNonStopCount: Int {
+            state.withLock { $0.completedNonStopCount }
+        }
+
+        var observedStopTokens: [UInt64] {
+            state.withLock { $0.stopTokens }
+        }
+
+        /// Teardown-only escape hatch so a failing test never leaks suspended tasks.
+        func releaseAllHangingForTeardown() {
+            let conts = state.withLock { s -> [CheckedContinuation<Void, Never>] in
+                let values = Array(s.hangingContinuations.values)
+                s.hangingContinuations.removeAll()
+                return values
+            }
+            for cont in conts {
+                cont.resume()
+            }
+        }
+
+        func waitUntilFinished(token: UInt64) async {
+            await withCheckedContinuation { cont in
+                let alreadyFinished = state.withLock { s -> Bool in
+                    if s.finishedNonStopTokens.contains(token) {
+                        return true
+                    }
+                    s.finishWaiters[token, default: []].append(cont)
+                    return false
+                }
+                if alreadyFinished {
+                    cont.resume()
+                }
+            }
+        }
+
+        func reconcile(token: UInt64, port: UInt16?, activeLinkBoundaries: [UUID: LinkBoundary]) async {
+            guard port != nil else {
+                // Intentionally does NOT cancel any hanging non-stop call.
+                state.withLock { $0.stopTokens.append(token) }
+                return
+            }
+
+            let shouldHang = state.withLock { s -> Bool in
+                s.enteredNonStopTokens.insert(token)
+                return s.hangNonStop
+            }
+
+            if shouldHang {
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        let alreadyCancelled = state.withLock { s -> Bool in
+                            if Task.isCancelled || s.cancelledNonStopTokens.contains(token) {
+                                s.cancelledNonStopTokens.insert(token)
+                                return true
+                            }
+                            s.hangingContinuations[token] = cont
+                            return false
+                        }
+                        if alreadyCancelled {
+                            cont.resume()
+                        }
+                    }
+                } onCancel: {
+                    let cont = state.withLock { s -> CheckedContinuation<Void, Never>? in
+                        s.cancelledNonStopTokens.insert(token)
+                        return s.hangingContinuations.removeValue(forKey: token)
+                    }
+                    cont?.resume()
+                }
+            }
+
+            let finishWaiters = state.withLock { s -> [CheckedContinuation<Void, Never>] in
+                s.finishedNonStopTokens.insert(token)
+                s.completedNonStopCount += 1
+                return s.finishWaiters.removeValue(forKey: token) ?? []
+            }
+            for waiter in finishWaiters {
+                waiter.resume()
+            }
+        }
+
+        func commitAnswer(
+            linkID: UUID,
+            ticket: UUID,
+            session: UUID,
+            sdp: Data,
+            commit: @escaping @Sendable (AnswerCommitContext) -> AnswerCommitDecision
+        ) async -> Result<Void, SignalFailure> {
+            .failure(.cancelled)
+        }
+
+        func reject(
+            linkID: UUID,
+            ticket: UUID,
+            session: UUID,
+            reply: NonAnswerReply
+        ) async -> Result<Void, SignalFailure> {
+            .success(())
+        }
+
+        func cancelAllPairing() async {}
+    }
+
+    #if DEBUG
+    /// Regression (a): sleep while a reconcile hangs cancels its runner task at once, even when
+    /// the signaling driver itself cancels nothing.
+    func testListenTaskCancelledImmediatelyOnSleepWhileReconcileHangs() async {
+        let signaling = NonCancellingFakeSignaling(hangNonStop: true)
+        let runner = ReceiverEffectRunner(
+            signaling: signaling,
+            rtcFactory: FakeReceiverRTCLinkFactory(),
+            router: FakePlayoutRouter(),
+            output: FakeReceiverOutput(),
+            clock: FakeReceiverClock(startMs: 1_000),
+            alarmScheduler: FakeReceiverAlarmScheduler()
+        )
+        defer {
+            runner.setDebugListenTaskStoreHooks()
+            runner.shutdown()
+            signaling.releaseAllHangingForTeardown()
+        }
+
+        let storedTokens = OSAllocatedUnfairLock<Set<UInt64>>(initialState: [])
+        runner.setDebugListenTaskStoreHooks(afterStore: { token in
+            storedTokens.withLock { _ = $0.insert(token) }
+        })
+
+        runner.sendSync(.boot(47_611))
+        let enteredAndStored = await waitUntil(timeoutSeconds: 2.0) {
+            signaling.hasEnteredNonStop(token: 1) && storedTokens.withLock { $0.contains(1) }
+        }
+        XCTAssertTrue(enteredAndStored)
+        XCTAssertFalse(signaling.wasCancelledNonStop(token: 1))
+
+        runner.sendSync(.sleep)
+
+        let cancelledAtOnce = await waitUntil(timeoutSeconds: 1.0) {
+            signaling.wasCancelledNonStop(token: 1) && signaling.hasFinishedNonStop(token: 1)
+        }
+        XCTAssertTrue(cancelledAtOnce, "Sleep must cancel the hanging reconcile task in the runner at once")
+
+        let stopObserved = await waitUntil(timeoutSeconds: 1.0) {
+            signaling.observedStopTokens.contains(2)
+        }
+        XCTAssertTrue(stopObserved)
+        XCTAssertEqual(runner.testingActiveListenTaskCount, 0)
+    }
+
+    /// Regression (b): quit (`shutdown()`) and `deinit` invalidation while a reconcile hangs cancel
+    /// its runner task at once, even when the signaling driver itself cancels nothing.
+    func testListenTaskCancelledImmediatelyOnQuitWhileReconcileHangs() async {
+        // 1. Explicit quit via `shutdown()`.
+        do {
+            let signaling = NonCancellingFakeSignaling(hangNonStop: true)
+            let runner = ReceiverEffectRunner(
+                signaling: signaling,
+                rtcFactory: FakeReceiverRTCLinkFactory(),
+                router: FakePlayoutRouter(),
+                output: FakeReceiverOutput(),
+                clock: FakeReceiverClock(startMs: 1_000),
+                alarmScheduler: FakeReceiverAlarmScheduler()
+            )
+            defer {
+                runner.setDebugListenTaskStoreHooks()
+                runner.shutdown()
+                signaling.releaseAllHangingForTeardown()
+            }
+
+            let storedTokens = OSAllocatedUnfairLock<Set<UInt64>>(initialState: [])
+            runner.setDebugListenTaskStoreHooks(afterStore: { token in
+                storedTokens.withLock { _ = $0.insert(token) }
+            })
+
+            runner.sendSync(.boot(47_611))
+            let enteredAndStored = await waitUntil(timeoutSeconds: 2.0) {
+                signaling.hasEnteredNonStop(token: 1) && storedTokens.withLock { $0.contains(1) }
+            }
+            XCTAssertTrue(enteredAndStored)
+            XCTAssertFalse(signaling.wasCancelledNonStop(token: 1))
+
+            _ = runner.shutdown()
+
+            let cancelledAtOnce = await waitUntil(timeoutSeconds: 1.0) {
+                signaling.wasCancelledNonStop(token: 1) && signaling.hasFinishedNonStop(token: 1)
+            }
+            XCTAssertTrue(cancelledAtOnce, "Quit (shutdown) must cancel the hanging reconcile task in the runner at once")
+            XCTAssertEqual(runner.testingActiveListenTaskCount, 0)
+        }
+
+        // 2. Implicit invalidation via `deinit`.
+        do {
+            let signaling = NonCancellingFakeSignaling(hangNonStop: true)
+            defer { signaling.releaseAllHangingForTeardown() }
+
+            let storedTokens = OSAllocatedUnfairLock<Set<UInt64>>(initialState: [])
+            var runner: ReceiverEffectRunner? = ReceiverEffectRunner(
+                signaling: signaling,
+                rtcFactory: FakeReceiverRTCLinkFactory(),
+                router: FakePlayoutRouter(),
+                output: FakeReceiverOutput(),
+                clock: FakeReceiverClock(startMs: 1_000),
+                alarmScheduler: FakeReceiverAlarmScheduler()
+            )
+            runner?.setDebugListenTaskStoreHooks(afterStore: { token in
+                storedTokens.withLock { _ = $0.insert(token) }
+            })
+            runner?.sendSync(.boot(47_611))
+            let enteredAndStored = await waitUntil(timeoutSeconds: 2.0) {
+                signaling.hasEnteredNonStop(token: 1) && storedTokens.withLock { $0.contains(1) }
+            }
+            XCTAssertTrue(enteredAndStored)
+            XCTAssertFalse(signaling.wasCancelledNonStop(token: 1))
+
+            runner = nil
+
+            let cancelledOnDeinit = await waitUntil(timeoutSeconds: 1.0) {
+                signaling.wasCancelledNonStop(token: 1) && signaling.hasFinishedNonStop(token: 1)
+            }
+            XCTAssertTrue(cancelledOnDeinit, "Runner invalidation on deinit must cancel the hanging reconcile task at once")
+        }
+    }
+
+    /// Regression (c): a stop arriving between reservation and storing clears the reservation and
+    /// causes storing to cancel the hanging reconcile task without inserting it.
+    func testListenTaskCancelledWhenStopArrivesBetweenReservationAndStoring() async {
+        let signaling = NonCancellingFakeSignaling(hangNonStop: true)
+        let runner = ReceiverEffectRunner(
+            signaling: signaling,
+            rtcFactory: FakeReceiverRTCLinkFactory(),
+            router: FakePlayoutRouter(),
+            output: FakeReceiverOutput(),
+            clock: FakeReceiverClock(startMs: 1_000),
+            alarmScheduler: FakeReceiverAlarmScheduler()
+        )
+
+        let gateState = OSAllocatedUnfairLock<(entered: Bool, released: Bool, continuation: CheckedContinuation<Void, Never>?)>(
+            initialState: (false, false, nil)
+        )
+        let releaseGate: @Sendable () -> Void = {
+            let cont = gateState.withLock { s -> CheckedContinuation<Void, Never>? in
+                s.released = true
+                let c = s.continuation
+                s.continuation = nil
+                return c
+            }
+            cont?.resume()
+        }
+
+        defer {
+            releaseGate()
+            runner.setDebugListenTaskStoreHooks()
+            runner.shutdown()
+            signaling.releaseAllHangingForTeardown()
+        }
+
+        let afterStoreSnapshot = OSAllocatedUnfairLock<(fired: Bool, cancelledAtAfterStore: Bool, countAtAfterStore: Int)>(
+            initialState: (false, false, -1)
+        )
+
+        runner.setDebugListenTaskStoreHooks(
+            beforeStore: { token in
+                guard token == 1 else { return }
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    let alreadyReleased = gateState.withLock { s -> Bool in
+                        s.entered = true
+                        if s.released { return true }
+                        s.continuation = cont
+                        return false
+                    }
+                    if alreadyReleased {
+                        cont.resume()
+                    }
+                }
+            },
+            afterStore: { [weak runner] token in
+                guard token == 1 else { return }
+                let cancelledNow = signaling.wasCancelledNonStop(token: 1)
+                let countNow = runner?.testingActiveListenTaskCount ?? -1
+                afterStoreSnapshot.withLock {
+                    $0 = (true, cancelledNow, countNow)
+                }
+            }
+        )
+
+        runner.sendSync(.boot(47_611))
+
+        let pausedBetweenReserveAndStore = await waitUntil(timeoutSeconds: 2.0) {
+            gateState.withLock { $0.entered } && signaling.hasEnteredNonStop(token: 1)
+        }
+        XCTAssertTrue(pausedBetweenReserveAndStore)
+
+        // Before the stop, the reservation slot MUST be present in the runner's collection.
+        XCTAssertEqual(
+            runner.testingActiveListenTaskCount,
+            1,
+            "Reservation must be stored before the task handle is written (fails if dictionary subscript assigns nil)"
+        )
+        XCTAssertFalse(signaling.wasCancelledNonStop(token: 1))
+
+        // Stop arrives between reservation and storing: clears reservation; task cannot be cancelled until store checks it.
+        runner.sendSync(.sleep)
+        XCTAssertEqual(runner.testingActiveListenTaskCount, 0, "Stop must clear the reserved entry")
+        XCTAssertFalse(signaling.wasCancelledNonStop(token: 1))
+
+        // Release consumer loop to run the store check.
+        releaseGate()
+
+        let cancelledAndFinished = await waitUntil(timeoutSeconds: 1.0) {
+            afterStoreSnapshot.withLock { $0.fired }
+                && signaling.wasCancelledNonStop(token: 1)
+                && signaling.hasFinishedNonStop(token: 1)
+        }
+        XCTAssertTrue(cancelledAndFinished, "Storing after a stop cleared the reservation must cancel the hanging task")
+
+        let snap = afterStoreSnapshot.withLock { $0 }
+        XCTAssertEqual(snap.countAtAfterStore, 0, "Task cancelled at store time must never be stored in activeListenTasks")
+        XCTAssertTrue(snap.cancelledAtAfterStore, "Store check itself must cancel the task before subsequent stream commands")
+
+        let stopObserved = await waitUntil(timeoutSeconds: 1.0) {
+            signaling.observedStopTokens.contains(2)
+        }
+        XCTAssertTrue(stopObserved)
+        XCTAssertEqual(runner.testingActiveListenTaskCount, 0)
+    }
+
+    /// Regression (d) + early-completion order: when a task finishes before storing, it is never
+    /// leaked into the collection, and after 1,000 finished reconciles the collection is empty.
+    func testActiveListenTasksEmptyAfterEarlyCompletionAndOneThousandFinishedReconciles() async {
+        // 1. Task ends BEFORE it is stored -> store check must not insert or leak the finished task.
+        do {
+            let signaling = NonCancellingFakeSignaling(hangNonStop: false)
+            let runner = ReceiverEffectRunner(
+                signaling: signaling,
+                rtcFactory: FakeReceiverRTCLinkFactory(),
+                router: FakePlayoutRouter(),
+                output: FakeReceiverOutput(),
+                clock: FakeReceiverClock(startMs: 1_000),
+                alarmScheduler: FakeReceiverAlarmScheduler()
+            )
+
+            let gateState = OSAllocatedUnfairLock<(entered: Bool, released: Bool, continuation: CheckedContinuation<Void, Never>?)>(
+                initialState: (false, false, nil)
+            )
+            let releaseGate: @Sendable () -> Void = {
+                let cont = gateState.withLock { s -> CheckedContinuation<Void, Never>? in
+                    s.released = true
+                    let c = s.continuation
+                    s.continuation = nil
+                    return c
+                }
+                cont?.resume()
+            }
+            defer {
+                releaseGate()
+                runner.setDebugListenTaskStoreHooks()
+                runner.shutdown()
+            }
+
+            let storedTokens = OSAllocatedUnfairLock<Set<UInt64>>(initialState: [])
+            runner.setDebugListenTaskStoreHooks(
+                beforeStore: { token in
+                    guard token == 1 else { return }
+                    await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                        let alreadyReleased = gateState.withLock { s -> Bool in
+                            s.entered = true
+                            if s.released { return true }
+                            s.continuation = cont
+                            return false
+                        }
+                        if alreadyReleased {
+                            cont.resume()
+                        }
+                    }
+                },
+                afterStore: { token in
+                    storedTokens.withLock { _ = $0.insert(token) }
+                }
+            )
+
+            runner.sendSync(.boot(47_611))
+            let finishedBeforeStore = await waitUntil(timeoutSeconds: 2.0) {
+                gateState.withLock { $0.entered }
+                    && signaling.hasFinishedNonStop(token: 1)
+                    && runner.testingActiveListenTaskCount == 0
+            }
+            XCTAssertTrue(finishedBeforeStore, "Task should finish and remove its reservation while store is paused")
+
+            releaseGate()
+            let afterStoreDone = await waitUntil(timeoutSeconds: 1.0) {
+                storedTokens.withLock { $0.contains(1) }
+            }
+            XCTAssertTrue(afterStoreDone)
+            XCTAssertEqual(runner.testingActiveListenTaskCount, 0, "Store after task completion must not re-insert or leak")
+            XCTAssertFalse(signaling.wasCancelledNonStop(token: 1))
+        }
+
+        // 2. 1,000 finished reconciles leave the collection empty.
+        do {
+            let signaling = NonCancellingFakeSignaling(hangNonStop: false)
+            let runner = ReceiverEffectRunner(
+                signaling: signaling,
+                rtcFactory: FakeReceiverRTCLinkFactory(),
+                router: FakePlayoutRouter(),
+                output: FakeReceiverOutput(),
+                clock: FakeReceiverClock(startMs: 1_000),
+                alarmScheduler: FakeReceiverAlarmScheduler()
+            )
+            defer {
+                runner.setDebugListenTaskStoreHooks()
+                runner.shutdown()
+            }
+
+            let lastStoredToken = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+            runner.setDebugListenTaskStoreHooks(afterStore: { token in
+                lastStoredToken.withLock { if token > $0 { $0 = token } }
+            })
+
+            runner.sendSync(.boot(47_611))
+            await signaling.waitUntilFinished(token: 1)
+
+            for expectedToken in UInt64(2)...UInt64(1_000) {
+                runner.sendSync(.pathChanged)
+                await signaling.waitUntilFinished(token: expectedToken)
+            }
+
+            let drained = await waitUntil(timeoutSeconds: 2.0) {
+                lastStoredToken.withLock { $0 >= 1_000 } && runner.testingActiveListenTaskCount == 0
+            }
+            XCTAssertTrue(drained)
+            XCTAssertEqual(signaling.completedNonStopCount, 1_000)
+            XCTAssertEqual(runner.testingActiveListenTaskCount, 0, "Collection must be empty after 1,000 finished reconciles")
+        }
+    }
+
+    /// Newer non-stop replacement order: a newer non-stop reconcile does NOT cancel its predecessor
+    /// in the runner, both tasks remain tracked while in flight, and a subsequent sleep cancels both.
+    func testNewerNonStopReplacementKeepsPredecessorTrackedAndSleepCancelsBoth() async {
+        let signaling = NonCancellingFakeSignaling(hangNonStop: true)
+        let runner = ReceiverEffectRunner(
+            signaling: signaling,
+            rtcFactory: FakeReceiverRTCLinkFactory(),
+            router: FakePlayoutRouter(),
+            output: FakeReceiverOutput(),
+            clock: FakeReceiverClock(startMs: 1_000),
+            alarmScheduler: FakeReceiverAlarmScheduler()
+        )
+        defer {
+            runner.setDebugListenTaskStoreHooks()
+            runner.shutdown()
+            signaling.releaseAllHangingForTeardown()
+        }
+
+        let storedTokens = OSAllocatedUnfairLock<Set<UInt64>>(initialState: [])
+        runner.setDebugListenTaskStoreHooks(afterStore: { token in
+            storedTokens.withLock { _ = $0.insert(token) }
+        })
+
+        runner.sendSync(.boot(47_611))
+        let firstRunning = await waitUntil(timeoutSeconds: 2.0) {
+            signaling.hasEnteredNonStop(token: 1) && storedTokens.withLock { $0.contains(1) }
+        }
+        XCTAssertTrue(firstRunning)
+        XCTAssertEqual(runner.testingActiveListenTaskCount, 1)
+
+        // Newer non-stop replacement arrives while token 1 is hanging.
+        runner.sendSync(.pathChanged)
+        let secondRunning = await waitUntil(timeoutSeconds: 2.0) {
+            signaling.hasEnteredNonStop(token: 2) && storedTokens.withLock { $0.contains(2) }
+        }
+        XCTAssertTrue(secondRunning)
+        XCTAssertFalse(signaling.wasCancelledNonStop(token: 1), "Non-stop replacement must not cancel predecessor in the runner")
+        XCTAssertFalse(signaling.wasCancelledNonStop(token: 2))
+        XCTAssertEqual(runner.testingActiveListenTaskCount, 2, "Both in-flight non-stop reconcile tasks must stay tracked")
+
+        // Sleep cancels BOTH tracked tasks at once.
+        runner.sendSync(.sleep)
+        let bothCancelled = await waitUntil(timeoutSeconds: 1.0) {
+            signaling.wasCancelledNonStop(token: 1)
+                && signaling.hasFinishedNonStop(token: 1)
+                && signaling.wasCancelledNonStop(token: 2)
+                && signaling.hasFinishedNonStop(token: 2)
+        }
+        XCTAssertTrue(bothCancelled, "Sleep must cancel both tracked non-stop reconcile tasks at once")
+
+        let stopObserved = await waitUntil(timeoutSeconds: 1.0) {
+            signaling.observedStopTokens.contains(3)
+        }
+        XCTAssertTrue(stopObserved)
+        XCTAssertEqual(runner.testingActiveListenTaskCount, 0)
+    }
+    #endif
+
     #if DEBUG
     func testDebugUnixControlServerEnforcesPrivateDirSafeUnlinkPermissionsTimeoutAndScreenshotScope() async throws {
         // Keep path short so `sockaddr_un.sun_path` (<104 bytes) always fits.
@@ -2944,6 +4337,23 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         try? await Task.sleep(for: .milliseconds(120))
         XCTAssertTrue(coord.isSheetVisible, "Stale auto-dismiss timer must never close a newly reopened pairing window")
         XCTAssertEqual(dismissCount, 1)
+
+        // 4. Reopening pairing AFTER an auto-dismiss has already completed stays active and visible.
+        let stagedRev3 = UUID()
+        coord.handleStagedPending(codeToken: 3, revision: stagedRev3, replacingDeviceName: nil)
+        coord.handlePromoted(revision: stagedRev3, deviceName: "iPad Air")
+        let dismissed2 = await waitUntilMain(timeoutSeconds: 1.0) {
+            !coord.isSheetVisible && dismissCount == 2
+        }
+        XCTAssertTrue(dismissed2)
+        coord.openPairing(endpoint: "100.64.10.1:47611", replacingDeviceName: "iPad Air")
+        await coord.drainPendingOperations()
+        XCTAssertTrue(coord.isSheetVisible)
+        if case .active = coord.pairingSheet.status {
+            // Expected active state after reopen.
+        } else {
+            XCTFail("Expected .active after reopening pairing post-auto-dismiss, got \(coord.pairingSheet.status)")
+        }
     }
 
     #if DEBUG

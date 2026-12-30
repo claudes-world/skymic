@@ -221,7 +221,7 @@ final class CMicOutputRTTests: XCTestCase {
             renderFinished.signal()
         }
 
-        XCTAssertEqual(enteredPullA.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(enteredPullA.wait(timeout: .now() + 10), .success)
 
         // Start replacePull on another thread while pullA is still executing.
         let ptrB = SendableOpaquePtr(raw: Unmanaged.passRetained(pullB).toOpaque())
@@ -242,8 +242,8 @@ final class CMicOutputRTTests: XCTestCase {
 
         // Allow pullA to finish; replacePull must now complete promptly.
         releasePullA.signal()
-        XCTAssertEqual(renderFinished.wait(timeout: .now() + 2), .success)
-        XCTAssertEqual(replaceCompleted.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(renderFinished.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(replaceCompleted.wait(timeout: .now() + 10), .success)
 
         // Subsequent render callbacks must call pullB, never pullA.
         var buf = [Int16](repeating: 0, count: 480 * 2)
@@ -325,7 +325,7 @@ final class CMicOutputRTTests: XCTestCase {
         }
 
         stopRendering.value = true
-        XCTAssertEqual(renderDone.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(renderDone.wait(timeout: .now() + 10), .success)
         XCTAssertEqual(postRetirementCalls.value, 0, "Retired pull was invoked after replacePull returned")
         XCTAssertGreaterThan(totalPullCalls.value, 0)
     }

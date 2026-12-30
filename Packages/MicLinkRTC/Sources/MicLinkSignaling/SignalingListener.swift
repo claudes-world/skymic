@@ -81,7 +81,7 @@ internal final class BSDTransportListener: SignalingTransportListener, @unchecke
         var acceptSourceSuspended = false
         var exhaustionRetryTimer: DispatchSourceTimer?
         var consecutiveExhaustions = 0
-        var stopContinuation: CheckedContinuation<Void, Never>?
+        var stopContinuations: [CheckedContinuation<Void, Never>] = []
         var didStart = false
         var isStopped = false
         var onNewConnection: (@Sendable (any SignalingConnection) -> Void)?
@@ -201,8 +201,9 @@ internal final class BSDTransportListener: SignalingTransportListener, @unchecke
                 self.ownedListenFD = nil
                 self.acceptSource = nil
                 self.acceptSourceSuspended = false
-                if let stopCont = self.stopContinuation {
-                    self.stopContinuation = nil
+                let pendingStops = self.stopContinuations
+                self.stopContinuations.removeAll()
+                for stopCont in pendingStops {
                     stopCont.resume()
                 }
             }
@@ -215,7 +216,11 @@ internal final class BSDTransportListener: SignalingTransportListener, @unchecke
 
         func stopOnQueue(continuation: CheckedContinuation<Void, Never>?) {
             if isStopped {
-                continuation?.resume()
+                if acceptSource != nil, let continuation {
+                    stopContinuations.append(continuation)
+                } else {
+                    continuation?.resume()
+                }
                 return
             }
             isStopped = true
@@ -226,7 +231,7 @@ internal final class BSDTransportListener: SignalingTransportListener, @unchecke
 
             if let source = acceptSource {
                 if let continuation {
-                    stopContinuation = continuation
+                    stopContinuations.append(continuation)
                 }
                 ownedListenFD?.requestClose()
                 source.cancel()
@@ -733,6 +738,7 @@ public actor SignalingListener {
     private var startingGeneration: ListenerGeneration?
     private var startingListenerTimedOut: Bool = false
     private var activeGeneration: ListenerGeneration?
+    private var activeReconcileIdentityRequest: BoundedIdentityRequest?
     private var hooksAttachTask: Task<Void, Never>?
 
     /// Production initializer: constructs `SignalingListener` strictly backed by `CoreCredentialExecutor`
@@ -819,6 +825,7 @@ public actor SignalingListener {
                 AdmissionAuthorityListenerHooks(
                     onOffer: callbacks.onOffer,
                     onTicketCancelled: callbacks.onTicketCancelled,
+                    onReplied: callbacks.onReplied,
                     onConnectionReleased: { connID in
                         generationIndex.release(connID: connID)
                     },
@@ -847,13 +854,18 @@ public actor SignalingListener {
         await attachTask.value
     }
 
-    private func beginReconcile(token: UInt64) -> ReconcileGeneration? {
+    private func beginReconcile(token: UInt64, invalidateListenerGeneration: Bool = false) -> ReconcileGeneration? {
         if hasAcceptedToken && token <= currentToken {
             return nil
         }
         hasAcceptedToken = true
         reconcileGeneration &+= 1
         currentToken = token
+        if invalidateListenerGeneration {
+            activeListenerGeneration &+= 1
+        }
+        activeReconcileIdentityRequest?.cancel()
+        activeReconcileIdentityRequest = nil
         return ReconcileGeneration(id: reconcileGeneration)
     }
 
@@ -898,6 +910,16 @@ public actor SignalingListener {
         get async { await authority.pendingTicketCount }
     }
 
+    /// Count of active subscribers awaiting an in-flight peer-miss identity refresh (internal for testing).
+    internal var inFlightPeerRefreshSubscriberCount: Int {
+        get async { await authority.inFlightPeerRefreshSubscriberCount }
+    }
+
+    /// Current monotonic reconcile generation (internal for deterministic supersession tests).
+    internal var currentReconcileGeneration: UInt64 {
+        reconcileGeneration
+    }
+
     /// Reconciles the listener against the current Tailscale identity, local `utun` interface,
     /// and requested `port` (`nil` stops the listener). Supersedes any older in-flight reconcile.
     @discardableResult
@@ -907,7 +929,7 @@ public actor SignalingListener {
         activeLinkBoundaries: [UUID: LinkBoundary] = [:]
     ) async -> (state: ListenerState, invalidLinks: Set<UUID>) {
         // Reject superseded or duplicate machine tokens before changing generation or tearing down.
-        guard let reconcileGen = beginReconcile(token: token) else {
+        guard let reconcileGen = beginReconcile(token: token, invalidateListenerGeneration: port == nil) else {
             return (state, [])
         }
 
@@ -943,17 +965,33 @@ public actor SignalingListener {
 
         // 1. Allocate a shared identity query generation from the admission authority before querying Tailscale.
         let queryGen = await authority.beginIdentityQuery(reconcileGeneration: reconcileGen.id)
-        guard isCurrent(reconcileGen) else {
+        guard isCurrent(reconcileGen), !Task.isCancelled else {
+            return (state, [])
+        }
+
+        let (identityRequest, subscriberID) = BoundedIdentityRequest.start(
+            generation: queryGen,
+            timeoutMs: configuration.listenerStartupTimeoutMs,
+            provider: identityProvider
+        )
+        activeReconcileIdentityRequest = identityRequest
+        let identityOutcome = await identityRequest.awaitResult(subscriberID: subscriberID)
+        if activeReconcileIdentityRequest === identityRequest {
+            activeReconcileIdentityRequest = nil
+        }
+        guard isCurrent(reconcileGen), !Task.isCancelled else {
+            identityRequest.cancel()
             return (state, [])
         }
 
         let queriedIdentity: Result<TailscaleIdentity, Error>
-        do {
-            queriedIdentity = .success(try await identityProvider.currentIdentity())
-        } catch {
-            queriedIdentity = .failure(error)
-        }
-        guard isCurrent(reconcileGen) else {
+        switch identityOutcome {
+        case .completed(let result):
+            queriedIdentity = result
+        case .timedOut:
+            queriedIdentity = .failure(TailscaleIdentityError.timedOut)
+        case .cancelled:
+            identityRequest.cancel()
             return (state, [])
         }
 
@@ -988,6 +1026,9 @@ public actor SignalingListener {
             }
 
         case .failure(let error):
+            if error is CancellationError || Task.isCancelled {
+                return (state, [])
+            }
             let failureOutcome = await authority.installIdentityFailure(generation: queryGen)
             guard isCurrent(reconcileGen) else {
                 return (state, [])
@@ -1349,28 +1390,15 @@ public actor SignalingListener {
             }
             return .failure(failure)
 
-        case .enqueued(let resolvedLinkID, let connID, let conn, let writeWaiter, let commitFailure):
-            let writeResult: Result<Void, SignalFailure>
-            if let writeWaiter {
-                writeResult = await writeWaiter.wait()
-            } else {
-                writeResult = .success(())
+        case .enqueued(_, _, _, let writeWaiter, let commitFailure):
+            guard let writeWaiter else {
+                return commitFailure.map { .failure($0) } ?? .success(())
             }
-            await authority.finishInFlightWrite(connectionID: connID)
-            conn.close()
-            releaseConnection(connID)
-
-            // Preserve the actual commit outcome: if an Answer was downgraded to RejectPlain(1)
-            // because the active credential changed, report `.failure(.notRecognised)` even though
-            // the rejection frame was written cleanly on the wire.
-            let finalResult: Result<Void, SignalFailure>
-            if let commitFailure {
-                finalResult = .failure(commitFailure)
-            } else {
-                finalResult = writeResult
-            }
-            callbacks.onReplied?(resolvedLinkID, ticket, finalResult)
-            return finalResult
+            // Authority owns the enqueued final write (its transport lifecycle, write deadline,
+            // boundary/credential invalidation, in-flight write cleanup, slot release, and
+            // exactly-once `onReplied` callback). Cancelling the caller's task cancels only the
+            // caller's wait here and never aborts or closes the already-committed transport write.
+            return await writeWaiter.wait()
         }
     }
 
@@ -1534,20 +1562,19 @@ public actor SignalingListener {
             deactivateAndDrain(gen)
         }
 
-        if targets.isEmpty {
-            if invalidateIdentity {
-                await authority.invalidateIdentityUnconditionally(reconcileGeneration: reconcileGen.id)
-            }
+        if targets.isEmpty && !invalidateIdentity {
             return
         }
 
+        activeListenerGeneration &+= 1
+        let stoppedGen = activeListenerGeneration
+        await authority.markListenerStopped(
+            newListenerGeneration: stoppedGen,
+            reconcileGeneration: reconcileGen.id,
+            invalidateIdentity: invalidateIdentity,
+            notifyTicketCancellation: notifyTicketCancellation
+        )
         for gen in targets {
-            await authority.markListenerStopped(
-                newListenerGeneration: gen.id,
-                reconcileGeneration: reconcileGen.id,
-                invalidateIdentity: invalidateIdentity,
-                notifyTicketCancellation: notifyTicketCancellation
-            )
             await gen.transport.stop()
         }
     }
@@ -1631,6 +1658,7 @@ public actor SignalingListener {
             remoteIP: remoteIP,
             expectedSelfAddress: expectedSelfAddress,
             listenerGeneration: listenerGeneration,
+            timeoutMs: configuration.frameWaitTimeoutMs,
             provider: identityProvider
         )
         switch begin {
@@ -1638,8 +1666,16 @@ public actor SignalingListener {
             return true
         case .denied:
             return false
-        case .awaitRefresh(let refreshGen, let task):
-            let result = await task.value
+        case .awaitRefresh(let refreshGen, let request, let subscriberID):
+            let result: Result<TailscaleIdentity, Error>
+            switch await request.awaitResult(subscriberID: subscriberID) {
+            case .completed(let refreshResult):
+                result = refreshResult
+            case .timedOut:
+                result = .failure(TailscaleIdentityError.timedOut)
+            case .cancelled:
+                return false
+            }
             let outcome = await authority.completePeerRefresh(
                 generation: refreshGen,
                 result: result,

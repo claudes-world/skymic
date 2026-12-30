@@ -2,6 +2,7 @@
 
 import Foundation
 import MicLinkCore
+import os
 
 // MARK: - Shared Core Frame Conversion Helpers
 
@@ -628,16 +629,17 @@ public actor CoreCredentialExecutor: SignalingAdmissionAuthority {
             needsPendingRestoreFromStore = false
             needsAuthoritativeBootstrapSync = false
             lastKnownActiveRevision = active?.revision
-            if let pending = loaded.pending, let expiry = loaded.expiry {
-                if pendingExpiry?.revision != pending.revision {
-                    armPendingExpiryTimer(revision: pending.revision, expires: expiry)
-                }
-            } else if pendingExpiry != nil {
-                cancelPendingExpiryTimer()
-            }
+            let expiredPendingRevision = reconcileTrackedPendingExpiry(
+                loadedPending: loaded.pending,
+                loadedExpiry: loaded.expiry,
+                rearmExistingIfRunning: false
+            )
             credentialSyncSequence &+= 1
             let seq = credentialSyncSequence
             callbacks.onCredentialChanged?(active?.revision, [])
+            if let expiredPendingRevision {
+                callbacks.onPendingExpired?(expiredPendingRevision)
+            }
             let summary = CredentialSummary(
                 activeRevision: active?.revision,
                 activePeerID: active?.id,
@@ -666,6 +668,10 @@ public actor CoreCredentialExecutor: SignalingAdmissionAuthority {
 
     public var pendingTicketCount: Int {
         admissionCore.offerTickets.count
+    }
+
+    var inFlightPeerRefreshSubscriberCount: Int {
+        admissionCore.inFlightPeerRefresh?.request.activeSubscriberCount ?? 0
     }
 
     func attachListenerHooks(_ hooks: AdmissionAuthorityListenerHooks?) {
@@ -758,12 +764,14 @@ public actor CoreCredentialExecutor: SignalingAdmissionAuthority {
         remoteIP: String,
         expectedSelfAddress: String,
         listenerGeneration: UInt64,
+        timeoutMs: UInt64,
         provider: any TailscaleIdentityProvider
     ) -> PeerRefreshBeginOutcome {
         admissionCore.beginOrJoinPeerRefresh(
             remoteIP: remoteIP,
             expectedSelfAddress: expectedSelfAddress,
             listenerGeneration: listenerGeneration,
+            timeoutMs: timeoutMs,
             provider: provider
         )
     }
@@ -1561,9 +1569,33 @@ public actor CoreCredentialExecutor: SignalingAdmissionAuthority {
         }
     }
 
+    private func reconcileTrackedPendingExpiry(
+        loadedPending: PeerRecord?,
+        loadedExpiry: Date?,
+        rearmExistingIfRunning: Bool
+    ) -> UUID? {
+        let previousPending = pendingExpiry
+        if let pending = loadedPending, let expiry = loadedExpiry {
+            let expiredPrevious = (previousPending != nil && previousPending?.revision != pending.revision)
+                ? previousPending?.revision
+                : nil
+            if rearmExistingIfRunning || previousPending?.revision != pending.revision || pendingExpiryTask == nil {
+                armPendingExpiryTimer(revision: pending.revision, expires: expiry)
+            }
+            return expiredPrevious
+        }
+        if let previousPending {
+            cancelPendingExpiryTimer()
+            return previousPending.revision
+        }
+        return nil
+    }
+
     private func restorePendingFromStoreIfNeeded() {
         guard needsPendingRestoreFromStore || needsAuthoritativeBootstrapSync else { return }
+        let priorTask = pendingExpiryTask
         pendingExpiryTask = nil
+        priorTask?.cancel()
         do {
             let loaded = try store.load()
             let neededBootstrapSync = needsAuthoritativeBootstrapSync
@@ -1571,12 +1603,17 @@ public actor CoreCredentialExecutor: SignalingAdmissionAuthority {
             needsAuthoritativeBootstrapSync = false
             let activeRevision = loaded.active.first?.revision
             lastKnownActiveRevision = activeRevision
-            if let pending = loaded.pending, let expiry = loaded.expiry {
-                armPendingExpiryTimer(revision: pending.revision, expires: expiry)
-            }
+            let expiredPendingRevision = reconcileTrackedPendingExpiry(
+                loadedPending: loaded.pending,
+                loadedExpiry: loaded.expiry,
+                rearmExistingIfRunning: true
+            )
             if neededBootstrapSync {
                 credentialSyncSequence &+= 1
                 callbacks.onCredentialChanged?(activeRevision, [])
+            }
+            if let expiredPendingRevision {
+                callbacks.onPendingExpired?(expiredPendingRevision)
             }
         } catch {
             callbacks.onStorageFailed?("Pending credential restore failed: \(error)")
@@ -2126,36 +2163,68 @@ public actor CoreCredentialExecutor: SignalingAdmissionAuthority {
         commitFailure: SignalFailure?,
         frameWaitTimeoutMs: UInt64
     ) -> AuthorityReplyCommitOutcome {
+        let releaseHook = admissionCore.listenerHooks?.onConnectionReleased
+        let repliedHook = admissionCore.listenerHooks?.onReplied
+        let conn = held.connection
+        let connID = held.exchangeID
+        let linkID = held.linkID
+        let ticket = held.ticket
+
         guard let frame else {
+            conn.close()
+            releaseHook?(connID)
+            let finalResult: Result<Void, SignalFailure> = commitFailure.map { .failure($0) } ?? .success(())
+            repliedHook?(linkID, ticket, finalResult)
             return .enqueued(
-                linkID: held.linkID,
-                connectionID: held.exchangeID,
-                connection: held.connection,
+                linkID: linkID,
+                connectionID: connID,
+                connection: conn,
                 writeWaiter: nil,
                 commitFailure: commitFailure
             )
         }
         let waiter = EnqueuedWriteWaiter()
+        let completionState = OSAllocatedUnfairLock(initialState: (done: false, returnedFromEnqueue: false))
         admissionCore.registerInFlightWrite(
             AdmissionAuthorityCore.InFlightWriteEntry(
-                connectionID: held.exchangeID,
+                connectionID: connID,
                 remoteAddress: held.boundary.remoteAddress,
                 revision: held.revision,
                 listenerGeneration: held.listenerGeneration,
-                connection: held.connection
+                connection: conn
             )
         )
-        held.connection.enqueueWriteFrame(
+        conn.enqueueWriteFrame(
             frame,
             isFinal: true,
             timeoutMs: frameWaitTimeoutMs
-        ) { result in
-            waiter.resolve(result)
+        ) { [weak self] writeResult in
+            let (shouldComplete, isAsync): (Bool, Bool) = completionState.withLock { s in
+                guard !s.done else { return (false, false) }
+                s.done = true
+                return (true, s.returnedFromEnqueue)
+            }
+            guard shouldComplete else { return }
+            conn.close()
+            releaseHook?(connID)
+            let finalResult: Result<Void, SignalFailure> = commitFailure.map { .failure($0) } ?? writeResult
+            repliedHook?(linkID, ticket, finalResult)
+            waiter.resolve(finalResult)
+            if isAsync, let self {
+                Task { await self.finishInFlightWrite(connectionID: connID) }
+            }
+        }
+        let completedSynchronously = completionState.withLock { s -> Bool in
+            s.returnedFromEnqueue = true
+            return s.done
+        }
+        if completedSynchronously {
+            _ = admissionCore.finishInFlightWrite(connectionID: connID)
         }
         return .enqueued(
-            linkID: held.linkID,
-            connectionID: held.exchangeID,
-            connection: held.connection,
+            linkID: linkID,
+            connectionID: connID,
+            connection: conn,
             writeWaiter: waiter,
             commitFailure: commitFailure
         )
@@ -2185,7 +2254,7 @@ public actor CoreCredentialExecutor: SignalingAdmissionAuthority {
         return encoded
     }
 
-    func finishInFlightWrite(connectionID: UUID) {
+    private func finishInFlightWrite(connectionID: UUID) {
         _ = admissionCore.finishInFlightWrite(connectionID: connectionID)
     }
 

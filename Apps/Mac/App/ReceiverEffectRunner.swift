@@ -45,9 +45,34 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
         case cancelPairing
     }
 
-    private struct CommandStreamState {
+    private enum ListenTaskSlot: Sendable {
+        case reserved
+        case running(Task<Void, Never>)
+    }
+
+    private struct CommandStreamState: Sendable {
         var invalidated: Bool = false
         var latestListenToken: UInt64 = 0
+        var nextListenTaskID: UInt64 = 0
+        var stopClearedUpToTaskID: UInt64 = 0
+        var activeListenTasks: [UInt64: ListenTaskSlot] = [:]
+        #if DEBUG
+        var debugBeforeStoreListenTask: (@Sendable (_ token: UInt64) async -> Void)?
+        var debugAfterStoreListenTask: (@Sendable (_ token: UInt64) -> Void)?
+        #endif
+
+        mutating func cancelAndClearListenTasks() -> [Task<Void, Never>] {
+            stopClearedUpToTaskID = nextListenTaskID
+            var tasks: [Task<Void, Never>] = []
+            tasks.reserveCapacity(activeListenTasks.count)
+            for slot in activeListenTasks.values {
+                if case let .running(task) = slot {
+                    tasks.append(task)
+                }
+            }
+            activeListenTasks.removeAll()
+            return tasks
+        }
     }
 
     let runnerQueue = DispatchQueue(label: "do.claude.skymic.mac.effectrunner", qos: .userInitiated)
@@ -141,19 +166,74 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
         self.commandConsumerTask = Task {
             for await command in stream {
                 guard !Task.isCancelled else { break }
-                let (invalidated, latestToken) = cmdState.withLock { ($0.invalidated, $0.latestListenToken) }
+                let invalidated = cmdState.withLock { $0.invalidated }
                 guard !invalidated else { break }
                 switch command {
                 case let .listen(token, port, boundaries):
-                    // A listener stop (`port == nil`) is an ordering barrier and is
-                    // NEVER skipped or coalesced across a subsequent start (e.g. sleep -> wake).
-                    if port != nil && token < latestToken {
-                        continue
+                    if let port {
+                        // Non-stop reconcile: skip if superseded by a newer token; run detached from
+                        // the consumer loop so a slow identity query never blocks a sleep stop barrier.
+                        // Do NOT cancel prior non-stop tasks here: let `SignalingListener.beginReconcile`
+                        // accept the newer token and advance its generation before cancelling the previous
+                        // identity request so a cancelled predecessor never invalidates a healthy identity.
+                        let taskID: UInt64? = cmdState.withLock { s in
+                            guard !s.invalidated, token >= s.latestListenToken else { return nil }
+                            s.nextListenTaskID &+= 1
+                            let id = s.nextListenTaskID
+                            s.activeListenTasks[id] = .reserved
+                            return id
+                        }
+                        guard let taskID else {
+                            continue
+                        }
+                        let task = Task<Void, Never> {
+                            defer {
+                                cmdState.withLock { _ = $0.activeListenTasks.removeValue(forKey: taskID) }
+                            }
+                            guard !Task.isCancelled else { return }
+                            let shouldRun = cmdState.withLock { s -> Bool in
+                                !s.invalidated && s.stopClearedUpToTaskID < taskID && token >= s.latestListenToken
+                            }
+                            guard shouldRun else { return }
+                            await signalingRef.reconcile(token: token, port: port, activeLinkBoundaries: boundaries)
+                        }
+                        #if DEBUG
+                        let beforeStoreHook = cmdState.withLock { $0.debugBeforeStoreListenTask }
+                        if let beforeStoreHook {
+                            await beforeStoreHook(token)
+                        }
+                        #endif
+                        let shouldCancel = cmdState.withLock { s -> Bool in
+                            guard case .reserved = s.activeListenTasks[taskID] else {
+                                return s.invalidated || s.stopClearedUpToTaskID >= taskID
+                            }
+                            s.activeListenTasks[taskID] = .running(task)
+                            return false
+                        }
+                        if shouldCancel {
+                            task.cancel()
+                        }
+                        #if DEBUG
+                        let afterStoreHook = cmdState.withLock { $0.debugAfterStoreListenTask }
+                        afterStoreHook?(token)
+                        #endif
+                    } else {
+                        // Sleep/quit stop barrier: NEVER skipped even if wake already advanced
+                        // `latestListenToken`; immediately supersedes any running reconcile without
+                        // waiting for it and completes teardown before any subsequent wake starts.
+                        let priors = cmdState.withLock { $0.cancelAndClearListenTasks() }
+                        for prior in priors {
+                            prior.cancel()
+                        }
+                        await signalingRef.reconcile(token: token, port: nil, activeLinkBoundaries: boundaries)
                     }
-                    await signalingRef.reconcile(token: token, port: port, activeLinkBoundaries: boundaries)
                 case .cancelPairing:
                     await signalingRef.cancelAllPairing()
                 }
+            }
+            let trailing = cmdState.withLock { $0.cancelAndClearListenTasks() }
+            for task in trailing {
+                task.cancel()
             }
         }
     }
@@ -164,7 +244,13 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
     }
 
     private func invalidateSignalingCommandStream() {
-        commandState.withLock { $0.invalidated = true }
+        let active = commandState.withLock { s -> [Task<Void, Never>] in
+            s.invalidated = true
+            return s.cancelAndClearListenTasks()
+        }
+        for task in active {
+            task.cancel()
+        }
         commandContinuation?.finish()
         commandContinuation = nil
         commandConsumerTask?.cancel()
@@ -216,9 +302,23 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
         performOnRunnerSync { self.pendingTickets.count }
     }
 
+    internal var testingActiveListenTaskCount: Int {
+        commandState.withLock { $0.activeListenTasks.count }
+    }
+
     #if DEBUG
     internal var testingDebugStageTimingEntryCount: Int {
         performOnRunnerSync { self.debugStageTimingsByLink.count }
+    }
+
+    internal func setDebugListenTaskStoreHooks(
+        beforeStore: (@Sendable (_ token: UInt64) async -> Void)? = nil,
+        afterStore: (@Sendable (_ token: UInt64) -> Void)? = nil
+    ) {
+        commandState.withLock {
+            $0.debugBeforeStoreListenTask = beforeStore
+            $0.debugAfterStoreListenTask = afterStore
+        }
     }
     #endif
 
@@ -505,10 +605,17 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
             if let staged = machine.state.staged, let b = staged.boundary {
                 boundaries[staged.id] = b
             }
-            commandState.withLock { s in
+            let priorsToCancel = commandState.withLock { s -> [Task<Void, Never>] in
                 if !s.invalidated && token > s.latestListenToken {
                     s.latestListenToken = token
                 }
+                if port == nil {
+                    return s.cancelAndClearListenTasks()
+                }
+                return []
+            }
+            for prior in priorsToCancel {
+                prior.cancel()
             }
             commandContinuation?.yield(.listen(token: token, port: port, boundaries: boundaries))
 

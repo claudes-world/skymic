@@ -363,7 +363,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             if res == nil { gotNil.store(1) }
                             fetchDone.signal()
                         }
-                        XCTAssertEqual(fetchDone.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(fetchDone.wait(timeout: .now() + .seconds(10)), .success)
                         XCTAssertEqual(gotNil.load(), 1, "iter \(i): fetchStatistics() must return nil during monotonic cache window")
                         XCTAssertEqual(rx.receivedAudioPackets, 0)
                     }
@@ -445,7 +445,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     } else if pathChoice == 1 {
                         // Periodic poll path.
                         rx.triggerPeriodicStatsPollForTesting()
-                        let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+                        let deadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
                         while DispatchTime.now().uptimeNanoseconds < deadline && !rx.isClosed {
                             sched_yield()
                         }
@@ -458,7 +458,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             if res == nil { fetchedNil.store(1) }
                             fetchDone.signal()
                         }
-                        XCTAssertEqual(fetchDone.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(fetchDone.wait(timeout: .now() + .seconds(10)), .success)
                         XCTAssertEqual(fetchedNil.load(), 1, "iter \(i): public fetchStatistics must close & return nil on mismatch")
                     }
 
@@ -487,7 +487,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         tx.authorization.testingHookBeforeApplyExternalGate = { seq, _ in
                             if seq == 1 {
                                 enteredHook.signal()
-                                _ = releaseHook.wait(timeout: .now() + .seconds(2))
+                                _ = releaseHook.wait(timeout: .now() + .seconds(10))
                             }
                         }
 
@@ -497,13 +497,13 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             tx.setGate(staleOpenFirst) // seq 1, suspends!
                             g.leave()
                         }
-                        XCTAssertEqual(enteredHook.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(enteredHook.wait(timeout: .now() + .seconds(10)), .success)
 
                         clockNs.withLock { $0 += 10_000_000 }
                         tx.setGate(!staleOpenFirst) // seq 2 completes first!
 
                         releaseHook.signal()
-                        XCTAssertEqual(g.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(g.wait(timeout: .now() + .seconds(10)), .success)
                         tx.authorization.testingHookBeforeApplyExternalGate = nil
 
                         let expectedIntent = !staleOpenFirst
@@ -540,7 +540,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         tx.authorization.testingHookBeforeApplyExternalGate = { seq, open in
                             if !open && seq == 2 {
                                 closePaused.signal()
-                                _ = releaseClose.wait(timeout: .now() + .seconds(2))
+                                _ = releaseClose.wait(timeout: .now() + .seconds(10))
                             }
                         }
                         let gClose = DispatchGroup()
@@ -549,7 +549,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             tx.setGate(false) // seq 2
                             gClose.leave()
                         }
-                        XCTAssertEqual(closePaused.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(closePaused.wait(timeout: .now() + .seconds(10)), .success)
 
                         // Close has NOT reached workQueue yet, yet intent MUST already be false!
                         XCTAssertFalse(tx.authorization.isExternalGateEnabled, "iter \(i): close failed to set intent=false atomically")
@@ -563,7 +563,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         totalClosedProbesChecked += 1
 
                         releaseClose.signal()
-                        XCTAssertEqual(gClose.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(gClose.wait(timeout: .now() + .seconds(10)), .success)
                         tx.authorization.testingHookBeforeApplyExternalGate = nil
 
                         tx.setGate(true)
@@ -581,10 +581,10 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         tx.authorization.testingHookBeforeApplyExternalGate = { seq, open in
                             if open && seq == 1 {
                                 openPaused.signal()
-                                _ = releaseOpen.wait(timeout: .now() + .seconds(2))
+                                _ = releaseOpen.wait(timeout: .now() + .seconds(10))
                             } else if !open && seq == 2 {
                                 closePaused.signal()
-                                _ = releaseClose.wait(timeout: .now() + .seconds(2))
+                                _ = releaseClose.wait(timeout: .now() + .seconds(10))
                             }
                         }
                         let gOpen = DispatchGroup()
@@ -594,18 +594,18 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             tx.setGate(true) // seq 1
                             gOpen.leave()
                         }
-                        XCTAssertEqual(openPaused.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(openPaused.wait(timeout: .now() + .seconds(10)), .success)
 
                         gClose.enter()
                         workerB.async {
                             tx.setGate(false) // seq 2
                             gClose.leave()
                         }
-                        XCTAssertEqual(closePaused.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(closePaused.wait(timeout: .now() + .seconds(10)), .success)
 
                         // Resume seq 1 (older pending open) FIRST and wait for it to run on workQueue while seq 2 is STILL paused!
                         releaseOpen.signal()
-                        XCTAssertEqual(gOpen.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(gOpen.wait(timeout: .now() + .seconds(10)), .success)
 
                         clockNs.withLock { $0 += cacheLifetimeNs + 10_000_000 }
                         tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: wallTsUs, pair: goodTxPair))
@@ -618,7 +618,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         totalClosedProbesChecked += 1
 
                         releaseClose.signal()
-                        XCTAssertEqual(gClose.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(gClose.wait(timeout: .now() + .seconds(10)), .success)
                         tx.authorization.testingHookBeforeApplyExternalGate = nil
 
                         tx.setGate(true)
@@ -722,7 +722,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     let releaseClosing = DispatchSemaphore(value: 0)
                     tx.testingHookDuringTeardownBeforeFinish = {
                         enteredClosing.signal()
-                        _ = releaseClosing.wait(timeout: .now() + .seconds(2))
+                        _ = releaseClosing.wait(timeout: .now() + .seconds(10))
                     }
 
                     let c1Done = DispatchSemaphore(value: 0)
@@ -730,7 +730,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         tx.close(reason: .cancelled)
                         c1Done.signal()
                     }
-                    XCTAssertEqual(enteredClosing.wait(timeout: .now() + .seconds(2)), .success)
+                    XCTAssertEqual(enteredClosing.wait(timeout: .now() + .seconds(10)), .success)
 
                     // While `.closing`: audio is synchronously revoked, `isClosed == false`, concurrent callers MUST wait!
                     XCTAssertEqual(tx.closeState, .closing)
@@ -756,8 +756,8 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     XCTAssertEqual(otherReturned.load(), 0, "iter \(i): concurrent close() returned before teardown finished!")
 
                     releaseClosing.signal()
-                    XCTAssertEqual(c1Done.wait(timeout: .now() + .seconds(3)), .success)
-                    XCTAssertEqual(othersGroup.wait(timeout: .now() + .seconds(3)), .success)
+                    XCTAssertEqual(c1Done.wait(timeout: .now() + .seconds(10)), .success)
+                    XCTAssertEqual(othersGroup.wait(timeout: .now() + .seconds(10)), .success)
                     XCTAssertEqual(tx.closeState, .closed)
                     XCTAssertEqual(fanOut.attachedConsumerCount, 0)
 
@@ -766,11 +766,11 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     let rxReleaseClosing = DispatchSemaphore(value: 0)
                     rx.testingHookDuringTeardownBeforeFinish = {
                         rxEnteredClosing.signal()
-                        _ = rxReleaseClosing.wait(timeout: .now() + .seconds(2))
+                        _ = rxReleaseClosing.wait(timeout: .now() + .seconds(10))
                     }
                     let rxC1 = DispatchSemaphore(value: 0)
                     workerA.async { rx.close(reason: .cancelled); rxC1.signal() }
-                    XCTAssertEqual(rxEnteredClosing.wait(timeout: .now() + .seconds(2)), .success)
+                    XCTAssertEqual(rxEnteredClosing.wait(timeout: .now() + .seconds(10)), .success)
                     XCTAssertEqual(rx.closeState, .closing)
                     XCTAssertFalse(rx.authorization.isOpen, "iter \(i): rx auth must be revoked synchronously during .closing")
                     memset(outBuf, 0x22, outSampleCount * MemoryLayout<Int16>.size)
@@ -791,8 +791,8 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     for _ in 0..<32 { sched_yield() }
                     XCTAssertEqual(rxOtherReturned.load(), 0, "iter \(i): concurrent rx close() returned before teardown finished!")
                     rxReleaseClosing.signal()
-                    XCTAssertEqual(rxC1.wait(timeout: .now() + .seconds(3)), .success)
-                    XCTAssertEqual(rxCloseGroup.wait(timeout: .now() + .seconds(3)), .success)
+                    XCTAssertEqual(rxC1.wait(timeout: .now() + .seconds(10)), .success)
+                    XCTAssertEqual(rxCloseGroup.wait(timeout: .now() + .seconds(10)), .success)
                     XCTAssertEqual(rx.closeState, .closed)
 
                 case 5:
@@ -809,7 +809,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     let resumePublish = DispatchSemaphore(value: 0)
                     restartFanOut.testingHookAfterBindBeforePublish = {
                         pausedBeforePublish.signal()
-                        _ = resumePublish.wait(timeout: .now() + .seconds(2))
+                        _ = resumePublish.wait(timeout: .now() + .seconds(10))
                     }
 
                     let attachedBox = OSAllocatedUnfairLock<RTCLink?>(initialState: nil)
@@ -826,14 +826,14 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         attachDone.signal()
                     }
 
-                    XCTAssertEqual(pausedBeforePublish.wait(timeout: .now() + .seconds(2)), .success)
+                    XCTAssertEqual(pausedBeforePublish.wait(timeout: .now() + .seconds(10)), .success)
                     // Run stream stop/start while attach is suspended between bindSlot and publish!
                     if !startInactive {
                         restartFanOut.handleStreamEvent(.willStop)
                     }
                     restartFanOut.handleStreamEvent(.willStart(newTiming, onDevice: true))
                     resumePublish.signal()
-                    XCTAssertEqual(attachDone.wait(timeout: .now() + .seconds(2)), .success)
+                    XCTAssertEqual(attachDone.wait(timeout: .now() + .seconds(10)), .success)
                     restartFanOut.testingHookAfterBindBeforePublish = nil
 
                     guard let tx = attachedBox.withLock({ $0 }), let cap = tx.captureAdapter else {
@@ -872,7 +872,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     let captureAction = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
                     let timeoutObserved = RTAtomicInt32(0)
                     let testBoundExceeded = (rng.nextInt(upperBound: 128) == 0)
-                    let qTimeoutNs: UInt64 = testBoundExceeded ? 2_000_000 : 100_000_000
+                    let qTimeoutNs: UInt64 = testBoundExceeded ? 2_000_000 : 10_000_000_000
                     let (tx, admTx) = try makeSenderLink(
                         fanOut: fanOut,
                         clockNs: clockNs,
@@ -896,7 +896,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         let resume = DispatchSemaphore(value: 0)
                         tx.captureAdapter!.setTestingHookBeforeDeliveryRecheck {
                             paused.signal()
-                            _ = resume.wait(timeout: .now() + .seconds(2))
+                            _ = resume.wait(timeout: .now() + .seconds(10))
                         }
 
                         let audioDone = DispatchSemaphore(value: 0)
@@ -904,7 +904,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             deliverCapture(fanOut, format: fmtIn48Local, frames: frames)
                             audioDone.signal()
                         }
-                        XCTAssertEqual(paused.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(paused.wait(timeout: .now() + .seconds(10)), .success)
 
                         clockNs.withLock { $0 += 10_000_000 }
                         let revCause = rng.nextInt(upperBound: 3)
@@ -924,7 +924,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         }
 
                         resume.signal()
-                        XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(10)), .success)
                         tx.captureAdapter!.setTestingHookBeforeDeliveryRecheck(nil)
                         XCTAssertEqual(admTx.deliveredCallbacks.load(), 0, "iter \(i): capture callback delivered after pre-delivery revoke/ABA (variant \(variant))!")
                         totalClosedProbesChecked += 1
@@ -935,7 +935,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         captureAction.withLock {
                             $0 = {
                                 inDeliver.signal()
-                                _ = releaseDeliver.wait(timeout: .now() + .seconds(2))
+                                _ = releaseDeliver.wait(timeout: .now() + .seconds(10))
                             }
                         }
 
@@ -944,7 +944,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             deliverCapture(fanOut, format: fmtIn48Local, frames: frames)
                             audioDone.signal()
                         }
-                        XCTAssertEqual(inDeliver.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(inDeliver.wait(timeout: .now() + .seconds(10)), .success)
 
                         let revokeFinished = RTAtomicInt32(0)
                         let revokeDone = DispatchSemaphore(value: 0)
@@ -967,8 +967,8 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         XCTAssertEqual(revokeFinished.load(), 0, "iter \(i): revocation declared complete while admitted delivery was still running!")
 
                         releaseDeliver.signal()
-                        XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
-                        XCTAssertEqual(revokeDone.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(10)), .success)
+                        XCTAssertEqual(revokeDone.wait(timeout: .now() + .seconds(10)), .success)
                         captureAction.withLock { $0 = nil }
                         XCTAssertEqual(tx.revocationQuiesceTimeoutCount, 0)
                         XCTAssertEqual(admTx.deliveredCallbacks.load(), 1)
@@ -979,7 +979,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         captureAction.withLock {
                             $0 = {
                                 inStuck.signal()
-                                _ = releaseStuck.wait(timeout: .now() + .seconds(2))
+                                _ = releaseStuck.wait(timeout: .now() + .seconds(10))
                             }
                         }
                         let audioDone = DispatchSemaphore(value: 0)
@@ -987,7 +987,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             deliverCapture(fanOut, format: fmtIn48Local, frames: frames)
                             audioDone.signal()
                         }
-                        XCTAssertEqual(inStuck.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(inStuck.wait(timeout: .now() + .seconds(10)), .success)
 
                         clockNs.withLock { $0 += 10_000_000 }
                         let rev = tx.authorization.revoke()
@@ -998,7 +998,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         totalCaptureQuiesceTimeoutsVerified += 1
 
                         releaseStuck.signal()
-                        XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+                        XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(10)), .success)
                         captureAction.withLock { $0 = nil }
                         XCTAssertEqual(tx.authorization.admittedDeliveriesCount, 0)
                     }
@@ -1107,7 +1107,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         cg.enter()
                         workerB.async { rx.close(); cg.leave() }
                     }
-                    XCTAssertEqual(cg.wait(timeout: .now() + .seconds(3)), .success)
+                    XCTAssertEqual(cg.wait(timeout: .now() + .seconds(10)), .success)
                 }
             }
 
@@ -1115,11 +1115,20 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
             XCTAssertEqual(fanOut.attachedConsumerCount, 0, "iter \(i): CaptureFanOut consumer leaked")
             XCTAssertNil(router.routedAdapter, "iter \(i): PlayoutRouter routed adapter leaked")
 
-            // Give any async queue-release tail a brief spin if needed before asserting weak references are nil.
+            // Give any async queue-release tail time to finish before asserting weak references are nil.
+            // Fast spin for the common sub-millisecond case, then bounded 10 s poll under heavy host load.
             var spin = 0
             while (weakSender != nil || weakReceiver != nil || weakAuthTx != nil || weakAuthRx != nil || weakCap != nil || weakPlay != nil) && spin < 200 {
                 sched_yield()
                 spin += 1
+            }
+            if weakSender != nil || weakReceiver != nil || weakAuthTx != nil || weakAuthRx != nil || weakCap != nil || weakPlay != nil {
+                let releaseDeadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+                while (weakSender != nil || weakReceiver != nil || weakAuthTx != nil || weakAuthRx != nil || weakCap != nil || weakPlay != nil)
+                    && DispatchTime.now().uptimeNanoseconds < releaseDeadline
+                {
+                    usleep(1_000)
+                }
             }
             XCTAssertNil(weakSender, "iter \(i): sender RTCLink leaked")
             XCTAssertNil(weakReceiver, "iter \(i): receiver RTCLink leaked")

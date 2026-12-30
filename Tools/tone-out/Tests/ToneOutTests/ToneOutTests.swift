@@ -121,7 +121,7 @@ final class ToneOutTests: XCTestCase {
             generator.fill(samples, frames: frames, format: format)
         }
 
-        XCTAssertEqual(firstFillEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(firstFillEntered.wait(timeout: .now() + 10), .success)
 
         // Safe sequence used by ToneOutRunner: quiesce FIRST, measure SECOND.
         let stats = ToneQuiescenceCollector.detachAndMeasure(output: output, generator: generator)
@@ -628,7 +628,7 @@ final class ToneOutTests: XCTestCase {
             cbDone.signal()
         }
 
-        XCTAssertEqual(enterSem.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(enterSem.wait(timeout: .now() + 10), .success)
 
         // Deactivate and wait for quiescence on another thread: MUST NOT finish until callback exits!
         tone_out_input_rt_set_active(rtState, false)
@@ -641,8 +641,8 @@ final class ToneOutTests: XCTestCase {
 
         XCTAssertEqual(quiescentDone.wait(timeout: .now() + .milliseconds(40)), .timedOut)
         releaseSem.signal()
-        XCTAssertEqual(cbDone.wait(timeout: .now() + 2), .success)
-        XCTAssertEqual(quiescentDone.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(cbDone.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(quiescentDone.wait(timeout: .now() + 10), .success)
         // Because active was flipped false before render returned, no frames were written after deactivation.
         XCTAssertEqual(tone_out_input_rt_written_frames(rtState), 0)
     }

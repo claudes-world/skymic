@@ -32,6 +32,15 @@ public struct ContinuousSignalingClock: SignalingClock {
         }
         return UInt64(seconds) &* 1_000 &+ UInt64(attoseconds / 1_000_000_000_000_000)
     }
+
+    public func sleep(untilMs deadlineMs: UInt64) async throws {
+        while let rem = remainingMs(until: deadlineMs) {
+            try Task.checkCancellation()
+            let target = clock.now.advanced(by: .milliseconds(Int64(clamping: rem)))
+            try await clock.sleep(until: target, tolerance: .milliseconds(1))
+        }
+        try Task.checkCancellation()
+    }
 }
 
 extension SignalingClock {
