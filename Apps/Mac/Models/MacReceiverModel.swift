@@ -1,0 +1,921 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+import Foundation
+import MicLinkCore
+
+/// Menu bar icon state shown in the macOS status bar for each receiver condition.
+public enum MenuBarIconState: String, CaseIterable, Equatable, Sendable {
+    case unpaired
+    case waiting
+    case connecting
+    case receiving
+    case senderMuted
+    case paused
+    case stalled
+    case attention
+    case asleep
+
+    public var symbolName: String {
+        switch self {
+        case .unpaired:
+            return "mic.badge.plus"
+        case .waiting:
+            return "mic"
+        case .connecting:
+            return "waveform"
+        case .receiving:
+            return "mic.fill"
+        case .senderMuted:
+            return "mic.slash"
+        case .paused:
+            return "pause.circle"
+        case .stalled:
+            return "exclamationmark.triangle"
+        case .attention:
+            return "exclamationmark.triangle.fill"
+        case .asleep:
+            return "moon.zzz"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .unpaired:
+            return "Not Paired"
+        case .waiting:
+            return "Waiting"
+        case .connecting:
+            return "Connecting"
+        case .receiving:
+            return "Receiving"
+        case .senderMuted:
+            return "Muted"
+        case .paused:
+            return "Paused"
+        case .stalled:
+            return "Stalled"
+        case .attention:
+            return "Attention"
+        case .asleep:
+            return "Asleep"
+        }
+    }
+
+    public var accessibilityLabel: String {
+        switch self {
+        case .unpaired:
+            return "SkyMic: No paired device"
+        case .waiting:
+            return "SkyMic: Waiting for paired device"
+        case .connecting:
+            return "SkyMic: Connecting to paired device"
+        case .receiving:
+            return "SkyMic: Receiving audio into BlackHole 2ch"
+        case .senderMuted:
+            return "SkyMic: Connected, muted on iPad"
+        case .paused:
+            return "SkyMic: Connected, paused on iPad"
+        case .stalled:
+            return "SkyMic: Connection stalled"
+        case .attention:
+            return "SkyMic: Attention needed"
+        case .asleep:
+            return "SkyMic: Asleep"
+        }
+    }
+}
+
+/// Visual emphasis level for status pills and banners.
+public enum StatusTone: Equatable, Sendable {
+    case live
+    case active
+    case neutral
+    case caution
+    case warning
+    case critical
+}
+
+/// Paired device metadata safe for display. Secret keys never enter UI models.
+public struct PairedDeviceSummary: Equatable, Sendable {
+    public let revision: UUID
+    public let name: String
+    public let remoteAddress: String?
+    public let hasPendingReplacement: Bool
+
+    public init(
+        revision: UUID,
+        name: String,
+        remoteAddress: String? = nil,
+        hasPendingReplacement: Bool = false
+    ) {
+        self.revision = revision
+        self.name = name
+        self.remoteAddress = remoteAddress
+        self.hasPendingReplacement = hasPendingReplacement
+    }
+}
+
+/// Known sender pause reasons reported over the control channel.
+public enum SenderPauseReason: Equatable, Sendable {
+    case starting
+    case recovering
+    case interrupted(String?)
+    case noInputAvailable
+    case microphoneCoveredOrMuted(String?)
+    case needsForeground
+
+    public init?(captureStateName: String?) {
+        guard let name = captureStateName else { return nil }
+        switch name {
+        case CaptureStateWireName.name(for: .starting):
+            self = .starting
+        case CaptureStateWireName.name(for: .recovering):
+            self = .recovering
+        case CaptureStateWireName.name(for: .interrupted("")):
+            self = .interrupted(nil)
+        case CaptureStateWireName.name(for: .noInputAvailable):
+            self = .noInputAvailable
+        case CaptureStateWireName.name(for: .microphoneCoveredOrMuted("")):
+            self = .microphoneCoveredOrMuted(nil)
+        case CaptureStateWireName.name(for: .needsForeground):
+            self = .needsForeground
+        default:
+            return nil
+        }
+    }
+
+    public var headline: String {
+        switch self {
+        case .starting:
+            return "Starting Microphone on iPad"
+        case .recovering:
+            return "Restarting Microphone on iPad"
+        case .interrupted:
+            return "Paused on iPad"
+        case .noInputAvailable:
+            return "No Microphone on iPad"
+        case .microphoneCoveredOrMuted:
+            return "iPad Microphone Covered"
+        case .needsForeground:
+            return "Open SkyMic on iPad"
+        }
+    }
+
+    public var detailText: String {
+        switch self {
+        case .starting:
+            return "The iPad is starting microphone capture. Output stays silent until audio arrives."
+        case .recovering:
+            return "The iPad is restarting microphone capture. Output stays silent until audio arrives."
+        case .interrupted(let detail):
+            if let detail, !detail.isEmpty {
+                return "Interrupted on iPad (\(detail)). Audio resumes automatically when the interruption ends."
+            }
+            return "Interrupted by a call, Siri, or another app on the iPad. Audio resumes automatically when it ends."
+        case .noInputAvailable:
+            return "No microphone input is available on the iPad. Audio resumes automatically when one is connected."
+        case .microphoneCoveredOrMuted(let detail):
+            if let detail, !detail.isEmpty {
+                return "\(detail). Audio resumes automatically when uncovered."
+            }
+            return "The iPad cover is closed or its hardware microphone switch is muted."
+        case .needsForeground:
+            return "iPadOS paused background recording. Open SkyMic on your iPad to resume."
+        }
+    }
+}
+
+/// Cause of an active link stall on the Mac receiver.
+public enum StallCause: Equatable, Sendable {
+    case missingAudio
+    case missingControl
+
+    public var title: String {
+        switch self {
+        case .missingAudio:
+            return "Audio Stalled"
+        case .missingControl:
+            return "Connection Stalled"
+        }
+    }
+
+    public func detailText(dropSecondsRemaining: Int?, recovering: Bool) -> String {
+        let cause: String
+        switch self {
+        case .missingAudio:
+            cause = "No audio packets have arrived from the iPad."
+        case .missingControl:
+            cause = "No status updates have arrived from the iPad."
+        }
+        if recovering {
+            return "\(cause) Verifying a replacement connection."
+        }
+        if let seconds = dropSecondsRemaining, seconds > 0 {
+            return "\(cause) Output is silent; closing in \(seconds) s if audio does not return."
+        }
+        return "\(cause) Output is silent while waiting for recovery."
+    }
+}
+
+/// Primary receiver connection state.
+public enum ReceiverConnectionStatus: Equatable, Sendable {
+    case idle
+    case answering
+    case verifying
+    case receiving(senderMuted: Bool)
+    case paused(SenderPauseReason)
+    case stalled(StallCause, dropSecondsRemaining: Int?)
+}
+
+/// Replacement link state while an existing active link is still held.
+public enum ReplacementLinkStatus: Equatable, Sendable {
+    case none
+    case answering
+    case verifying
+
+    public var statusNote: String? {
+        switch self {
+        case .none:
+            return nil
+        case .answering:
+            return "Preparing replacement connection…"
+        case .verifying:
+            return "Verifying replacement connection…"
+        }
+    }
+}
+
+/// Live audio and network quality telemetry for the active link.
+public struct AudioLinkTelemetry: Equatable, Sendable {
+    /// Output level in dBFS, typically in the range -60...0.
+    public let levelDBFS: Double?
+    /// Round-trip time in milliseconds.
+    public let roundTripMs: Double?
+    /// True when the displayed WebRTC round-trip reading's response count has not recently changed.
+    public let roundTripStale: Bool
+    /// Packet arrival jitter in milliseconds.
+    public let jitterMs: Double?
+    /// Packet loss percentage in the range 0...100.
+    public let packetLossPercent: Double?
+
+    public init(
+        levelDBFS: Double? = nil,
+        roundTripMs: Double? = nil,
+        roundTripStale: Bool = false,
+        jitterMs: Double? = nil,
+        packetLossPercent: Double? = nil
+    ) {
+        self.levelDBFS = levelDBFS
+        self.roundTripMs = roundTripMs
+        self.roundTripStale = roundTripStale
+        self.jitterMs = jitterMs
+        self.packetLossPercent = packetLossPercent
+    }
+
+    public static let empty = AudioLinkTelemetry()
+
+    /// Normalized level in 0...1 where -60 dBFS maps to 0 and 0 dBFS maps to 1.
+    public var normalizedLevel: Double {
+        guard let levelDBFS, levelDBFS.isFinite else { return 0 }
+        let clamped = min(max(levelDBFS, -60.0), 0.0)
+        return (clamped + 60.0) / 60.0
+    }
+
+    public var formattedLevelDBFS: String {
+        guard let levelDBFS, levelDBFS.isFinite else { return "—" }
+        if levelDBFS <= -60.0 {
+            return "-∞ dBFS"
+        }
+        return String(format: "%.0f dBFS", levelDBFS.rounded())
+    }
+
+    public var formattedRoundTrip: String {
+        guard let roundTripMs, roundTripMs.isFinite, roundTripMs >= 0 else { return "—" }
+        let base: String
+        if roundTripMs < 10.0 {
+            base = String(format: "%.1f ms", roundTripMs)
+        } else {
+            base = String(format: "%.0f ms", roundTripMs.rounded())
+        }
+        return roundTripStale ? "\(base) (old)" : base
+    }
+
+    public var formattedJitter: String {
+        guard let jitterMs, jitterMs.isFinite, jitterMs >= 0 else { return "—" }
+        if jitterMs < 10.0 {
+            return String(format: "%.1f ms", jitterMs)
+        }
+        return String(format: "%.0f ms", jitterMs.rounded())
+    }
+
+    public var formattedPacketLoss: String {
+        guard let packetLossPercent, packetLossPercent.isFinite, packetLossPercent >= 0 else { return "—" }
+        return String(format: "%.1f%%", min(packetLossPercent, 100.0))
+    }
+
+    public var isRoundTripElevated: Bool {
+        guard let roundTripMs, roundTripMs.isFinite else { return false }
+        return roundTripMs >= 200.0
+    }
+
+    public var isJitterElevated: Bool {
+        guard let jitterMs, jitterMs.isFinite else { return false }
+        return jitterMs >= 15.0
+    }
+
+    public var isPacketLossElevated: Bool {
+        guard let packetLossPercent, packetLossPercent.isFinite else { return false }
+        return packetLossPercent >= 2.0
+    }
+}
+
+/// Microphone permission state needed before macOS opens BlackHole 2ch.
+public enum MicrophonePermissionState: Equatable, Sendable {
+    case needsExplanation
+    case granted
+    case denied
+}
+
+/// Pairing sheet state displaying the 12-symbol code and pasteable endpoint line.
+public struct PairingSheetModel: Equatable, Sendable {
+    public enum Status: Equatable, Sendable {
+        case active(endpoint: String, code: String, remainingSeconds: Int)
+        case pendingConfirmation
+        case succeeded(deviceName: String?)
+        case expired
+        case unavailable(String)
+        case failed(String)
+    }
+
+    public let status: Status
+    public let replacingDeviceName: String?
+    public let copiedToClipboard: Bool
+
+    public init(
+        status: Status,
+        replacingDeviceName: String? = nil,
+        copiedToClipboard: Bool = false
+    ) {
+        self.status = status
+        self.replacingDeviceName = replacingDeviceName
+        self.copiedToClipboard = copiedToClipboard
+    }
+
+    public var pasteText: String? {
+        guard case let .active(endpoint, code, _) = status else { return nil }
+        return "\(endpoint) \(code)"
+    }
+
+    public var formattedRemainingTime: String? {
+        guard case let .active(_, _, remainingSeconds) = status else { return nil }
+        let clamped = max(0, remainingSeconds)
+        let minutes = clamped / 60
+        let seconds = clamped % 60
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+}
+
+/// Plain immutable model read by all Mac views.
+public struct MacReceiverModel: Equatable, Sendable {
+    public let asleep: Bool
+    public let listener: ListenerState
+    public let output: OutputState
+    public let connection: ReceiverConnectionStatus
+    public let replacement: ReplacementLinkStatus
+    /// True when the active link's control channel is delayed while audio playout continues.
+    public let controlDelayed: Bool
+    public let pairedDevice: PairedDeviceSummary?
+    public let telemetry: AudioLinkTelemetry
+    public let microphonePermission: MicrophonePermissionState
+    public let boundaryViolations: Int
+    public let statusMessage: String?
+    public let credentialErrorMessage: String?
+    public let launchAtLogin: Bool
+    public let pairingSheet: PairingSheetModel?
+
+    public init(
+        asleep: Bool = false,
+        listener: ListenerState = .stopped,
+        output: OutputState = .stopped,
+        connection: ReceiverConnectionStatus = .idle,
+        replacement: ReplacementLinkStatus = .none,
+        controlDelayed: Bool = false,
+        pairedDevice: PairedDeviceSummary? = nil,
+        telemetry: AudioLinkTelemetry = .empty,
+        microphonePermission: MicrophonePermissionState = .granted,
+        boundaryViolations: Int = 0,
+        statusMessage: String? = nil,
+        credentialErrorMessage: String? = nil,
+        launchAtLogin: Bool = true,
+        pairingSheet: PairingSheetModel? = nil
+    ) {
+        self.asleep = asleep
+        self.listener = listener
+        self.output = output
+        self.connection = connection
+        self.replacement = replacement
+        self.controlDelayed = controlDelayed
+        self.pairedDevice = pairedDevice
+        self.telemetry = telemetry
+        self.microphonePermission = microphonePermission
+        self.boundaryViolations = boundaryViolations
+        self.statusMessage = statusMessage
+        self.credentialErrorMessage = credentialErrorMessage
+        self.launchAtLogin = launchAtLogin
+        self.pairingSheet = pairingSheet
+    }
+
+    /// Maps a live `MicLinkCore.ReceiverMachine` (including delayed-control state and
+    /// authoritative stall cause) into the view model without keeping any secret key material.
+    public static func from(
+        receiver: ReceiverMachine,
+        pairedDevice: PairedDeviceSummary?,
+        telemetry: AudioLinkTelemetry,
+        microphonePermission: MicrophonePermissionState,
+        launchAtLogin: Bool,
+        pairingSheet: PairingSheetModel? = nil,
+        credentialErrorMessage: String? = nil,
+        nowMs: UInt64 = 0
+    ) -> MacReceiverModel {
+        from(
+            machineState: receiver.state,
+            pairedDevice: pairedDevice,
+            telemetry: telemetry,
+            microphonePermission: microphonePermission,
+            launchAtLogin: launchAtLogin,
+            pairingSheet: pairingSheet,
+            credentialErrorMessage: credentialErrorMessage,
+            nowMs: nowMs,
+            controlDelayed: receiver.isControlDelayed,
+            stallCause: receiver.activeStallCause
+        )
+    }
+
+    /// Maps a `MicLinkCore.MachineState` snapshot into the view model without keeping any secret key material.
+    public static func from(
+        machineState: MachineState,
+        pairedDevice: PairedDeviceSummary?,
+        telemetry: AudioLinkTelemetry,
+        microphonePermission: MicrophonePermissionState,
+        launchAtLogin: Bool,
+        pairingSheet: PairingSheetModel? = nil,
+        credentialErrorMessage: String? = nil,
+        nowMs: UInt64 = 0,
+        controlDelayed: Bool = false,
+        stallCause: ReceiverStallCause? = nil
+    ) -> MacReceiverModel {
+        let connection: ReceiverConnectionStatus
+        let replacement: ReplacementLinkStatus
+
+        if let active = machineState.active {
+            switch active.phase {
+            case .receiving:
+                connection = .receiving(senderMuted: active.muted)
+            case .paused:
+                let reason = SenderPauseReason(captureStateName: active.capture) ?? .interrupted(nil)
+                connection = .paused(reason)
+            case .stalled:
+                // Use the receiver's authoritative stall cause rather than
+                // inferring missing control from snapshot age (a running link can legitimately have an
+                // old snapshot and subsequently stall because audio stopped).
+                let cause: StallCause
+                if let stallCause {
+                    switch stallCause {
+                    case .missingAudio:
+                        cause = .missingAudio
+                    case .missingControl:
+                        cause = .missingControl
+                    }
+                } else if active.capture == CaptureStateWireName.name(for: .running) {
+                    cause = .missingAudio
+                } else {
+                    cause = .missingControl
+                }
+                let dropRemaining: Int? = machineState.alarms
+                    .first(where: { $0.kind == .drop && $0.link == active.id })
+                    .map { alarm in
+                        guard alarm.dueMs > nowMs else { return 0 }
+                        return Int(((alarm.dueMs - nowMs) + 999) / 1_000)
+                    }
+                connection = .stalled(cause, dropSecondsRemaining: dropRemaining)
+            case .verifying:
+                connection = .verifying
+            case .opening, .creating, .preparing, .negotiating, .applying, .answering:
+                connection = .answering
+            }
+
+            if let staged = machineState.staged {
+                switch staged.phase {
+                case .verifying:
+                    replacement = .verifying
+                default:
+                    replacement = .answering
+                }
+            } else {
+                replacement = .none
+            }
+        } else if let staged = machineState.staged {
+            replacement = .none
+            switch staged.phase {
+            case .verifying:
+                connection = .verifying
+            default:
+                connection = .answering
+            }
+        } else {
+            connection = .idle
+            replacement = .none
+        }
+
+        let effectiveTelemetry: AudioLinkTelemetry
+        switch connection {
+        case .idle, .answering:
+            effectiveTelemetry = .empty
+        case .verifying:
+            effectiveTelemetry = AudioLinkTelemetry(
+                levelDBFS: nil,
+                roundTripMs: telemetry.roundTripMs,
+                roundTripStale: telemetry.roundTripStale,
+                jitterMs: telemetry.jitterMs,
+                packetLossPercent: telemetry.packetLossPercent
+            )
+        case .receiving(senderMuted: false):
+            effectiveTelemetry = telemetry
+        case .receiving(senderMuted: true), .paused, .stalled:
+            effectiveTelemetry = AudioLinkTelemetry(
+                levelDBFS: nil,
+                roundTripMs: telemetry.roundTripMs,
+                roundTripStale: telemetry.roundTripStale,
+                jitterMs: telemetry.jitterMs,
+                packetLossPercent: telemetry.packetLossPercent
+            )
+        }
+
+        let effectiveControlDelayed = !machineState.asleep && machineState.active != nil && controlDelayed
+
+        return MacReceiverModel(
+            asleep: machineState.asleep,
+            listener: machineState.listener,
+            output: machineState.output,
+            connection: connection,
+            replacement: replacement,
+            controlDelayed: effectiveControlDelayed,
+            pairedDevice: pairedDevice,
+            telemetry: effectiveTelemetry,
+            microphonePermission: microphonePermission,
+            boundaryViolations: machineState.violations,
+            statusMessage: machineState.message,
+            credentialErrorMessage: credentialErrorMessage,
+            launchAtLogin: launchAtLogin,
+            pairingSheet: pairingSheet
+        )
+    }
+
+    // MARK: - Derived UI State
+
+    public var hasCommittedLink: Bool {
+        switch connection {
+        case .verifying, .receiving, .paused, .stalled:
+            return true
+        case .idle, .answering:
+            return false
+        }
+    }
+
+    public var isListenerProblem: Bool {
+        switch listener {
+        case .unavailable, .portInUse:
+            return true
+        case .stopped, .listening:
+            return false
+        }
+    }
+
+    public var isOutputProblem: Bool {
+        switch output {
+        case .deviceMissing, .failed:
+            return true
+        case .stopped, .starting, .running:
+            return false
+        }
+    }
+
+    public var iconState: MenuBarIconState {
+        if asleep {
+            return .asleep
+        }
+        if isListenerProblem || isOutputProblem || microphonePermission != .granted {
+            return .attention
+        }
+        if boundaryViolations > 0 && connection == .idle {
+            return .attention
+        }
+        switch connection {
+        case .receiving(senderMuted: false):
+            return .receiving
+        case .receiving(senderMuted: true):
+            return .senderMuted
+        case .paused:
+            return .paused
+        case .stalled:
+            return .stalled
+        case .answering, .verifying:
+            return .connecting
+        case .idle:
+            return pairedDevice == nil ? .unpaired : .waiting
+        }
+    }
+
+    public var connectionStateTitle: String {
+        if asleep {
+            return "Asleep"
+        }
+        switch listener {
+        case .unavailable:
+            return "Tailscale Unavailable"
+        case .portInUse(let port):
+            return "Port \(port) In Use"
+        case .stopped, .listening:
+            break
+        }
+        switch output {
+        case .deviceMissing:
+            return "BlackHole 2ch Not Found"
+        case .failed:
+            return "Audio Output Error"
+        case .stopped, .starting, .running:
+            break
+        }
+        if microphonePermission != .granted {
+            return "Permission Needed"
+        }
+        switch connection {
+        case .receiving(senderMuted: false):
+            return "Receiving Audio"
+        case .receiving(senderMuted: true):
+            return "Muted on iPad"
+        case .paused(let reason):
+            return reason.headline
+        case .stalled(let cause, _):
+            return cause.title
+        case .verifying:
+            return "Verifying Connection"
+        case .answering:
+            return "Connecting…"
+        case .idle:
+            if boundaryViolations > 0 {
+                return "Connection Blocked"
+            }
+            if case .stopped = listener {
+                return "Starting Listener…"
+            }
+            return pairedDevice == nil ? "Not Paired" : "Waiting for iPad"
+        }
+    }
+
+    public var statusBadgeText: String {
+        if asleep {
+            return "Asleep"
+        }
+        if isListenerProblem || isOutputProblem || microphonePermission != .granted {
+            return "Attention"
+        }
+        switch connection {
+        case .receiving(senderMuted: false):
+            return controlDelayed ? "Impaired" : "Live"
+        case .receiving(senderMuted: true):
+            return "Muted"
+        case .paused:
+            return "Paused"
+        case .stalled:
+            return "Stalled"
+        case .answering, .verifying:
+            return "Connecting"
+        case .idle:
+            if boundaryViolations > 0 {
+                return "Blocked"
+            }
+            if case .stopped = listener {
+                return "Starting"
+            }
+            return pairedDevice == nil ? "Setup" : "Idle"
+        }
+    }
+
+    public var statusTone: StatusTone {
+        if asleep {
+            return .neutral
+        }
+        if isListenerProblem || isOutputProblem {
+            return .critical
+        }
+        if microphonePermission != .granted {
+            return .warning
+        }
+        switch connection {
+        case .receiving(senderMuted: false):
+            return controlDelayed ? .caution : .live
+        case .receiving(senderMuted: true):
+            return .caution
+        case .paused:
+            return .caution
+        case .stalled:
+            return .warning
+        case .answering, .verifying:
+            return .active
+        case .idle:
+            return boundaryViolations > 0 ? .critical : .neutral
+        }
+    }
+
+    public var connectionStateSubtitle: String? {
+        if asleep {
+            return "Listener and audio output are stopped while this Mac is asleep."
+        }
+        if isListenerProblem {
+            return nil
+        }
+        if isOutputProblem {
+            if hasCommittedLink {
+                return "Connected to your iPad, but audio is discarded until BlackHole 2ch is available."
+            }
+            return nil
+        }
+        if microphonePermission != .granted {
+            return nil
+        }
+        switch connection {
+        case .receiving(senderMuted: false):
+            if let note = replacement.statusNote {
+                return note
+            }
+            if controlDelayed {
+                return "Playing into BlackHole 2ch. Status updates from your iPad are delayed."
+            }
+            return "Playing into BlackHole 2ch."
+        case .receiving(senderMuted: true):
+            if controlDelayed {
+                return "Connection is active, but status updates from your iPad are delayed. Your iPad microphone is muted."
+            }
+            return "Connection is active. Your iPad microphone is muted."
+        case .paused(let reason):
+            return reason.detailText
+        case .stalled(let cause, let dropSeconds):
+            return cause.detailText(
+                dropSecondsRemaining: dropSeconds,
+                recovering: replacement != .none
+            )
+        case .verifying:
+            return "Checking Tailscale route and waiting for first audio packets."
+        case .answering:
+            return "Negotiating encrypted media link with your paired iPad."
+        case .idle:
+            if boundaryViolations > 0 {
+                return nil
+            }
+            if case .stopped = listener {
+                return "Checking Tailscale identity and opening listener."
+            }
+            if pairedDevice == nil {
+                return "Pair your iPad or iPhone to send microphone audio to BlackHole 2ch."
+            }
+            return "Start SkyMic on your paired device to begin sending audio."
+        }
+    }
+
+    public var outputStatusLabel: String {
+        if asleep {
+            return "Stopped"
+        }
+        switch output {
+        case .stopped:
+            return "Standby"
+        case .starting:
+            return "Starting…"
+        case .running:
+            return "Active"
+        case .deviceMissing:
+            return "Not Found"
+        case .failed:
+            return "Error"
+        }
+    }
+
+    public var outputTone: StatusTone {
+        if asleep {
+            return .neutral
+        }
+        switch output {
+        case .stopped:
+            return .neutral
+        case .starting:
+            return .active
+        case .running:
+            return .live
+        case .deviceMissing, .failed:
+            return .critical
+        }
+    }
+
+    public var listenerSummaryText: String {
+        if asleep {
+            return "Stopped"
+        }
+        switch listener {
+        case .stopped:
+            return "Starting…"
+        case .listening(let address, _, let port):
+            return "\(address):\(port)"
+        case .unavailable:
+            return "Unavailable"
+        case .portInUse(let port):
+            return "Port \(port) in use"
+        }
+    }
+
+    public var listenerTone: StatusTone {
+        if asleep {
+            return .neutral
+        }
+        switch listener {
+        case .stopped:
+            return .neutral
+        case .listening:
+            return .live
+        case .unavailable, .portInUse:
+            return .critical
+        }
+    }
+
+    /// True when the audio level meter should actively display signal level.
+    public var showsLiveAudioLevel: Bool {
+        guard !asleep, !isOutputProblem else { return false }
+        if case .receiving(senderMuted: false) = connection {
+            return telemetry.levelDBFS != nil
+        }
+        return false
+    }
+
+    public var canStartPairing: Bool {
+        !asleep && listenerEndpointText != nil
+    }
+
+    public var listenerEndpointText: String? {
+        guard case let .listening(address, _, port) = listener else { return nil }
+        return "\(address):\(port)"
+    }
+
+    public var boundaryViolationNotice: String? {
+        guard boundaryViolations > 0 else { return nil }
+        if boundaryViolations == 1 {
+            return "SkyMic closed the connection because it was no longer running over Tailscale."
+        }
+        return "SkyMic closed \(boundaryViolations) connections because they were no longer running over Tailscale."
+    }
+}
+
+/// Action callbacks wired by the host entry point (no networking or audio code in views).
+public struct MacReceiverActions: Sendable {
+    public var onOpenPairing: @MainActor () -> Void
+    public var onRemovePairedDevice: @MainActor () -> Void
+    public var onCopyPairingText: @MainActor (String) -> Void
+    public var onRegeneratePairingCode: @MainActor () -> Void
+    public var onClosePairingSheet: @MainActor () -> Void
+    public var onRequestMicrophoneAccess: @MainActor () -> Void
+    public var onDismissPermissionPrompt: @MainActor () -> Void
+    public var onOpenMicrophoneSettings: @MainActor () -> Void
+    public var onToggleLaunchAtLogin: @MainActor (Bool) -> Void
+    public var onRetryCredentialLoad: @MainActor () -> Void
+    public var onOpenDiagnostics: (@MainActor () -> Void)?
+    public var onQuit: @MainActor () -> Void
+
+    public init(
+        onOpenPairing: @escaping @MainActor () -> Void = {},
+        onRemovePairedDevice: @escaping @MainActor () -> Void = {},
+        onCopyPairingText: @escaping @MainActor (String) -> Void = { _ in },
+        onRegeneratePairingCode: @escaping @MainActor () -> Void = {},
+        onClosePairingSheet: @escaping @MainActor () -> Void = {},
+        onRequestMicrophoneAccess: @escaping @MainActor () -> Void = {},
+        onDismissPermissionPrompt: @escaping @MainActor () -> Void = {},
+        onOpenMicrophoneSettings: @escaping @MainActor () -> Void = {},
+        onToggleLaunchAtLogin: @escaping @MainActor (Bool) -> Void = { _ in },
+        onRetryCredentialLoad: @escaping @MainActor () -> Void = {},
+        onOpenDiagnostics: (@MainActor () -> Void)? = nil,
+        onQuit: @escaping @MainActor () -> Void = {}
+    ) {
+        self.onOpenPairing = onOpenPairing
+        self.onRemovePairedDevice = onRemovePairedDevice
+        self.onCopyPairingText = onCopyPairingText
+        self.onRegeneratePairingCode = onRegeneratePairingCode
+        self.onClosePairingSheet = onClosePairingSheet
+        self.onRequestMicrophoneAccess = onRequestMicrophoneAccess
+        self.onDismissPermissionPrompt = onDismissPermissionPrompt
+        self.onOpenMicrophoneSettings = onOpenMicrophoneSettings
+        self.onToggleLaunchAtLogin = onToggleLaunchAtLogin
+        self.onRetryCredentialLoad = onRetryCredentialLoad
+        self.onOpenDiagnostics = onOpenDiagnostics
+        self.onQuit = onQuit
+    }
+
+    public static let noop = MacReceiverActions()
+}

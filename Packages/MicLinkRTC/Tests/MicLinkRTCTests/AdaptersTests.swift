@@ -1,0 +1,2321 @@
+// SPDX-License-Identifier: MIT
+
+import AudioToolbox
+import Darwin
+import LiveKitWebRTC
+import MicLinkCore
+import os
+import XCTest
+@testable import MicLinkRTC
+
+// MARK: - Darwin thread-local real-time allocation detector (zero-allocation proof)
+
+private let rtAllocZoneKey: pthread_key_t = {
+    var key: pthread_key_t = 0
+    pthread_key_create(&key, nil)
+    return key
+}()
+
+private typealias MallocLoggerFn = @convention(c) (
+    UInt32, UInt, UInt, UInt, UInt, UInt32
+) -> Void
+
+@_silgen_name("malloc_logger")
+private nonisolated(unsafe) var darwinMallocLogger: MallocLoggerFn?
+
+private final class ThreadLocalAllocCounter: @unchecked Sendable {
+    var count: Int64 = 0
+    var firstType: UInt32 = 0
+    var firstSize: UInt = 0
+    var capturedStack: Bool = false
+    var stackAddrs = [UnsafeMutableRawPointer?](repeating: nil, count: 16)
+    var stackDepth: Int32 = 0
+}
+
+private let rtAllocLoggerCallback: MallocLoggerFn = { type, arg1, arg2, arg3, _, _ in
+    // Track malloc (2), calloc/realloc (4), free (8) flags on the tagged RT thread only.
+    guard let raw = pthread_getspecific(rtAllocZoneKey) else { return }
+    let counter = Unmanaged<ThreadLocalAllocCounter>.fromOpaque(raw).takeUnretainedValue()
+    if (type & 0x06) != 0 {
+        counter.count &+= 1
+        if !counter.capturedStack {
+            counter.capturedStack = true
+            counter.firstType = type
+            counter.firstSize = arg2
+            counter.stackDepth = counter.stackAddrs.withUnsafeMutableBufferPointer { buf in
+                backtrace(buf.baseAddress!, Int32(buf.count))
+            }
+        }
+    }
+}
+
+private func countHeapAllocationsOnCurrentThread(_ body: () -> Void) -> Int64 {
+    let counter = ThreadLocalAllocCounter()
+    let prevLogger = darwinMallocLogger
+    let ptr = Unmanaged.passUnretained(counter).toOpaque()
+    pthread_setspecific(rtAllocZoneKey, ptr)
+    darwinMallocLogger = rtAllocLoggerCallback
+    body()
+    darwinMallocLogger = prevLogger
+    pthread_setspecific(rtAllocZoneKey, nil)
+    if counter.capturedStack {
+        print("FIRST_ALLOC type=0x\(String(counter.firstType, radix: 16)) size=\(counter.firstSize)")
+        counter.stackAddrs.withUnsafeMutableBufferPointer { buf in
+            if let syms = backtrace_symbols(buf.baseAddress!, counter.stackDepth) {
+                for i in 0..<Int(counter.stackDepth) {
+                    if let s = syms[i] { print("  [\(i)] \(String(cString: s))") }
+                }
+                free(syms)
+            }
+        }
+    }
+    return counter.count
+}
+
+private struct CallbackDeadlineTracker {
+    let sampleRate: Double
+    var maxDurationUs: Double = 0
+    var worstRatio: Double = 0
+    var worstDurationUs: Double = 0
+    var worstDeadlineUs: Double = 0
+    var worstFrames: Int = 0
+    var overrunCount: Int = 0
+
+    @inline(__always)
+    mutating func record(durationUs: Double, frames: Int) {
+        let deadlineUs = (Double(frames) / sampleRate) * 1_000_000.0
+        if durationUs > maxDurationUs {
+            maxDurationUs = durationUs
+        }
+        let ratio = deadlineUs > 0 ? (durationUs / deadlineUs) : Double.infinity
+        if ratio > worstRatio {
+            worstRatio = ratio
+            worstDurationUs = durationUs
+            worstDeadlineUs = deadlineUs
+            worstFrames = frames
+        }
+        if durationUs > deadlineUs {
+            overrunCount &+= 1
+        }
+    }
+}
+
+// MARK: - Shared synthetic capture and playout test doubles
+
+final class SyntheticCaptureStream: AudioCaptureStream, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let sinkLease = RTQuiescableLease()
+    private var activeSink: CaptureSink?
+
+    private struct State: @unchecked Sendable {
+        var timing: StreamTiming = StreamTiming(PCMFormat(sampleRate: 48_000, channels: 1), buffer: 0.01, latency: 0.005)
+        var state: CaptureState = .off
+        var muted: Bool = false
+        var onState: (@MainActor (CaptureState) -> Void)?
+        var onFormatChange: (@Sendable (PCMFormat) -> Void)?
+        var onStreamEvent: (@Sendable (StreamEvent) -> Void)?
+        var startCallCount: Int = 0
+        var stopCallCount: Int = 0
+        var replaceSinkCallCount: Int = 0
+        var runningThread: Thread?
+        var stopRequested: Bool = false
+        var doneSemaphore: DispatchSemaphore?
+        var frameSizeSequence: [Int] = [480]
+    }
+
+    var format: PCMFormat { lock.withLock { $0.timing.format } }
+    var timing: StreamTiming { lock.withLock { $0.timing } }
+    var state: CaptureState { lock.withLock { $0.state } }
+    var onState: (@MainActor (CaptureState) -> Void)? {
+        get { lock.withLockUnchecked { $0.onState } }
+        set { lock.withLockUnchecked { $0.onState = newValue } }
+    }
+    var onFormatChange: (@Sendable (PCMFormat) -> Void)? {
+        get { lock.withLock { $0.onFormatChange } }
+        set { lock.withLock { $0.onFormatChange = newValue } }
+    }
+    var onStreamEvent: (@Sendable (StreamEvent) -> Void)? {
+        get { lock.withLock { $0.onStreamEvent } }
+        set { lock.withLock { $0.onStreamEvent = newValue } }
+    }
+    var sink: CaptureSink? {
+        get { activeSink }
+        set { replaceSink(newValue) }
+    }
+    var muted: Bool {
+        get { lock.withLock { $0.muted } }
+        set { lock.withLock { $0.muted = newValue } }
+    }
+    var levelDBFS: Float { -12.0 }
+    var categoryGuardCount: Int { 0 }
+
+    var startCallCount: Int { lock.withLock { $0.startCallCount } }
+    var stopCallCount: Int { lock.withLock { $0.stopCallCount } }
+    var replaceSinkCallCount: Int { lock.withLock { $0.replaceSinkCallCount } }
+
+    func setFrameSizeSequence(_ sizes: [Int]) {
+        lock.withLock { $0.frameSizeSequence = sizes.isEmpty ? [480] : sizes }
+    }
+
+    func updateTiming(_ newTiming: StreamTiming) {
+        lock.withLock { $0.timing = newTiming }
+    }
+
+    /// Quiescent `replaceSink`: returns only when the previous sink can no longer be invoked.
+    func replaceSink(_ sink: CaptureSink?) {
+        sinkLease.deactivateAndQuiesce()
+        activeSink = sink
+        lock.withLock { $0.replaceSinkCallCount += 1 }
+        if sink != nil {
+            sinkLease.activate()
+        }
+    }
+
+    func start(_ settings: CaptureSettings) throws {
+        lock.withLock {
+            $0.startCallCount += 1
+            $0.state = .running
+        }
+        startSyntheticToneThread()
+    }
+
+    func apply(_ settings: CaptureSettings) {}
+    func retryNow() {}
+
+    func stop() {
+        lock.withLock {
+            $0.stopCallCount += 1
+            $0.state = .off
+        }
+        stopSyntheticToneThread()
+    }
+
+    /// Starts a synthetic 440 Hz sine-wave generator thread (zero microphone access).
+    func startSyntheticToneThread(timing: StreamTiming? = nil) {
+        stopSyntheticToneThread()
+        let effectiveTiming: StreamTiming
+        if let timing {
+            lock.withLock { $0.timing = timing }
+            effectiveTiming = timing
+        } else {
+            effectiveTiming = lock.withLock { $0.timing }
+        }
+        let cb = lock.withLock { $0.onStreamEvent }
+        cb?(.willStart(effectiveTiming, onDevice: true))
+
+        let done = DispatchSemaphore(value: 0)
+        lock.withLock {
+            $0.stopRequested = false
+            $0.doneSemaphore = done
+            $0.state = .running
+        }
+
+        let thread = Thread { [self] in
+            defer { done.signal() }
+            let fmt = effectiveTiming.format
+            let maxFrames = 1024
+            let pcm = UnsafeMutablePointer<Int16>.allocate(capacity: maxFrames * max(1, fmt.channels))
+            defer { pcm.deallocate() }
+
+            var phase: Double = 0
+            let phaseStep = 2.0 * Double.pi * 440.0 / fmt.sampleRate
+            var idx = 0
+            var nextDeadline = DispatchTime.now().uptimeNanoseconds
+
+            while !self.lock.withLock({ $0.stopRequested }) {
+                let sizes = self.lock.withLock { $0.frameSizeSequence }
+                let frames = min(maxFrames, max(16, sizes[idx % sizes.count]))
+                idx &+= 1
+                let isMuted = self.lock.withLock { $0.muted }
+
+                for f in 0..<frames {
+                    let sample: Int16 = isMuted ? 0 : Int16(12_000.0 * sin(phase))
+                    phase += phaseStep
+                    if phase > 2.0 * Double.pi { phase -= 2.0 * Double.pi }
+                    for ch in 0..<fmt.channels {
+                        pcm[f * fmt.channels + ch] = sample
+                    }
+                }
+
+                let periodNs = UInt64(Double(frames) / fmt.sampleRate * 1_000_000_000.0)
+                nextDeadline &+= periodNs
+                let now = DispatchTime.now().uptimeNanoseconds
+                if nextDeadline > now {
+                    let sleepUs = UInt32(min(20_000, (nextDeadline - now) / 1_000))
+                    if sleepUs > 0 { usleep(sleepUs) }
+                } else {
+                    nextDeadline = now
+                }
+
+                if self.sinkLease.tryEnter() {
+                    if let s = self.activeSink {
+                        s(UnsafePointer(pcm), frames, fmt, mach_absolute_time())
+                    }
+                    self.sinkLease.exit()
+                }
+            }
+        }
+        thread.name = "SyntheticCaptureTone"
+        thread.qualityOfService = .userInteractive
+        lock.withLockUnchecked { $0.runningThread = thread }
+        thread.start()
+    }
+
+    func stopSyntheticToneThread() {
+        let (done, cb) = lock.withLock { state -> (DispatchSemaphore?, (@Sendable (StreamEvent) -> Void)?) in
+            state.stopRequested = true
+            let d = state.doneSemaphore
+            state.doneSemaphore = nil
+            state.runningThread = nil
+            return (d, state.onStreamEvent)
+        }
+        cb?(.willStop)
+        done?.wait()
+    }
+}
+
+final class CountingLoopbackOutput: LoopbackOutput, @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let pullLease = RTQuiescableLease()
+    private var activePull: PlayoutPull?
+
+    private let pullCallbacksCounter = RTAtomicInt64(0)
+    private let pulledFramesCounter = RTAtomicInt64(0)
+    private let nonSilentCallbacksCounter = RTAtomicInt64(0)
+    private let peakAbsSampleCounter = RTAtomicInt32(0)
+    private let firstNonSilentUptimeNsCounter = RTAtomicInt64(0)
+
+    private struct State: @unchecked Sendable {
+        var timing: StreamTiming = StreamTiming(PCMFormat(sampleRate: 48_000, channels: 2), buffer: 0.01, latency: 0.01)
+        var onStreamEvent: (@Sendable (StreamEvent) -> Void)?
+        var onState: (@Sendable (UInt64, OutputState) -> Void)?
+        var running: Bool = false
+        var stopRequested: Bool = false
+        var doneSemaphore: DispatchSemaphore?
+        var frameSizeSequence: [Int] = [480]
+    }
+
+    var levelDBFS: Float { -20.0 }
+    var onStreamEvent: (@Sendable (StreamEvent) -> Void)? {
+        get { lock.withLock { $0.onStreamEvent } }
+        set { lock.withLock { $0.onStreamEvent = newValue } }
+    }
+    var onState: (@Sendable (UInt64, OutputState) -> Void)? {
+        get { lock.withLock { $0.onState } }
+        set { lock.withLock { $0.onState = newValue } }
+    }
+
+    var pullCallbacks: Int64 { pullCallbacksCounter.load() }
+    var pulledFrames: Int64 { pulledFramesCounter.load() }
+    var nonSilentCallbacks: Int64 { nonSilentCallbacksCounter.load() }
+    var peakAbsSample: Int32 { peakAbsSampleCounter.load() }
+    var firstNonSilentUptimeNs: UInt64 { UInt64(bitPattern: firstNonSilentUptimeNsCounter.load()) }
+
+    func resetCounters() {
+        pullCallbacksCounter.store(0)
+        pulledFramesCounter.store(0)
+        nonSilentCallbacksCounter.store(0)
+        peakAbsSampleCounter.store(0)
+        firstNonSilentUptimeNsCounter.store(0)
+    }
+
+    func setFrameSizeSequence(_ sizes: [Int]) {
+        lock.withLock { $0.frameSizeSequence = sizes.isEmpty ? [480] : sizes }
+    }
+
+    func replacePull(_ pull: PlayoutPull?) {
+        pullLease.deactivateAndQuiesce()
+        activePull = pull
+        if pull != nil {
+            pullLease.activate()
+        }
+    }
+
+    func setRunning(_ running: Bool, token: UInt64) {
+        if running {
+            startOutput(token: token)
+        } else {
+            stopOutput(token: token)
+        }
+    }
+
+    func startOutput(timing: StreamTiming? = nil, token: UInt64 = 1) {
+        stopOutput(token: token)
+        let effectiveTiming: StreamTiming
+        if let timing {
+            lock.withLock { $0.timing = timing }
+            effectiveTiming = timing
+        } else {
+            effectiveTiming = lock.withLock { $0.timing }
+        }
+
+        let (streamEvent, stateEvent) = lock.withLock { ($0.onStreamEvent, $0.onState) }
+        streamEvent?(.willStart(effectiveTiming, onDevice: true))
+
+        let done = DispatchSemaphore(value: 0)
+        lock.withLock {
+            $0.running = true
+            $0.stopRequested = false
+            $0.doneSemaphore = done
+        }
+        stateEvent?(token, .running)
+
+        let thread = Thread { [self] in
+            defer { done.signal() }
+            let fmt = effectiveTiming.format
+            let maxFrames = 1024
+            let buf = UnsafeMutablePointer<Int16>.allocate(capacity: maxFrames * max(1, fmt.channels))
+            defer { buf.deallocate() }
+
+            var idx = 0
+            var nextDeadline = DispatchTime.now().uptimeNanoseconds
+            while !self.lock.withLock({ $0.stopRequested }) {
+                let sizes = self.lock.withLock { $0.frameSizeSequence }
+                let frames = min(maxFrames, max(16, sizes[idx % sizes.count]))
+                idx &+= 1
+                let count = frames * fmt.channels
+                memset(buf, 0, count * MemoryLayout<Int16>.size)
+
+                let periodNs = UInt64(Double(frames) / fmt.sampleRate * 1_000_000_000.0)
+                nextDeadline &+= periodNs
+                let now = DispatchTime.now().uptimeNanoseconds
+                if nextDeadline > now {
+                    let sleepUs = UInt32(min(20_000, (nextDeadline - now) / 1_000))
+                    if sleepUs > 0 { usleep(sleepUs) }
+                } else {
+                    nextDeadline = now
+                }
+
+                if self.pullLease.tryEnter() {
+                    if let pull = self.activePull {
+                        pull(buf, frames, fmt)
+                        self.pullCallbacksCounter.addAndFetch(1)
+                        self.pulledFramesCounter.addAndFetch(Int64(frames))
+                        var localPeak: Int32 = 0
+                        var sIdx = 0
+                        while sIdx < count {
+                            let v = abs(Int32(buf[sIdx]))
+                            if v > localPeak { localPeak = v }
+                            sIdx &+= 1
+                        }
+                        if localPeak > 0 {
+                            let nowNs = Int64(bitPattern: DispatchTime.now().uptimeNanoseconds)
+                            _ = self.firstNonSilentUptimeNsCounter.compareExchange(expected: 0, desired: nowNs)
+                            self.nonSilentCallbacksCounter.addAndFetch(1)
+                            let cur = self.peakAbsSampleCounter.load()
+                            if localPeak > cur {
+                                self.peakAbsSampleCounter.store(localPeak)
+                            }
+                        }
+                    }
+                    self.pullLease.exit()
+                }
+            }
+        }
+        thread.name = "CountingLoopbackOutput"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    func stopOutput(token: UInt64 = 1) {
+        let (done, streamEvent, stateEvent) = lock.withLock { state -> (DispatchSemaphore?, (@Sendable (StreamEvent) -> Void)?, (@Sendable (UInt64, OutputState) -> Void)?) in
+            guard state.running else { return (nil, nil, nil) }
+            state.stopRequested = true
+            state.running = false
+            let d = state.doneSemaphore
+            state.doneSemaphore = nil
+            return (d, state.onStreamEvent, state.onState)
+        }
+        streamEvent?(.willStop)
+        done?.wait()
+        stateEvent?(token, .stopped)
+    }
+}
+
+/// Fake `LKRTCAudioDeviceDelegate` executing `dispatchSync` on a dedicated ADM queue
+/// (reentrant-safe) and tracking exact notification order + real-time delivery counts.
+final class FakeADMDelegate: NSObject, LKRTCAudioDeviceDelegate, @unchecked Sendable {
+    private let admQueue = DispatchQueue(label: "FakeADM.thread")
+    private let admQueueKey = DispatchSpecificKey<UInt8>()
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    private struct State {
+        var events: [String] = []
+        var observedInputRates: [Double] = []
+        var observedOutputRates: [Double] = []
+        var playoutFillValue: Int16 = 1234
+        var deliverCallbackThreads: Set<UInt64> = []
+        var playoutCallbackThreads: Set<UInt64> = []
+    }
+
+    let deliveredCallbacks = RTAtomicInt64(0)
+    let deliveredFrames = RTAtomicInt64(0)
+    let playoutCallbacks = RTAtomicInt64(0)
+    let playoutFrames = RTAtomicInt64(0)
+    weak var device: (any LKRTCAudioDevice)?
+    var recordEventsOnAudioThread: Bool = false
+    /// Optional hook invoked inside `getPlayoutData` AFTER filling the buffer with non-zero samples.
+    var onPlayoutPullFilled: (@Sendable () -> Void)?
+    /// Optional hook invoked inside `deliverRecordedData` when an admitted capture delivery executes.
+    var onRecordedDataEntered: (@Sendable () -> Void)?
+
+    override init() {
+        super.init()
+        admQueue.setSpecific(key: admQueueKey, value: 1)
+    }
+
+    var events: [String] { lock.withLock { $0.events } }
+    var observedInputRates: [Double] { lock.withLock { $0.observedInputRates } }
+    var observedOutputRates: [Double] { lock.withLock { $0.observedOutputRates } }
+
+    func setPlayoutFillValue(_ value: Int16) {
+        lock.withLock { $0.playoutFillValue = value }
+    }
+
+    var deliverRecordedData: LKRTCAudioDeviceDeliverRecordedDataBlock {
+        if !recordEventsOnAudioThread {
+            let cbCounter = deliveredCallbacks
+            let frCounter = deliveredFrames
+            let hook = onRecordedDataEntered
+            return { _, _, _, frameCount, _, _, _ in
+                hook?()
+                cbCounter.addAndFetch(1)
+                frCounter.addAndFetch(Int64(frameCount))
+                return noErr
+            }
+        }
+        let hook = onRecordedDataEntered
+        return { [weak self] _, _, _, frameCount, _, _, _ in
+            hook?()
+            guard let self else { return noErr }
+            self.deliveredCallbacks.addAndFetch(1)
+            self.deliveredFrames.addAndFetch(Int64(frameCount))
+            self.lock.withLock { $0.events.append("deliver:\(frameCount)") }
+            return noErr
+        }
+    }
+
+    var getPlayoutData: LKRTCAudioDeviceGetPlayoutDataBlock {
+        let cbCounter = playoutCallbacks
+        let frCounter = playoutFrames
+        let hook = onPlayoutPullFilled
+        return { _, _, _, frameCount, outputData in
+            cbCounter.addAndFetch(1)
+            frCounter.addAndFetch(Int64(frameCount))
+            if let base = outputData.pointee.mBuffers.mData {
+                let sampleCount = Int(outputData.pointee.mBuffers.mDataByteSize) / MemoryLayout<Int16>.size
+                let ptr = base.assumingMemoryBound(to: Int16.self)
+                var i = 0
+                while i < sampleCount {
+                    ptr[i] = 1234
+                    i &+= 1
+                }
+            }
+            hook?()
+            return noErr
+        }
+    }
+
+    var preferredInputSampleRate: Double { 48_000 }
+    var preferredInputIOBufferDuration: TimeInterval { 0.01 }
+    var preferredOutputSampleRate: Double { 48_000 }
+    var preferredOutputIOBufferDuration: TimeInterval { 0.01 }
+
+    func notifyAudioInputParametersChange() {
+        let rate = device?.deviceInputSampleRate ?? 0
+        lock.withLock {
+            $0.events.append("inputParamsChanged:\(Int(rate))")
+            $0.observedInputRates.append(rate)
+        }
+    }
+
+    func notifyAudioOutputParametersChange() {
+        let rate = device?.deviceOutputSampleRate ?? 0
+        lock.withLock {
+            $0.events.append("outputParamsChanged:\(Int(rate))")
+            $0.observedOutputRates.append(rate)
+        }
+    }
+
+    func notifyAudioInputInterrupted() {
+        lock.withLock { $0.events.append("inputInterrupted") }
+    }
+
+    func notifyAudioOutputInterrupted() {
+        lock.withLock { $0.events.append("outputInterrupted") }
+    }
+
+    func dispatchAsync(_ block: @escaping () -> Void) {
+        let box = RTUncheckedSendable(block)
+        admQueue.async { box.value() }
+    }
+
+    func dispatchSync(_ block: @escaping () -> Void) {
+        if DispatchQueue.getSpecific(key: admQueueKey) != nil {
+            block()
+        } else {
+            admQueue.sync(execute: block)
+        }
+    }
+}
+
+// MARK: - Adapter Tests
+
+final class AdaptersTests: XCTestCase {
+    func testCaptureFanOutTwoGatedConsumersAndNeverTouchesCaptureUnit() {
+        let stream = SyntheticCaptureStream()
+        let fanOut = CaptureFanOut(stream: stream, assumeStreamInitiallyActive: true)
+
+        guard let a = fanOut.makeAdapter(), let b = fanOut.makeAdapter() else {
+            XCTFail("Expected 2 preallocated consumer slots")
+            return
+        }
+        // Third adapter must be refused (max 2 preallocated slots).
+        XCTAssertNil(fanOut.makeAdapter())
+
+        let delA = FakeADMDelegate(); delA.device = a
+        let delB = FakeADMDelegate(); delB.device = b
+        XCTAssertTrue(a.initialize(with: delA))
+        XCTAssertTrue(a.initializeRecording())
+        XCTAssertTrue(a.startRecording())
+
+        XCTAssertTrue(b.initialize(with: delB))
+        XCTAssertTrue(b.initializeRecording())
+        XCTAssertTrue(b.startRecording())
+
+        // WebRTC startRecording must NEVER start or stop the capture unit!
+        XCTAssertEqual(stream.startCallCount, 0)
+        XCTAssertEqual(stream.stopCallCount, 0)
+
+        // Both start gated CLOSED.
+        XCTAssertFalse(a.isGateOpen)
+        XCTAssertFalse(b.isGateOpen)
+
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let samples = [Int16](repeating: 500, count: 480)
+        samples.withUnsafeBufferPointer { buf in
+            for _ in 0..<10 {
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+            }
+        }
+        XCTAssertEqual(delA.deliveredCallbacks.load(), 0)
+        XCTAssertEqual(delB.deliveredCallbacks.load(), 0)
+
+        // Open gate on A only.
+        a.setGate(true)
+        samples.withUnsafeBufferPointer { buf in
+            for _ in 0..<5 {
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+            }
+        }
+        XCTAssertEqual(delA.deliveredCallbacks.load(), 5)
+        XCTAssertEqual(delB.deliveredCallbacks.load(), 0)
+
+        // Open gate on B too: both receive identical frames.
+        b.setGate(true)
+        samples.withUnsafeBufferPointer { buf in
+            for _ in 0..<7 {
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+            }
+        }
+        XCTAssertEqual(delA.deliveredCallbacks.load(), 12)
+        XCTAssertEqual(delB.deliveredCallbacks.load(), 7)
+
+        // Close gate on A: B keeps receiving, A stops immediately.
+        a.setGate(false)
+        samples.withUnsafeBufferPointer { buf in
+            for _ in 0..<4 {
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+            }
+        }
+        XCTAssertEqual(delA.deliveredCallbacks.load(), 12)
+        XCTAssertEqual(delB.deliveredCallbacks.load(), 11)
+
+        // Stop & terminate never touch capture unit.
+        XCTAssertTrue(a.stopRecording())
+        XCTAssertTrue(a.terminateDevice())
+        XCTAssertTrue(b.stopRecording())
+        XCTAssertTrue(b.terminateDevice())
+        XCTAssertEqual(stream.startCallCount, 0)
+        XCTAssertEqual(stream.stopCallCount, 0)
+    }
+
+    func testCaptureStreamEventNotifiesInterruptedThenParamsBeforeDelivery() {
+        let stream = SyntheticCaptureStream()
+        let fanOut = CaptureFanOut(stream: stream, assumeStreamInitiallyActive: false)
+        guard let adapter = fanOut.makeAdapter() else {
+            XCTFail("Failed to allocate adapter")
+            return
+        }
+        let del = FakeADMDelegate()
+        del.device = adapter
+        del.recordEventsOnAudioThread = true
+
+        XCTAssertTrue(adapter.initialize(with: del))
+        XCTAssertTrue(adapter.initializeRecording())
+        XCTAssertTrue(adapter.startRecording())
+        adapter.setGate(true)
+
+        // Deliver while stream inactive -> dropped.
+        let fmt44 = PCMFormat(sampleRate: 44_100, channels: 1)
+        let samples = [Int16](repeating: 100, count: 256)
+        samples.withUnsafeBufferPointer { buf in
+            fanOut.deliver(samples: buf.baseAddress!, frames: 256, format: fmt44, hostTime: mach_absolute_time())
+        }
+        XCTAssertEqual(del.deliveredCallbacks.load(), 0)
+
+        // Simulate unit start with 44.1 kHz, 256 frames (~5.8 ms), 8 ms latency.
+        let newTiming = StreamTiming(fmt44, buffer: 256.0 / 44_100.0, latency: 0.008)
+        fanOut.handleStreamEvent(.willStart(newTiming, onDevice: true))
+
+        XCTAssertEqual(adapter.deviceInputSampleRate, 44_100)
+        XCTAssertEqual(adapter.inputNumberOfChannels, 1)
+        XCTAssertEqual(adapter.inputIOBufferDuration, 256.0 / 44_100.0, accuracy: 1e-6)
+        XCTAssertEqual(adapter.inputLatency, 0.008, accuracy: 1e-6)
+
+        // Now deliver on the new format.
+        samples.withUnsafeBufferPointer { buf in
+            fanOut.deliver(samples: buf.baseAddress!, frames: 256, format: fmt44, hostTime: mach_absolute_time())
+        }
+
+        let events = del.events
+        guard let lastInterrupted = events.lastIndex(of: "inputInterrupted"),
+              let lastParams = events.lastIndex(of: "inputParamsChanged:44100"),
+              let firstDeliver = events.firstIndex(of: "deliver:256") else {
+            XCTFail("Expected ordered notifications before delivery, got: \(events)")
+            return
+        }
+        XCTAssertLessThan(lastInterrupted, lastParams)
+        XCTAssertLessThan(lastParams, firstDeliver)
+
+        // willStop immediately suppresses further delivery.
+        fanOut.handleStreamEvent(.willStop)
+        samples.withUnsafeBufferPointer { buf in
+            fanOut.deliver(samples: buf.baseAddress!, frames: 256, format: fmt44, hostTime: mach_absolute_time())
+        }
+        XCTAssertEqual(del.deliveredCallbacks.load(), 1)
+        adapter.detach()
+    }
+
+    func testPlayoutRouterDrainTimerDeviceHandoffAndRouteSwitch() {
+        let output = CountingLoopbackOutput()
+        let router = PlayoutRouter(output: output)
+
+        let a = router.makeAdapter()
+        let b = router.makeAdapter()
+        let delA = FakeADMDelegate(); delA.device = a
+        let delB = FakeADMDelegate(); delB.device = b
+
+        // Receive-only contract
+        XCTAssertFalse(a.initializeRecording())
+        XCTAssertFalse(a.startRecording())
+
+        XCTAssertTrue(a.initialize(with: delA))
+        XCTAssertTrue(a.initializePlayout())
+        XCTAssertTrue(a.startPlayout())
+
+        XCTAssertTrue(b.initialize(with: delB))
+        XCTAssertTrue(b.initializePlayout())
+        XCTAssertTrue(b.startPlayout())
+
+        // While output is stopped, BOTH A and B advance via their own 10 ms drain timers!
+        usleep(80_000)
+        XCTAssertTrue(a.isDrainRunning)
+        XCTAssertTrue(b.isDrainRunning)
+        XCTAssertGreaterThan(a.drainTickCount, 2)
+        XCTAssertGreaterThan(b.drainTickCount, 2)
+
+        // Route A and start output device -> A moves from drainTimer to device, B stays draining!
+        router.route(to: a)
+        output.startOutput(token: 1)
+        usleep(80_000)
+
+        XCTAssertFalse(a.isDrainRunning)
+        XCTAssertTrue(b.isDrainRunning)
+        XCTAssertGreaterThan(output.pullCallbacks, 2)
+        XCTAssertGreaterThan(output.nonSilentCallbacks, 2)
+
+        // Verify A received interrupted -> paramsChanged on handoff.
+        XCTAssertGreaterThanOrEqual(a.notificationCounts.interrupted, 2)
+        XCTAssertEqual(a.notificationCounts.interrupted, a.notificationCounts.parametersChanged)
+
+        // Route switch A -> B while device runs!
+        let bDrainsBefore = b.drainTickCount
+        router.route(to: b)
+        usleep(80_000)
+
+        XCTAssertTrue(a.isDrainRunning)
+        XCTAssertFalse(b.isDrainRunning)
+        // B stopped draining on its timer and moved to device pull.
+        XCTAssertEqual(b.drainTickCount, bDrainsBefore)
+
+        // Stop output -> B automatically returns to drain timer!
+        output.stopOutput(token: 1)
+        usleep(60_000)
+        XCTAssertTrue(b.isDrainRunning)
+        XCTAssertGreaterThan(b.drainTickCount, bDrainsBefore)
+
+        // Silence route while device runs -> output pulls zeros (nil pull).
+        output.startOutput(token: 2)
+        router.route(to: nil)
+        output.resetCounters()
+        usleep(50_000)
+        XCTAssertEqual(output.nonSilentCallbacks, 0)
+        XCTAssertTrue(b.isDrainRunning)
+
+        output.stopOutput(token: 2)
+        a.detach(); b.detach()
+        XCTAssertTrue(a.stopPlayout()); XCTAssertTrue(a.terminateDevice())
+        XCTAssertTrue(b.stopPlayout()); XCTAssertTrue(b.terminateDevice())
+    }
+
+    func testVaryingFrameSizes128To512AndZeroRealTimeAllocations() {
+        let fmtIn = PCMFormat(sampleRate: 48_000, channels: 1)
+        let fmtOut = PCMFormat(sampleRate: 48_000, channels: 2)
+
+        let fanOut = CaptureFanOut(
+            initialTiming: StreamTiming(fmtIn, buffer: 0.01, latency: 0),
+            initiallyActive: true
+        )
+        let capA = fanOut.makeAdapter()!
+        let capB = fanOut.makeAdapter()!
+        let delCapA = FakeADMDelegate(); delCapA.device = capA
+        let delCapB = FakeADMDelegate(); delCapB.device = capB
+        XCTAssertTrue(capA.initialize(with: delCapA))
+        XCTAssertTrue(capA.initializeRecording())
+        XCTAssertTrue(capA.startRecording())
+        XCTAssertTrue(capB.initialize(with: delCapB))
+        XCTAssertTrue(capB.initializeRecording())
+        XCTAssertTrue(capB.startRecording())
+        capA.setGate(true)
+        capB.setGate(true)
+
+        let playAdapter = PlayoutDeviceAdapter()
+        let delPlay = FakeADMDelegate(); delPlay.device = playAdapter
+        XCTAssertTrue(playAdapter.initialize(with: delPlay))
+        XCTAssertTrue(playAdapter.initializePlayout())
+        XCTAssertTrue(playAdapter.startPlayout())
+        // Move to device mode so drain timer isn't running concurrently with direct test calls.
+        XCTAssertTrue(playAdapter.prepareForDeviceCallbacks(timing: StreamTiming(fmtOut, buffer: 0.01, latency: 0)))
+
+        let frameSizes = [128, 192, 256, 320, 384, 480, 512]
+        let inBuf = UnsafeMutablePointer<Int16>.allocate(capacity: 512)
+        let outBuf = UnsafeMutablePointer<Int16>.allocate(capacity: 512 * 2)
+        inBuf.initialize(repeating: 777, count: 512)
+        outBuf.initialize(repeating: 0, count: 512 * 2)
+        defer {
+            inBuf.deallocate()
+            outBuf.deallocate()
+        }
+
+        // Warm up once before measuring allocations.
+        fanOut.deliver(samples: UnsafePointer(inBuf), frames: 480, format: fmtIn, hostTime: mach_absolute_time())
+        playAdapter.pullOnAudioThread(buffer: outBuf, frames: 480, format: fmtOut)
+
+        let iterations = 2_000
+        var captureDeadlines = CallbackDeadlineTracker(sampleRate: fmtIn.sampleRate)
+        var playoutDeadlines = CallbackDeadlineTracker(sampleRate: fmtOut.sampleRate)
+        var expectedFrames: Int64 = 480
+
+        let captureAllocs = countHeapAllocationsOnCurrentThread {
+            var i = 0
+            while i < iterations {
+                let n = frameSizes[i % frameSizes.count]
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                fanOut.deliver(samples: UnsafePointer(inBuf), frames: n, format: fmtIn, hostTime: t0)
+                let dtUs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000.0
+                captureDeadlines.record(durationUs: dtUs, frames: n)
+                expectedFrames &+= Int64(n)
+                i &+= 1
+            }
+        }
+
+        let playoutAllocs = countHeapAllocationsOnCurrentThread {
+            var i = 0
+            while i < iterations {
+                let n = frameSizes[i % frameSizes.count]
+                let t0 = DispatchTime.now().uptimeNanoseconds
+                playAdapter.pullOnAudioThread(buffer: outBuf, frames: n, format: fmtOut)
+                let dtUs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000.0
+                playoutDeadlines.record(durationUs: dtUs, frames: n)
+                i &+= 1
+            }
+        }
+
+        XCTAssertEqual(captureAllocs, 0, "CaptureFanOut real-time path must perform ZERO heap allocations")
+        XCTAssertEqual(playoutAllocs, 0, "PlayoutDeviceAdapter real-time path must perform ZERO heap allocations")
+        XCTAssertEqual(
+            captureDeadlines.overrunCount,
+            0,
+            String(
+                format: "Capture callback overran frame duration deadline (%d overruns; worst %.1f us / %.1f us for %d frames @ %.0f Hz)",
+                captureDeadlines.overrunCount,
+                captureDeadlines.worstDurationUs,
+                captureDeadlines.worstDeadlineUs,
+                captureDeadlines.worstFrames,
+                fmtIn.sampleRate
+            )
+        )
+        XCTAssertEqual(
+            playoutDeadlines.overrunCount,
+            0,
+            String(
+                format: "Playout callback overran frame duration deadline (%d overruns; worst %.1f us / %.1f us for %d frames @ %.0f Hz)",
+                playoutDeadlines.overrunCount,
+                playoutDeadlines.worstDurationUs,
+                playoutDeadlines.worstDeadlineUs,
+                playoutDeadlines.worstFrames,
+                fmtOut.sampleRate
+            )
+        )
+        XCTAssertEqual(delCapA.deliveredFrames.load(), expectedFrames)
+        XCTAssertEqual(delCapB.deliveredFrames.load(), expectedFrames)
+        XCTAssertEqual(delPlay.playoutFrames.load(), expectedFrames)
+        XCTAssertEqual(outBuf[0], 1234)
+        print(String(
+            format: "ADAPTER_RT_PROOF allocs=(capture:%lld,playout:%lld) frames=%lld maxCallbackUs=(capture:%.1f,playout:%.1f) overruns=(capture:%d,playout:%d) worstRatio=(capture:%.4f,playout:%.4f)",
+            captureAllocs,
+            playoutAllocs,
+            expectedFrames,
+            captureDeadlines.maxDurationUs,
+            playoutDeadlines.maxDurationUs,
+            captureDeadlines.overrunCount,
+            playoutDeadlines.overrunCount,
+            captureDeadlines.worstRatio,
+            playoutDeadlines.worstRatio
+        ))
+
+        capA.detach(); capB.detach()
+        playAdapter.detach()
+        _ = capA.terminateDevice(); _ = capB.terminateDevice()
+        _ = playAdapter.terminateDevice()
+    }
+
+    func testAdapterTeardown200TimesUnderConcurrentLoad() {
+        let stream = SyntheticCaptureStream()
+        stream.setFrameSizeSequence([128, 256, 480, 512])
+        let fanOut = CaptureFanOut(stream: stream, assumeStreamInitiallyActive: true)
+        stream.startSyntheticToneThread()
+
+        let output = CountingLoopbackOutput()
+        output.setFrameSizeSequence([128, 256, 480, 512])
+        let router = PlayoutRouter(output: output)
+        output.startOutput(token: 1)
+
+        defer {
+            stream.stopSyntheticToneThread()
+            output.stopOutput(token: 1)
+        }
+
+        for i in 0..<200 {
+            guard let cap = fanOut.makeAdapter() else {
+                XCTFail("Slot leaked at iteration \(i)")
+                return
+            }
+            let delCap = FakeADMDelegate(); delCap.device = cap
+            XCTAssertTrue(cap.initialize(with: delCap))
+            XCTAssertTrue(cap.initializeRecording())
+            XCTAssertTrue(cap.startRecording())
+            cap.setGate(true)
+
+            let play = router.makeAdapter()
+            let delPlay = FakeADMDelegate(); delPlay.device = play
+            XCTAssertTrue(play.initialize(with: delPlay))
+            XCTAssertTrue(play.initializePlayout())
+            XCTAssertTrue(play.startPlayout())
+            router.route(to: play)
+
+            // Briefly let real-time threads fire, and occasionally inject stream events mid-cycle.
+            usleep(1_000)
+            if i % 25 == 0 {
+                fanOut.handleStreamEvent(.willStop)
+                fanOut.handleStreamEvent(.willStart(stream.timing, onDevice: true))
+            }
+
+            // Tear down while both capture and playout threads are actively firing!
+            cap.detach()
+            XCTAssertTrue(cap.stopRecording())
+            XCTAssertTrue(cap.terminateDevice())
+
+            play.detach()
+            XCTAssertTrue(play.stopPlayout())
+            XCTAssertTrue(play.terminateDevice())
+        }
+
+        XCTAssertEqual(fanOut.attachedConsumerCount, 0)
+        XCTAssertNil(router.routedAdapter)
+    }
+
+    // MARK: - Retiring adapter cannot clear its replacement's callback
+
+    func testRetiringAdapterTerminateThenDetachOrDeinitCannotClearReplacementCallback() {
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let fanOut = CaptureFanOut(
+            initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0),
+            initiallyActive: true
+        )
+        let samples = [Int16](repeating: 420, count: 480)
+
+        var retiring: CaptureDeviceAdapter? = fanOut.makeAdapter()
+        guard let adapterA = retiring else {
+            XCTFail("Expected slot 0")
+            return
+        }
+        // Occupy slot 1 so replacement MUST reuse slot 0!
+        guard let filler = fanOut.makeAdapter() else {
+            XCTFail("Expected slot 1")
+            return
+        }
+        defer { filler.detach() }
+
+        let delA = FakeADMDelegate(); delA.device = adapterA
+        XCTAssertTrue(adapterA.initialize(with: delA))
+        XCTAssertTrue(adapterA.initializeRecording())
+        XCTAssertTrue(adapterA.startRecording())
+        adapterA.setGate(true)
+
+        // Terminate adapterA (releases slot 0), while keeping adapterA alive so it later calls stopRecording/detach/deinit!
+        XCTAssertTrue(adapterA.terminateDevice())
+
+        // Replacement adapterB immediately claims slot 0!
+        guard let adapterB = fanOut.makeAdapter() else {
+            XCTFail("Expected replacement to claim freed slot 0")
+            return
+        }
+        let delB = FakeADMDelegate(); delB.device = adapterB
+        XCTAssertTrue(adapterB.initialize(with: delB))
+        XCTAssertTrue(adapterB.initializeRecording())
+        XCTAssertTrue(adapterB.startRecording())
+        adapterB.setGate(true)
+
+        // Now retiring adapterA runs late teardown methods AND deallocates!
+        _ = adapterA.stopRecording()
+        adapterA.setGate(false)
+        adapterA.detach()
+        retiring = nil
+
+        // Deliver audio: replacement adapterB MUST still have its callback intact and receive every frame!
+        samples.withUnsafeBufferPointer { buf in
+            for _ in 0..<5 {
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+            }
+        }
+        XCTAssertEqual(delB.deliveredCallbacks.load(), 5, "Retiring adapter must never clear or disable its replacement's callback")
+        XCTAssertEqual(delA.deliveredCallbacks.load(), 0)
+
+        adapterB.detach()
+        _ = adapterB.terminateDevice()
+    }
+
+    func testSlotOwnershipGenerationRejectsStaleMutations() {
+        let slot = CaptureFanOutSlot()
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+
+        let gate1 = CaptureAudioGate()
+        let gen1 = slot.claimOwnership()
+        let del1 = FakeADMDelegate()
+        XCTAssertTrue(slot.configureQuiescent(ownerGeneration: gen1, deliverBlock: del1.deliverRecordedData, gateWordPointer: gate1.atomicWordPointer, format: fmt))
+        XCTAssertTrue(slot.releaseAndClearQuiescent(ownerGeneration: gen1))
+
+        let gate2 = CaptureAudioGate(externalGateEnabled: true)
+        let gen2 = slot.claimOwnership()
+        XCTAssertNotEqual(gen1, gen2)
+        let del2 = FakeADMDelegate()
+        XCTAssertTrue(slot.configureQuiescent(ownerGeneration: gen2, deliverBlock: del2.deliverRecordedData, gateWordPointer: gate2.atomicWordPointer, format: fmt))
+        XCTAssertTrue(slot.activateLease(ownerGeneration: gen2))
+        // Open gate2's atomic bit directly for this low-level slot ownership test.
+        let openGen = gate2.currentGeneration
+        let rawOpen = Int64(bitPattern: (openGen << 1) | 1)
+        gate2.atomicWordPointer.pointee = rawOpen
+
+        // Stale gen1 operations MUST be rejected and leave gen2 active & intact!
+        XCTAssertFalse(slot.releaseAndClearQuiescent(ownerGeneration: gen1))
+        XCTAssertFalse(slot.configureQuiescent(ownerGeneration: gen1, deliverBlock: nil, gateWordPointer: nil, format: fmt))
+        slot.deactivateAndQuiesceLease(ownerGeneration: gen1)
+
+        let samples = [Int16](repeating: 333, count: 480)
+        samples.withUnsafeBufferPointer { buf in
+            slot.tryDeliverOnAudioThread(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+        }
+        XCTAssertEqual(del2.deliveredCallbacks.load(), 1, "Stale ownership generation must not clear or deactivate replacement owner")
+        _ = slot.releaseAndClearQuiescent(ownerGeneration: gen2)
+    }
+
+    // MARK: - Gate closure cannot race with older gate activation
+
+    func testConcurrentInvalidationPreventsInFlightActivationFromOpeningGate() {
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let fanOut = CaptureFanOut(
+            initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0),
+            initiallyActive: true
+        )
+        guard let adapter = fanOut.makeAdapter() else {
+            XCTFail("Expected adapter")
+            return
+        }
+        defer { adapter.detach() }
+
+        let del = FakeADMDelegate(); del.device = adapter
+        XCTAssertTrue(adapter.initialize(with: del))
+        XCTAssertTrue(adapter.initializeRecording())
+        XCTAssertTrue(adapter.startRecording())
+
+        // Inject a synchronous invalidation (simulating concurrent boundary loss / recording stop / close)
+        // at the exact moment `setGate(true)` is about to commit the open CAS!
+        let invalidatedOnce = RTAtomicInt32(0)
+        let gate = adapter.gate
+        gate.testingHookBeforeOpenCommit = { _ in
+            if invalidatedOnce.compareExchange(expected: 0, desired: 1) {
+                _ = gate.closeAndAdvanceGenerationSynchronously()
+            }
+        }
+
+        // Attempt to open the gate — the concurrent invalidation MUST prevent commit!
+        adapter.setGate(true)
+        gate.testingHookBeforeOpenCommit = nil
+
+        XCTAssertFalse(adapter.isGateOpen, "Concurrent invalidation must abort the older open commit")
+        XCTAssertFalse(gate.isOpenForAudioThread)
+
+        let samples = [Int16](repeating: 600, count: 480)
+        samples.withUnsafeBufferPointer { buf in
+            for _ in 0..<5 {
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+            }
+        }
+        XCTAssertEqual(del.deliveredCallbacks.load(), 0, "Zero audio frames may pass after invalidation aborts open")
+    }
+
+    func testGateClosureVsStartRecordingAndStreamRestartRaceNeverReopensClosedGate() {
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let timing = StreamTiming(fmt, buffer: 0.01, latency: 0)
+        let fanOut = CaptureFanOut(initialTiming: timing, initiallyActive: true)
+        guard let adapter = fanOut.makeAdapter() else {
+            XCTFail("Expected adapter")
+            return
+        }
+        defer { adapter.detach() }
+
+        let del = FakeADMDelegate(); del.device = adapter
+        XCTAssertTrue(adapter.initialize(with: del))
+        XCTAssertTrue(adapter.initializeRecording())
+
+        let samples = [Int16](repeating: 555, count: 480)
+
+        // Repeatedly race setGate(true)/startRecording()/willStart against stopRecording()/setGate(false)/willStop
+        // while verifying that once recording stops or gate closes, zero callbacks deliver until reopened!
+        let stopQueue = DispatchQueue(label: "test.gateRace.stop", attributes: .concurrent)
+        for _ in 0..<500 {
+            XCTAssertTrue(adapter.startRecording())
+            let group = DispatchGroup()
+            group.enter()
+            stopQueue.async {
+                adapter.setGate(true)
+                group.leave()
+            }
+            group.enter()
+            stopQueue.async {
+                _ = adapter.stopRecording()
+                group.leave()
+            }
+            group.wait()
+
+            // After both complete, recording is false -> gate MUST be closed and deliver 0 frames!
+            XCTAssertFalse(adapter.isRecording)
+            XCTAssertFalse(adapter.isGateOpen)
+            let before = del.deliveredCallbacks.load()
+            samples.withUnsafeBufferPointer { buf in
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+            }
+            XCTAssertEqual(del.deliveredCallbacks.load(), before, "Stopped recording must never deliver audio even after concurrent setGate(true)")
+            adapter.setGate(false)
+        }
+    }
+
+    // MARK: - Concurrent PlayoutDrainRunner stopAndWait / restart never deadlocks or overlaps
+
+    func testPlayoutDrainRunnerConcurrentStopAndWaitReleasesAllWaitersWithoutDeadlock() {
+        let inPull = DispatchSemaphore(value: 0)
+        let releasePull = DispatchSemaphore(value: 0)
+        let pullGate = RTAtomicInt32(0)
+
+        let runner = PlayoutDrainRunner { _, _, _ in
+            if pullGate.compareExchange(expected: 0, desired: 1) {
+                inPull.signal()
+                _ = releasePull.wait(timeout: .now() + .seconds(2))
+            }
+        }
+
+        let stopQueue = DispatchQueue(label: "test.drain.concurrentStop", attributes: .concurrent)
+        for _ in 0..<10 {
+            pullGate.store(0)
+            runner.start()
+            // Wait until the drain thread is actively inside `pull` so all 4 callers definitely hit stopAndWait while running!
+            XCTAssertEqual(inPull.wait(timeout: .now() + .seconds(2)), .success)
+
+            let callers = 4
+            let doneGroup = DispatchGroup()
+            for _ in 0..<callers {
+                doneGroup.enter()
+                stopQueue.async {
+                    runner.stopAndWait()
+                    doneGroup.leave()
+                }
+            }
+
+            // Give all 4 threads time to enter `stopAndWait()` before releasing the drain thread!
+            usleep(10_000)
+            releasePull.signal()
+
+            let waitRes = doneGroup.wait(timeout: .now() + .seconds(3))
+            XCTAssertEqual(waitRes, .success, "Concurrent stopAndWait() callers must all wake without deadlocking")
+            XCTAssertFalse(runner.isRunning)
+        }
+    }
+
+    func testPlayoutDrainRunnerRestartSerializesAgainstPreviousRunExitAndConcurrentAdapterTeardown() {
+        let activePulls = RTAtomicInt32(0)
+        let overlapDetected = RTAtomicInt32(0)
+
+        let runner = PlayoutDrainRunner { _, _, _ in
+            let current = activePulls.addAndFetch(1)
+            if current > 1 {
+                overlapDetected.store(1)
+            }
+            usleep(3_000)
+            activePulls.addAndFetch(-1)
+        }
+
+        let q = DispatchQueue(label: "test.drain.restart", attributes: .concurrent)
+        for _ in 0..<20 {
+            runner.start()
+            usleep(12_000)
+            let g = DispatchGroup()
+            g.enter()
+            q.async {
+                runner.stopAndWait()
+                g.leave()
+            }
+            g.enter()
+            q.async {
+                usleep(1_000)
+                runner.start()
+                g.leave()
+            }
+            XCTAssertEqual(g.wait(timeout: .now() + .seconds(3)), .success)
+            runner.stopAndWait()
+        }
+        XCTAssertEqual(overlapDetected.load(), 0, "Restart must wait for previous drain thread to exit completely")
+
+        // Also stress concurrent router teardown (`detach`) vs WebRTC `stopPlayout` & `terminateDevice`.
+        let output = CountingLoopbackOutput()
+        let router = PlayoutRouter(output: output)
+        output.startOutput(token: 1)
+        defer { output.stopOutput(token: 1) }
+
+        for _ in 0..<30 {
+            let adapter = router.makeAdapter()
+            let del = FakeADMDelegate(); del.device = adapter
+            XCTAssertTrue(adapter.initialize(with: del))
+            XCTAssertTrue(adapter.initializePlayout())
+            XCTAssertTrue(adapter.startPlayout())
+            usleep(15_000) // Ensure drain thread is live!
+
+            let g = DispatchGroup()
+            g.enter()
+            q.async {
+                adapter.detach()
+                g.leave()
+            }
+            g.enter()
+            q.async {
+                _ = adapter.stopPlayout()
+                g.leave()
+            }
+            g.enter()
+            q.async {
+                _ = adapter.terminateDevice()
+                g.leave()
+            }
+            XCTAssertEqual(g.wait(timeout: .now() + .seconds(3)), .success, "Concurrent detach/stopPlayout/terminateDevice must never deadlock")
+            XCTAssertFalse(adapter.isDrainRunning)
+        }
+    }
+
+    // MARK: - Cumulative delivery counters persist across detach and terminate
+
+    func testAdapterCumulativeDeliveryCountersPersistAcrossDetachAndTerminate() {
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let fanOut = CaptureFanOut(
+            initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0),
+            initiallyActive: true
+        )
+        guard let adapter = fanOut.makeAdapter() else {
+            XCTFail("Expected adapter")
+            return
+        }
+        let del = FakeADMDelegate(); del.device = adapter
+        XCTAssertTrue(adapter.initialize(with: del))
+        XCTAssertTrue(adapter.initializeRecording())
+        XCTAssertTrue(adapter.startRecording())
+        adapter.setGate(true)
+
+        let samples = [Int16](repeating: 250, count: 480)
+        samples.withUnsafeBufferPointer { buf in
+            for _ in 0..<5 {
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+            }
+        }
+        XCTAssertEqual(adapter.deliveredCallbacks, 5)
+        XCTAssertEqual(adapter.deliveredFrames, 2_400)
+
+        // Tear down completely: persistent counters MUST retain earlier delivery counts (never reset to 0)!
+        adapter.detach()
+        XCTAssertTrue(adapter.terminateDevice())
+        XCTAssertEqual(adapter.deliveredCallbacks, 5, "deliveredCallbacks must persist after detach/terminate")
+        XCTAssertEqual(adapter.deliveredFrames, 2_400, "deliveredFrames must persist after detach/terminate")
+
+        // A replacement adapter claiming the same slot MUST start cleanly at 0 (not inherit the old adapter's count)!
+        guard let replacement = fanOut.makeAdapter() else {
+            XCTFail("Expected replacement adapter")
+            return
+        }
+        defer { replacement.detach() }
+        XCTAssertEqual(replacement.deliveredCallbacks, 0)
+        XCTAssertEqual(replacement.deliveredFrames, 0)
+    }
+
+    // MARK: - Callback deadline checker detects frame-duration overruns
+
+    func testCallbackDeadlineTrackerDetectsFrameDurationOverruns() {
+        var tracker48 = CallbackDeadlineTracker(sampleRate: 48_000)
+        // 128 frames @ 48 kHz = 2666.67 us deadline.
+        tracker48.record(durationUs: 2_500.0, frames: 128)
+        XCTAssertEqual(tracker48.overrunCount, 0)
+        tracker48.record(durationUs: 2_700.0, frames: 128)
+        XCTAssertEqual(tracker48.overrunCount, 1)
+        XCTAssertEqual(tracker48.worstFrames, 128)
+        XCTAssertEqual(tracker48.worstDeadlineUs, (128.0 / 48_000.0) * 1_000_000.0, accuracy: 0.01)
+
+        // 512 frames @ 48 kHz = 10666.67 us deadline.
+        tracker48.record(durationUs: 10_000.0, frames: 512)
+        XCTAssertEqual(tracker48.overrunCount, 1)
+        tracker48.record(durationUs: 11_000.0, frames: 512)
+        XCTAssertEqual(tracker48.overrunCount, 2)
+
+        // 256 frames @ 44.1 kHz = 5804.99 us deadline.
+        var tracker44 = CallbackDeadlineTracker(sampleRate: 44_100)
+        tracker44.record(durationUs: 6_000.0, frames: 256)
+        XCTAssertEqual(tracker44.overrunCount, 1)
+    }
+
+    // MARK: - Monotonic external gate intent on CaptureAudioGate
+
+    func testStandaloneCaptureAudioGateStaleOpenAfterNewerCloseChangesNothing() {
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let fanOut = CaptureFanOut(
+            initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0),
+            initiallyActive: true
+        )
+        guard let adapter = fanOut.makeAdapter() else {
+            XCTFail("Expected adapter")
+            return
+        }
+        defer { adapter.detach() }
+
+        let del = FakeADMDelegate(); del.device = adapter
+        XCTAssertTrue(adapter.initialize(with: del))
+        XCTAssertTrue(adapter.initializeRecording())
+        XCTAssertTrue(adapter.startRecording())
+
+        // Require boundary verification directly on standalone CaptureAudioGate so we reproduce
+        // the bug: stale setExternalGate(true) resuming after newer setExternalGate(false)
+        // must NOT mutate externalGateEnabled = true or let the next verification reopen capture!
+        let gate = adapter.gate
+        gate.configureForLink(requireExplicitGate: true)
+
+        let openEnteredHook = DispatchSemaphore(value: 0)
+        let resumeStaleOpen = DispatchSemaphore(value: 0)
+        let pausedFirstOpen = RTAtomicInt32(0)
+        gate.testingHookBeforeApplyingExternalGate = { _, open in
+            if open && pausedFirstOpen.compareExchange(expected: 0, desired: 1) {
+                openEnteredHook.signal()
+                resumeStaleOpen.wait()
+            }
+        }
+
+        let doneGroup = DispatchGroup()
+        doneGroup.enter()
+        DispatchQueue.global().async {
+            // Older setExternalGate(true) suspends BEFORE controlQueue!
+            gate.setExternalGate(true)
+            doneGroup.leave()
+        }
+
+        XCTAssertEqual(openEnteredHook.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Newer setExternalGate(false) runs completely while the older open is suspended!
+        gate.setExternalGate(false)
+        XCTAssertFalse(gate.isExternalGateEnabledForTesting)
+
+        // Resume stale setExternalGate(true): MUST change NOTHING!
+        resumeStaleOpen.signal()
+        XCTAssertEqual(doneGroup.wait(timeout: .now() + .seconds(2)), .success)
+        gate.testingHookBeforeApplyingExternalGate = nil
+
+        XCTAssertFalse(gate.isExternalGateEnabledForTesting, "Stale setExternalGate(true) must NOT overwrite newer close intent")
+        XCTAssertFalse(gate.isOpenForAudioThread)
+
+        // Now next boundary verification succeeds -> capture MUST STAY CLOSED because external gate intent is false!
+        let commit = gate.commitBoundaryVerified(evidenceGeneration: gate.currentGeneration)
+        XCTAssertTrue(commit.committed)
+        XCTAssertFalse(gate.isOpenForAudioThread, "Next verification must NOT reopen capture when external gate intent stayed false")
+
+        let samples = [Int16](repeating: 700, count: 480)
+        samples.withUnsafeBufferPointer { buf in
+            for _ in 0..<5 {
+                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+            }
+        }
+        XCTAssertEqual(del.deliveredCallbacks.load(), 0, "Zero audio frames may pass against machine's closed external gate")
+
+        // Also test BOTH races on standalone CaptureAudioGate:
+        // (1) Close sets intent=false synchronously before controlQueue -> commitBoundaryVerified in that interval stays closed.
+        // (2) Pending open (seq N) resuming BEFORE suspended close (seq N+1) reaches controlQueue is DEAD!
+        gate.setExternalGate(true)
+        XCTAssertTrue(gate.isOpenForAudioThread)
+
+        let close4Suspended = DispatchSemaphore(value: 0)
+        let releaseClose4 = DispatchSemaphore(value: 0)
+        gate.testingHookBeforeApplyingExternalGate = { _, open in
+            if !open {
+                close4Suspended.signal()
+                _ = releaseClose4.wait(timeout: .now() + .seconds(2))
+            }
+        }
+        let gClose4 = DispatchGroup()
+        gClose4.enter()
+        DispatchQueue.global().async {
+            gate.setExternalGate(false)
+            gClose4.leave()
+        }
+        XCTAssertEqual(close4Suspended.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertFalse(gate.isExternalGateEnabledForTesting, "Standalone close must set intent=false synchronously")
+        let commitMidClose = gate.commitBoundaryVerified(evidenceGeneration: gate.currentGeneration)
+        XCTAssertTrue(commitMidClose.committed)
+        XCTAssertFalse(gate.isOpenForAudioThread, "Fresh verification during suspended close must not reopen gate")
+        releaseClose4.signal()
+        XCTAssertEqual(gClose4.wait(timeout: .now() + .seconds(2)), .success)
+        gate.testingHookBeforeApplyingExternalGate = nil
+
+        let open5Suspended = DispatchSemaphore(value: 0)
+        let releaseOpen5 = DispatchSemaphore(value: 0)
+        let close6Suspended = DispatchSemaphore(value: 0)
+        let releaseClose6 = DispatchSemaphore(value: 0)
+        gate.testingHookBeforeApplyingExternalGate = { _, open in
+            if open {
+                open5Suspended.signal()
+                _ = releaseOpen5.wait(timeout: .now() + .seconds(2))
+            } else {
+                close6Suspended.signal()
+                _ = releaseClose6.wait(timeout: .now() + .seconds(2))
+            }
+        }
+        let gOpen5 = DispatchGroup()
+        let gClose6 = DispatchGroup()
+        gOpen5.enter()
+        DispatchQueue.global().async {
+            gate.setExternalGate(true) // pending open
+            gOpen5.leave()
+        }
+        XCTAssertEqual(open5Suspended.wait(timeout: .now() + .seconds(2)), .success)
+        gClose6.enter()
+        DispatchQueue.global().async {
+            gate.setExternalGate(false) // close, also suspended before controlQueue
+            gClose6.leave()
+        }
+        XCTAssertEqual(close6Suspended.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Resume pending open and wait for it to finish BEFORE close reaches controlQueue -> MUST BE DEAD!
+        releaseOpen5.signal()
+        XCTAssertEqual(gOpen5.wait(timeout: .now() + .seconds(2)), .success)
+        _ = gate.commitBoundaryVerified(evidenceGeneration: gate.currentGeneration)
+        XCTAssertFalse(gate.isExternalGateEnabledForTesting, "Pending open before close must be dead on standalone gate")
+        XCTAssertFalse(gate.isOpenForAudioThread)
+        releaseClose6.signal()
+        XCTAssertEqual(gClose6.wait(timeout: .now() + .seconds(2)), .success)
+        gate.testingHookBeforeApplyingExternalGate = nil
+    }
+
+    // MARK: - Receiver device-output callback reads authorization before & after pull
+
+    func testPlayoutDeviceOutputZeroesWhenClosedRevokedMidPullOrABAChangedWhileDiscardTimerKeepsPulling() {
+        let fmtOut = PCMFormat(sampleRate: 48_000, channels: 2)
+        let clockNs = OSAllocatedUnfairLock<UInt64>(initialState: 1_000_000_000)
+        let auth = LinkAudioAuthorization(
+            externalGateEnabled: true,
+            statsCacheLifetimeNs: 60_000_000,
+            monotonicClockNs: { clockNs.withLock { $0 } }
+        )
+
+        let output = CountingLoopbackOutput()
+        let router = PlayoutRouter(output: output)
+        let adapter = router.makeAdapter()
+        adapter.bindLinkAuthorization(auth)
+
+        let midPullAction = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+        let del = FakeADMDelegate()
+        del.device = adapter
+        del.onPlayoutPullFilled = {
+            if let fn = midPullAction.withLock({ $0 }) {
+                fn()
+            }
+        }
+
+        XCTAssertTrue(adapter.initialize(with: del))
+        XCTAssertTrue(adapter.initializePlayout())
+        XCTAssertTrue(adapter.startPlayout())
+
+        // 1. Discard timer keeps pulling continuously while authorization is CLOSED!
+        XCTAssertFalse(auth.isOpen)
+        usleep(60_000)
+        XCTAssertTrue(adapter.isDrainRunning)
+        XCTAssertGreaterThan(adapter.drainTickCount, 2, "Discard timer must keep pulling while authorization is closed")
+        XCTAssertGreaterThan(del.playoutCallbacks.load(), 2)
+
+        // 2. Early route onto running LoopbackOutput while authorization is STILL CLOSED -> 100% ZEROES!
+        router.route(to: adapter)
+        output.startOutput(token: 1)
+        output.resetCounters()
+        usleep(60_000)
+        XCTAssertGreaterThan(output.pullCallbacks, 2, "Device output should be pulling")
+        XCTAssertEqual(output.nonSilentCallbacks, 0, "Early route while unverified must emit ZERO non-zero samples")
+        XCTAssertEqual(output.peakAbsSample, 0)
+        XCTAssertEqual(adapter.nonSilentCallbacks, 0)
+
+        // Stop async output thread so we can run deterministic single-pull mid-pull revocation & ABA tests!
+        output.stopOutput(token: 1)
+        XCTAssertTrue(adapter.prepareForDeviceCallbacks(timing: StreamTiming(fmtOut, buffer: 0.01, latency: 0)))
+
+        let frames = 480
+        let sampleCount = frames * fmtOut.channels
+        let buf = UnsafeMutablePointer<Int16>.allocate(capacity: sampleCount)
+        defer { buf.deallocate() }
+
+        func bufferAllZero() -> Bool {
+            for i in 0..<sampleCount where buf[i] != 0 { return false }
+            return true
+        }
+
+        // 3. Closed before pull -> zeroes buffer!
+        memset(buf, 0x55, sampleCount * MemoryLayout<Int16>.size)
+        adapter.playoutPull(buf, frames, fmtOut)
+        XCTAssertTrue(bufferAllZero(), "Device output must zero buffer when authorization is closed")
+
+        // 4. Legitimate open -> passes real non-zero 1234 samples!
+        let resOpen = auth.tryAuthorizeOnWorkQueue(collection: auth.beginStatisticsCollection())
+        XCTAssertEqual(resOpen, .authorized(newlyVerified: true, opened: true))
+        memset(buf, 0, sampleCount * MemoryLayout<Int16>.size)
+        adapter.playoutPull(buf, frames, fmtOut)
+        XCTAssertEqual(buf[0], 1234)
+        XCTAssertEqual(buf[sampleCount - 1], 1234)
+
+        // 5. Revoked MID-PULL (open before pull, revoked during getPlayoutData) -> MUST zero entire buffer!
+        midPullAction.withLock {
+            $0 = {
+                clockNs.withLock { $0 += 100_000_000 }
+                _ = auth.revoke()
+            }
+        }
+        adapter.playoutPull(buf, frames, fmtOut)
+        midPullAction.withLock { $0 = nil }
+        XCTAssertTrue(bufferAllZero(), "Revocation mid-pull must zero the entire output buffer")
+
+        // 6. ABA change MID-PULL (open at epoch E before pull -> revoked to E+1 -> immediately re-authorized at E+1 during pull):
+        //    both before & after have openBit == 1, but epoch changed (before != after) -> MUST zero entire buffer!
+        clockNs.withLock { $0 += 100_000_000 }
+        let reopen1 = auth.tryAuthorizeOnWorkQueue(collection: auth.beginStatisticsCollection())
+        XCTAssertEqual(reopen1, .authorized(newlyVerified: true, opened: true))
+        midPullAction.withLock {
+            $0 = {
+                clockNs.withLock { $0 += 100_000_000 }
+                _ = auth.revoke()
+                clockNs.withLock { $0 += 100_000_000 }
+                _ = auth.tryAuthorizeOnWorkQueue(collection: auth.beginStatisticsCollection())
+            }
+        }
+        adapter.playoutPull(buf, frames, fmtOut)
+        midPullAction.withLock { $0 = nil }
+        XCTAssertTrue(auth.isOpen, "Auth should be open at new epoch after ABA")
+        XCTAssertTrue(bufferAllZero(), "Mid-pull ABA epoch change (before != after) must zero entire output buffer")
+
+        // 7. Opened MID-PULL (closed before pull -> opened during getPlayoutData) -> MUST zero entire buffer!
+        clockNs.withLock { $0 += 100_000_000 }
+        _ = auth.revoke()
+        midPullAction.withLock {
+            $0 = {
+                clockNs.withLock { $0 += 100_000_000 }
+                _ = auth.tryAuthorizeOnWorkQueue(collection: auth.beginStatisticsCollection())
+            }
+        }
+        adapter.playoutPull(buf, frames, fmtOut)
+        midPullAction.withLock { $0 = nil }
+        XCTAssertTrue(auth.isOpen)
+        XCTAssertTrue(bufferAllZero(), "Pull started while authorization was closed must zero output even if opened mid-pull")
+
+        // 8. Next steady pull with authorization open & unchanged -> passes audio AND performs ZERO heap allocations!
+        adapter.playoutPull(buf, frames, fmtOut)
+        XCTAssertEqual(buf[0], 1234)
+
+        // Remove hook before checking RT allocations (zero locks, zero allocations on audio thread!).
+        del.onPlayoutPullFilled = nil
+        let delClean = FakeADMDelegate(); delClean.device = adapter
+        XCTAssertTrue(adapter.initialize(with: delClean))
+        XCTAssertTrue(adapter.initializePlayout())
+        XCTAssertTrue(adapter.startPlayout())
+        XCTAssertTrue(adapter.prepareForDeviceCallbacks(timing: StreamTiming(fmtOut, buffer: 0.01, latency: 0)))
+        // Warm up once, then measure ZERO heap allocations with a while loop (avoiding debug Range iterator).
+        let devicePull = adapter.playoutPull
+        devicePull(buf, frames, fmtOut)
+        let allocsOpen = countHeapAllocationsOnCurrentThread {
+            var i = 0
+            while i < 500 {
+                devicePull(buf, frames, fmtOut)
+                i &+= 1
+            }
+        }
+        _ = auth.revoke()
+        let allocsClosed = countHeapAllocationsOnCurrentThread {
+            var i = 0
+            while i < 500 {
+                devicePull(buf, frames, fmtOut)
+                i &+= 1
+            }
+        }
+        XCTAssertEqual(allocsOpen, 0, "Authorized device-output pull must perform ZERO heap allocations")
+        XCTAssertEqual(allocsClosed, 0, "Zeroed closed device-output pull must perform ZERO heap allocations")
+
+        adapter.detach()
+        _ = adapter.stopPlayout()
+        _ = adapter.terminateDevice()
+    }
+
+    // MARK: - Capture double-read of full gate words & bounded control-side quiescence
+
+    func testCaptureRechecksFullGateWordsBeforeDeliveryQuiescesAdmittedDeliveriesAndReportsTimeoutWithZeroRTAllocations() throws {
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let samples = [Int16](repeating: 1777, count: 480)
+        let clockNs = OSAllocatedUnfairLock<UInt64>(initialState: 100_000_000_000)
+        let timeoutReports = OSAllocatedUnfairLock<[RevocationQuiesceResult]>(initialState: [])
+
+        let auth = LinkAudioAuthorization(
+            externalGateEnabled: true,
+            statsCacheLifetimeNs: 60_000_000,
+            quiesceTimeoutNs: 100_000_000, // 100 ms production bound (resilient to TSan/simulator jitter)
+            onQuiesceTimeout: { res in
+                timeoutReports.withLock { $0.append(res) }
+            },
+            monotonicClockNs: { clockNs.withLock { $0 } }
+        )
+
+        let fanOut = CaptureFanOut(
+            initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0),
+            initiallyActive: true
+        )
+        guard let adapter = fanOut.makeAdapter() else {
+            XCTFail("Expected capture adapter")
+            return
+        }
+        defer { adapter.detach() }
+
+        let enteredDeliver = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+        let del = FakeADMDelegate()
+        del.device = adapter
+        del.onRecordedDataEntered = {
+            if let fn = enteredDeliver.withLock({ $0 }) { fn() }
+        }
+        adapter.bindLinkAuthorization(auth) { open in
+            let (seq, epoch) = auth.beginExternalGateChange(open)
+            if !open { _ = auth.waitForAdmittedDeliveriesToEnd() }
+            _ = auth.applyExternalGateOnWorkQueue(sequence: seq, open: open, entryEpoch: epoch)
+        }
+        XCTAssertTrue(adapter.initialize(with: del))
+        XCTAssertTrue(adapter.initializeRecording())
+        XCTAssertTrue(adapter.startRecording())
+
+        // Authorize initial epoch.
+        XCTAssertEqual(
+            auth.tryAuthorizeOnWorkQueue(collection: auth.beginStatisticsCollection()),
+            .authorized(newlyVerified: true, opened: true)
+        )
+
+        // Case A: Callback suspended AFTER first full-word read & buffer build, revoked BEFORE second read -> 0 delivered!
+        do {
+            let pausedPreRecheck = DispatchSemaphore(value: 0)
+            let resumePreRecheck = DispatchSemaphore(value: 0)
+            adapter.setTestingHookBeforeDeliveryRecheck {
+                pausedPreRecheck.signal()
+                _ = resumePreRecheck.wait(timeout: .now() + .seconds(2))
+            }
+
+            let audioDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .default).async {
+                samples.withUnsafeBufferPointer { buf in
+                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 1)
+                }
+                audioDone.signal()
+            }
+            XCTAssertEqual(pausedPreRecheck.wait(timeout: .now() + .seconds(2)), .success)
+
+            // Revoke while audio thread is paused between buffer build and second full-word read!
+            clockNs.withLock { $0 += 10_000_000 }
+            let rev = auth.revoke()
+            XCTAssertTrue(rev.quiesce.completed)
+            XCTAssertFalse(rev.quiesce.exceededTimeout)
+
+            resumePreRecheck.signal()
+            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+            adapter.setTestingHookBeforeDeliveryRecheck(nil)
+            XCTAssertEqual(del.deliveredCallbacks.load(), 0, "Callback suspended before recheck must deliver 0 samples after revocation")
+        }
+
+        // Case B: ABA epoch change while callback is suspended before second full-word read -> STILL 0 delivered!
+        do {
+            clockNs.withLock { $0 += 100_000_000 }
+            XCTAssertEqual(
+                auth.tryAuthorizeOnWorkQueue(collection: auth.beginStatisticsCollection()),
+                .authorized(newlyVerified: true, opened: true)
+            )
+            let pausedABA = DispatchSemaphore(value: 0)
+            let resumeABA = DispatchSemaphore(value: 0)
+            adapter.setTestingHookBeforeDeliveryRecheck {
+                pausedABA.signal()
+                _ = resumeABA.wait(timeout: .now() + .seconds(2))
+            }
+
+            let audioDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .default).async {
+                samples.withUnsafeBufferPointer { buf in
+                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 2)
+                }
+                audioDone.signal()
+            }
+            XCTAssertEqual(pausedABA.wait(timeout: .now() + .seconds(2)), .success)
+
+            // Revoke AND immediately re-authorize at a NEW epoch (openBit == 1 again, but epoch changed)!
+            clockNs.withLock { $0 += 10_000_000 }
+            _ = auth.revoke()
+            clockNs.withLock { $0 += 100_000_000 }
+            XCTAssertEqual(
+                auth.tryAuthorizeOnWorkQueue(collection: auth.beginStatisticsCollection()),
+                .authorized(newlyVerified: true, opened: true)
+            )
+            XCTAssertTrue(auth.isOpen)
+
+            resumeABA.signal()
+            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+            adapter.setTestingHookBeforeDeliveryRecheck(nil)
+            XCTAssertEqual(del.deliveredCallbacks.load(), 0, "Full-word recheck must catch ABA epoch change and deliver 0 samples")
+        }
+
+        // Case C: Already-admitted delivery executing inside WebRTC deliver block -> control-side revocation
+        // WAITS until admitted delivery ends before declaring revocation complete!
+        do {
+            let insideDeliver = DispatchSemaphore(value: 0)
+            let releaseDeliver = DispatchSemaphore(value: 0)
+            enteredDeliver.withLock {
+                $0 = {
+                    insideDeliver.signal()
+                    _ = releaseDeliver.wait(timeout: .now() + .seconds(2))
+                }
+            }
+
+            let audioDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .default).async {
+                samples.withUnsafeBufferPointer { buf in
+                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 3)
+                }
+                audioDone.signal()
+            }
+            XCTAssertEqual(insideDeliver.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(auth.admittedDeliveriesCount, 1)
+
+            // Control thread revokes while admitted delivery is active: MUST wait (not return early)!
+            let revokeCompletedFlag = RTAtomicInt32(0)
+            let revokeDone = DispatchSemaphore(value: 0)
+            let revokeResultBox = OSAllocatedUnfairLock<RevocationQuiesceResult?>(initialState: nil)
+            DispatchQueue.global().async {
+                clockNs.withLock { $0 += 10_000_000 }
+                let rev = auth.revoke()
+                revokeResultBox.withLock { $0 = rev.quiesce }
+                revokeCompletedFlag.store(1)
+                revokeDone.signal()
+            }
+
+            usleep(10_000) // 10 ms < 100 ms bound: revocation must STILL be waiting on the admitted delivery!
+            XCTAssertFalse(auth.isOpen, "Authorization word must already be closed immediately")
+            XCTAssertEqual(revokeCompletedFlag.load(), 0, "Revocation must NOT declare complete while admitted delivery is still running")
+
+            // Release admitted delivery -> revocation completes cleanly right away!
+            releaseDeliver.signal()
+            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(revokeDone.wait(timeout: .now() + .seconds(2)), .success)
+            enteredDeliver.withLock { $0 = nil }
+
+            let qRes = revokeResultBox.withLock { $0 }
+            XCTAssertEqual(qRes?.completed, true)
+            XCTAssertEqual(qRes?.exceededTimeout, false)
+            XCTAssertEqual(qRes?.remainingAdmitted, 0)
+            XCTAssertEqual(auth.quiesceTimeoutCount, 0)
+            XCTAssertEqual(del.deliveredCallbacks.load(), 1)
+        }
+
+        // Case D: Admitted delivery exceeds quiesceTimeoutNs (100 ms) -> bounded return AND reported!
+        do {
+            clockNs.withLock { $0 += 100_000_000 }
+            XCTAssertEqual(
+                auth.tryAuthorizeOnWorkQueue(collection: auth.beginStatisticsCollection()),
+                .authorized(newlyVerified: true, opened: true)
+            )
+            let insideStuck = DispatchSemaphore(value: 0)
+            let releaseStuck = DispatchSemaphore(value: 0)
+            enteredDeliver.withLock {
+                $0 = {
+                    insideStuck.signal()
+                    _ = releaseStuck.wait(timeout: .now() + .seconds(2))
+                }
+            }
+
+            let audioDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .default).async {
+                samples.withUnsafeBufferPointer { buf in
+                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 4)
+                }
+                audioDone.signal()
+            }
+            XCTAssertEqual(insideStuck.wait(timeout: .now() + .seconds(2)), .success)
+
+            clockNs.withLock { $0 += 10_000_000 }
+            let rev = auth.revoke()
+            XCTAssertFalse(rev.quiesce.completed)
+            XCTAssertTrue(rev.quiesce.exceededTimeout, "Exceeding quiesce bound must be reported")
+            XCTAssertEqual(rev.quiesce.remainingAdmitted, 1)
+            XCTAssertGreaterThanOrEqual(rev.quiesce.waitedNs, 100_000_000)
+            XCTAssertEqual(auth.quiesceTimeoutCount, 1)
+            XCTAssertEqual(timeoutReports.withLock { $0.count }, 1)
+
+            releaseStuck.signal()
+            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+            enteredDeliver.withLock { $0 = nil }
+            XCTAssertEqual(auth.admittedDeliveriesCount, 0)
+        }
+
+        // Case E: Zero heap allocations on audio thread for BOTH authorized and closed double-read capture path!
+        do {
+            let delClean = FakeADMDelegate(); delClean.device = adapter
+            XCTAssertTrue(adapter.initialize(with: delClean))
+            XCTAssertTrue(adapter.initializeRecording())
+            XCTAssertTrue(adapter.startRecording())
+
+            clockNs.withLock { $0 += 100_000_000 }
+            XCTAssertEqual(
+                auth.tryAuthorizeOnWorkQueue(collection: auth.beginStatisticsCollection()),
+                .authorized(newlyVerified: true, opened: true)
+            )
+            // Warm up once, then measure 500 deliveries open & 500 closed with ZERO heap allocations!
+            samples.withUnsafeBufferPointer { buf in
+                let ptr = buf.baseAddress!
+                fanOut.deliver(samples: ptr, frames: 480, format: fmt, hostTime: 10)
+                let allocsOpen = countHeapAllocationsOnCurrentThread {
+                    var i = 0
+                    while i < 500 {
+                        fanOut.deliver(samples: ptr, frames: 480, format: fmt, hostTime: UInt64(i))
+                        i &+= 1
+                    }
+                }
+                XCTAssertEqual(allocsOpen, 0, "Authorized capture delivery with double full-word read must perform ZERO heap allocations")
+
+                _ = auth.revoke()
+                let allocsClosed = countHeapAllocationsOnCurrentThread {
+                    var i = 0
+                    while i < 500 {
+                        fanOut.deliver(samples: ptr, frames: 480, format: fmt, hostTime: UInt64(i))
+                        i &+= 1
+                    }
+                }
+                XCTAssertEqual(allocsClosed, 0, "Closed capture delivery check must perform ZERO heap allocations")
+            }
+            XCTAssertEqual(delClean.deliveredCallbacks.load(), 501)
+        }
+    }
+
+    // MARK: - Attach binds slot before publish and reconciles versioned stream snapshot
+
+    func testAttachConcurrentWithStreamRestartReconcilesNewTimingAndActiveState() {
+        let fmt48 = PCMFormat(sampleRate: 48_000, channels: 1)
+        let fmt44 = PCMFormat(sampleRate: 44_100, channels: 1)
+        let initialTiming = StreamTiming(fmt48, buffer: 0.01, latency: 0.004)
+        let newTiming = StreamTiming(fmt44, buffer: 256.0 / 44_100.0, latency: 0.008)
+
+        // Case A: Stream restart COMPLETES between bindToFanOutSlot and publishing `.occupied`.
+        do {
+            let fanOut = CaptureFanOut(initialTiming: initialTiming, initiallyActive: false)
+            let pausedBeforePublish = DispatchSemaphore(value: 0)
+            let resumePublish = DispatchSemaphore(value: 0)
+
+            fanOut.testingHookAfterBindBeforePublish = {
+                pausedBeforePublish.signal()
+                _ = resumePublish.wait(timeout: .now() + .seconds(2))
+            }
+
+            let adapterBox = OSAllocatedUnfairLock<CaptureDeviceAdapter?>(initialState: nil)
+            let attachDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                let adapter = fanOut.makeAdapter()
+                adapterBox.withLock { $0 = adapter }
+                attachDone.signal()
+            }
+
+            // Wait until attach has bound the slot with stale snapshot (48 kHz, inactive, v1) and paused before publish!
+            XCTAssertEqual(pausedBeforePublish.wait(timeout: .now() + .seconds(2)), .success)
+
+            // Concurrent stream restart finishes completely with (44.1 kHz, active, v3)!
+            fanOut.handleStreamEvent(.willStart(newTiming, onDevice: true))
+            XCTAssertTrue(fanOut.isStreamActive)
+            XCTAssertEqual(fanOut.currentTiming.format.sampleRate, 44_100)
+
+            // Resume attach: MUST publish and reconcile with versioned snapshot (44.1 kHz, active) — NOT stay at stale (48 kHz, inactive)!
+            resumePublish.signal()
+            XCTAssertEqual(attachDone.wait(timeout: .now() + .seconds(2)), .success)
+            fanOut.testingHookAfterBindBeforePublish = nil
+
+            guard let adapter = adapterBox.withLock({ $0 }) else {
+                XCTFail("Expected attached adapter")
+                return
+            }
+            defer { adapter.detach() }
+
+            XCTAssertEqual(adapter.deviceInputSampleRate, 44_100, "Attach must reconcile new stream timing rather than keeping stale 48 kHz")
+            XCTAssertTrue(adapter.gate.isStreamActiveForTesting, "Attach must reconcile streamActive=true rather than staying silent")
+
+            let del = FakeADMDelegate(); del.device = adapter
+            XCTAssertTrue(adapter.initialize(with: del))
+            XCTAssertTrue(adapter.initializeRecording())
+            XCTAssertTrue(adapter.startRecording())
+            adapter.setGate(true)
+
+            let samples = [Int16](repeating: 900, count: 256)
+            samples.withUnsafeBufferPointer { buf in
+                for _ in 0..<5 {
+                    fanOut.deliver(samples: buf.baseAddress!, frames: 256, format: fmt44, hostTime: mach_absolute_time())
+                }
+            }
+            XCTAssertEqual(del.deliveredCallbacks.load(), 5, "Capture must deliver immediately without needing another stream restart")
+        }
+
+        // Case B: Stream restart STARTS before publish and COMPLETES after publish (overlapping mid-restart).
+        do {
+            let fanOut = CaptureFanOut(initialTiming: initialTiming, initiallyActive: false)
+            let midRestartEntered = DispatchSemaphore(value: 0)
+            let resumeRestart = DispatchSemaphore(value: 0)
+
+            fanOut.testingHookMidStreamRestart = {
+                midRestartEntered.signal()
+                _ = resumeRestart.wait(timeout: .now() + .seconds(2))
+            }
+
+            let restartDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                fanOut.handleStreamEvent(.willStart(newTiming, onDevice: true))
+                restartDone.signal()
+            }
+            XCTAssertEqual(midRestartEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+            // Attach publishes while `.willStart` is mid-flight (Phase 1 set active=false, Phase 3 hasn't set active=true yet).
+            guard let adapter = fanOut.makeAdapter() else {
+                XCTFail("Expected adapter")
+                return
+            }
+            defer { adapter.detach() }
+            let del = FakeADMDelegate(); del.device = adapter
+            XCTAssertTrue(adapter.initialize(with: del))
+            XCTAssertTrue(adapter.initializeRecording())
+            XCTAssertTrue(adapter.startRecording())
+            adapter.setGate(true)
+
+            // Let Phase 3 of `.willStart` finish: it must notify & activate the newly published adapter!
+            resumeRestart.signal()
+            XCTAssertEqual(restartDone.wait(timeout: .now() + .seconds(2)), .success)
+            fanOut.testingHookMidStreamRestart = nil
+
+            XCTAssertEqual(adapter.deviceInputSampleRate, 44_100)
+            XCTAssertTrue(adapter.gate.isStreamActiveForTesting)
+            let samples = [Int16](repeating: 900, count: 256)
+            samples.withUnsafeBufferPointer { buf in
+                for _ in 0..<5 {
+                    fanOut.deliver(samples: buf.baseAddress!, frames: 256, format: fmt44, hostTime: mach_absolute_time())
+                }
+            }
+            XCTAssertEqual(del.deliveredCallbacks.load(), 5, "Mid-restart attached adapter must deliver cleanly once restart finishes")
+        }
+    }
+
+    /// Forced queue-interleaving test for `PlayoutRouter` + quiescing nonblocking-`replacePull`
+    /// `LoopbackOutput`:
+    /// 1. Holds an actual invocation of A's pull in flight behind a barrier.
+    /// 2. Enters `router.route(to: b)` (which acquires `router.controlQueue` and enters `replacePull(pullB)`
+    ///    waiting for A's in-flight pull to quiesce) while `outputControlQueue` simultaneously blocks
+    ///    entering `router.handleOutputStreamEvent(.willStop)`.
+    /// 3. Verifies `router.unregister(a)` cannot finish before quiescence, releasing the held pull
+    ///    resolves all threads without deadlock, A is never called again afterward, and separate
+    ///    invariants hold (<= 2 prepared leases during handoff, <= 1 installed pull, <= 1 executing callback).
+    func testPlayoutRouterForcedInterleavingsRouteChangeRebuildDrainAndUnregister() {
+        final class PullSlot: @unchecked Sendable {
+            let pull: PlayoutPull
+            let cond = NSCondition()
+            var inFlight: Int = 0
+            init(_ pull: @escaping PlayoutPull) { self.pull = pull }
+        }
+
+        final class QuiescingStrictLockOrderOutput: LoopbackOutput, @unchecked Sendable {
+            let outputControlQueue = DispatchQueue(label: "test.strict.output.control")
+            private let outputControlKey = DispatchSpecificKey<UInt8>()
+            private let swapLock = NSLock()
+            private let slotLock = NSLock()
+            private var currentSlot: PullSlot?
+            private let streamEventLock = NSLock()
+            private var streamEventHandler: (@Sendable (StreamEvent) -> Void)?
+            private let hookLock = NSLock()
+            private var beforeStreamEventHook: (@Sendable (StreamEvent) -> Void)?
+            private var swapWaitingHook: (@Sendable () -> Void)?
+
+            var levelDBFS: Float { -120.0 }
+            var onState: (@Sendable (UInt64, OutputState) -> Void)?
+            var onStreamEvent: (@Sendable (StreamEvent) -> Void)? {
+                get { streamEventLock.withLock { streamEventHandler } }
+                set { streamEventLock.withLock { streamEventHandler = newValue } }
+            }
+
+            func setBeforeStreamEvent(_ hook: (@Sendable (StreamEvent) -> Void)?) {
+                hookLock.withLock { beforeStreamEventHook = hook }
+            }
+
+            func setOnSwapWaitingForReader(_ hook: (@Sendable () -> Void)?) {
+                hookLock.withLock { swapWaitingHook = hook }
+            }
+
+            init() {
+                outputControlQueue.setSpecific(key: outputControlKey, value: 1)
+            }
+
+            func replacePull(_ pull: PlayoutPull?) {
+                // Nonblocking with respect to `outputControlQueue`, but synchronously quiesces
+                // any in-flight invocation on the replaced slot (exact BlackHoleOutput C slot semantics).
+                swapLock.lock()
+                let nextSlot = pull.map(PullSlot.init)
+                slotLock.lock()
+                let prevSlot = currentSlot
+                currentSlot = nextSlot
+                slotLock.unlock()
+
+                if let prevSlot {
+                    prevSlot.cond.lock()
+                    if prevSlot.inFlight > 0 {
+                        let hook = hookLock.withLock { swapWaitingHook }
+                        prevSlot.cond.unlock()
+                        hook?()
+                        prevSlot.cond.lock()
+                    }
+                    while prevSlot.inFlight > 0 {
+                        prevSlot.cond.wait()
+                    }
+                    prevSlot.cond.unlock()
+                }
+                swapLock.unlock()
+
+                if DispatchQueue.getSpecific(key: outputControlKey) == nil {
+                    outputControlQueue.async { /* async drain reconciliation */ }
+                }
+            }
+
+            func setRunning(_ running: Bool, token: UInt64) {}
+
+            func emitOnOutputControlQueue(_ event: StreamEvent) {
+                outputControlQueue.async {
+                    let hook = self.hookLock.withLock { self.beforeStreamEventHook }
+                    hook?(event)
+                    let cb = self.streamEventLock.withLock { self.streamEventHandler }
+                    cb?(event)
+                }
+            }
+
+            func pullOnce(frames: Int = 480) {
+                slotLock.lock()
+                guard let slot = currentSlot else {
+                    slotLock.unlock()
+                    return
+                }
+                slot.cond.lock()
+                slot.inFlight += 1
+                slot.cond.unlock()
+                slotLock.unlock()
+
+                defer {
+                    slot.cond.lock()
+                    slot.inFlight -= 1
+                    if slot.inFlight == 0 {
+                        slot.cond.broadcast()
+                    }
+                    slot.cond.unlock()
+                }
+
+                var buf = [Int16](repeating: 0, count: frames * 2)
+                buf.withUnsafeMutableBufferPointer { ptr in
+                    slot.pull(ptr.baseAddress!, frames, PCMFormat(sampleRate: 48_000, channels: 2))
+                }
+            }
+        }
+
+        #if DEBUG
+        PlayoutRouter.resetResourceHighWaterMarks()
+        #endif
+        let output = QuiescingStrictLockOrderOutput()
+        let router = PlayoutRouter(output: output)
+        let a = router.makeAdapter()
+        let b = router.makeAdapter()
+        // Prepare A's pull hold hook BEFORE `a.initialize(with: delA)` so `FakeADMDelegate.getPlayoutData`
+        // captures it (armHold starts false until we're ready to hold a device pull behind the barrier).
+        let pullAEntered = DispatchSemaphore(value: 0)
+        let releasePullA = DispatchSemaphore(value: 0)
+        let pullState = OSAllocatedUnfairLock<(armHold: Bool, exitedNs: UInt64, unregisterFinished: Bool, postUnregisterCalls: Int)>(
+            initialState: (false, 0, false, 0)
+        )
+        let delA = FakeADMDelegate(); delA.device = a
+        delA.onPlayoutPullFilled = {
+            let shouldHold = pullState.withLock { s -> Bool in
+                if s.armHold {
+                    s.armHold = false
+                    return true
+                }
+                if s.unregisterFinished {
+                    s.postUnregisterCalls += 1
+                }
+                return false
+            }
+            if shouldHold {
+                pullAEntered.signal()
+                _ = releasePullA.wait(timeout: .now() + .seconds(5))
+                pullState.withLock { $0.exitedNs = DispatchTime.now().uptimeNanoseconds }
+            }
+        }
+        let delB = FakeADMDelegate(); delB.device = b
+        XCTAssertTrue(a.initialize(with: delA)); XCTAssertTrue(a.initializePlayout()); XCTAssertTrue(a.startPlayout())
+        XCTAssertTrue(b.initialize(with: delB)); XCTAssertTrue(b.initializePlayout()); XCTAssertTrue(b.startPlayout())
+
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 2)
+        let deviceTiming = StreamTiming(fmt, buffer: 512.0 / 48_000.0, latency: 0.005)
+        let drainTiming = StreamTiming(fmt, buffer: 480.0 / 48_000.0, latency: 0.0)
+
+        let startedSem = DispatchSemaphore(value: 0)
+        output.emitOnOutputControlQueue(.willStart(deviceTiming, onDevice: true))
+        output.outputControlQueue.async { startedSem.signal() }
+        XCTAssertEqual(startedSem.wait(timeout: .now() + .seconds(2)), .success)
+        router.route(to: a)
+        output.pullOnce()
+
+        // Arm the barrier and hold an actual invocation of A's device pull in flight!
+        pullState.withLock { $0.armHold = true }
+
+        let renderDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            output.pullOnce()
+            renderDone.signal()
+        }
+        XCTAssertEqual(pullAEntered.wait(timeout: .now() + .seconds(2)), .success, "A's pull must be held in flight")
+
+        // Start route A -> B followed by unregister(a) and wait until B's swap is ACTUALLY waiting
+        // for A's held pull to quiesce while holding `router.controlQueue`!
+        let swapEnteredQuiescence = DispatchSemaphore(value: 0)
+        output.setOnSwapWaitingForReader {
+            swapEnteredQuiescence.signal()
+        }
+
+        let unregisterState = OSAllocatedUnfairLock<(finished: Bool, completedNs: UInt64)>(initialState: (false, 0))
+        let routeAndUnregisterDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            router.route(to: b)
+            router.unregister(a)
+            pullState.withLock { $0.unregisterFinished = true }
+            unregisterState.withLock {
+                $0.finished = true
+                $0.completedNs = DispatchTime.now().uptimeNanoseconds
+            }
+            routeAndUnregisterDone.signal()
+        }
+        XCTAssertEqual(
+            swapEnteredQuiescence.wait(timeout: .now() + .seconds(2)),
+            .success,
+            "B's replacement must enter swap quiescence while A's pull is in flight"
+        )
+
+        // While router holds `controlQueue` blocked in `replacePull(pullB)`, trigger `.willStop` on
+        // `outputControlQueue` so the output stream callback blocks waiting on `router.controlQueue`!
+        let rebuildEntered = DispatchSemaphore(value: 0)
+        output.setBeforeStreamEvent { event in
+            if case .willStop = event {
+                rebuildEntered.signal()
+            }
+        }
+        output.emitOnOutputControlQueue(.willStop)
+        XCTAssertEqual(rebuildEntered.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Give `outputControlQueue` time to block on `router.controlQueue` and verify unregister(a)
+        // CANNOT finish before A's held pull quiesces.
+        usleep(60_000)
+        XCTAssertFalse(
+            unregisterState.withLock { $0.finished },
+            "unregister(a) must NOT finish while A's pull is still executing"
+        )
+
+        // Enqueue subsequent drain -> device rebuild transitions while still overlapped, then release A's pull!
+        output.setBeforeStreamEvent(nil)
+        output.setOnSwapWaitingForReader(nil)
+        output.emitOnOutputControlQueue(.willStart(drainTiming, onDevice: false))
+        output.emitOnOutputControlQueue(.willStop)
+        output.emitOnOutputControlQueue(.willStart(deviceTiming, onDevice: true))
+        let settledSem = DispatchSemaphore(value: 0)
+        output.outputControlQueue.async { settledSem.signal() }
+
+        // Release A's held pull independently -> everything unwinds with zero deadlock!
+        releasePullA.signal()
+
+        XCTAssertEqual(renderDone.wait(timeout: .now() + .seconds(3)), .success)
+        XCTAssertEqual(routeAndUnregisterDone.wait(timeout: .now() + .seconds(3)), .success)
+        XCTAssertEqual(settledSem.wait(timeout: .now() + .seconds(3)), .success)
+
+        let pullInfo = pullState.withLock { $0 }
+        let unregInfo = unregisterState.withLock { $0 }
+        XCTAssertTrue(unregInfo.finished)
+        XCTAssertGreaterThan(pullInfo.exitedNs, 0)
+        XCTAssertGreaterThanOrEqual(
+            unregInfo.completedNs,
+            pullInfo.exitedNs,
+            "unregister(a) must finish strictly after A's in-flight pull exits"
+        )
+
+        // Drive pulls after rebuild and confirm B plays while A is NEVER called again!
+        let bCallsBefore = delB.playoutCallbacks.load()
+        for _ in 0..<8 {
+            output.pullOnce()
+        }
+        XCTAssertEqual(router.routedAdapter, b)
+        XCTAssertGreaterThan(delB.playoutCallbacks.load(), bCallsBefore, "B must receive device pulls after live swap")
+        XCTAssertEqual(pullState.withLock { $0.postUnregisterCalls }, 0, "A must never be called after unregister(a) completes")
+
+        #if DEBUG
+        let counters = PlayoutRouter.resourceCounters()
+        XCTAssertEqual(counters.maxInstalledRouterPulls, 1, "At most one pull may ever be installed on output")
+        XCTAssertEqual(counters.maxConcurrentDevicePulls, 1, "At most one device callback may execute concurrently")
+        XCTAssertLessThanOrEqual(counters.maxActiveDeviceRenderLeases, 2, "Bounded A->B handoff may hold at most 2 prepared leases")
+        XCTAssertEqual(counters.maxActiveDeviceRenderLeases, 2, "Live A->B switch with both adapters playing must actually overlap leases during handoff")
+        #endif
+
+        router.route(to: nil)
+        router.unregister(b)
+        output.emitOnOutputControlQueue(.willStop)
+        let stopSem = DispatchSemaphore(value: 0)
+        output.outputControlQueue.async { stopSem.signal() }
+        XCTAssertEqual(stopSem.wait(timeout: .now() + .seconds(2)), .success)
+        _ = a.stopPlayout(); _ = a.terminateDevice()
+        _ = b.stopPlayout(); _ = b.terminateDevice()
+        #if DEBUG
+        XCTAssertEqual(PlayoutRouter.resourceCounters().installedRouterPulls, 0)
+        XCTAssertEqual(PlayoutRouter.resourceCounters().activeDeviceRenderLeases, 0)
+        XCTAssertEqual(PlayoutRouter.resourceCounters().concurrentDevicePulls, 0)
+        #endif
+    }
+
+    #if DEBUG
+    func testFirstDebugMicDeliveryDoesNotInitializeOrAllocateOnAudioThread() {
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let fanOut = CaptureFanOut(
+            initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0),
+            initiallyActive: true
+        )
+        guard let adapter = fanOut.makeAdapter() else {
+            return XCTFail("Expected adapter")
+        }
+        defer {
+            adapter.detach()
+            _ = adapter.terminateDevice()
+        }
+
+        let del = FakeADMDelegate()
+        del.device = adapter
+        XCTAssertTrue(adapter.initialize(with: del))
+        XCTAssertTrue(adapter.initializeRecording())
+        XCTAssertTrue(adapter.startRecording())
+        adapter.setGate(true)
+
+        let samples = [Int16](repeating: 100, count: 480)
+        let hostTime = mach_absolute_time()
+
+        // Measure heap allocations on the VERY FIRST Debug microphone delivery (without any
+        // prior read of `CaptureFanOut.debugLastDeliveredMicHostNs`).
+        let allocs = samples.withUnsafeBufferPointer { buf -> Int64 in
+            let ptr = buf.baseAddress!
+            return countHeapAllocationsOnCurrentThread {
+                fanOut.deliver(samples: ptr, frames: 480, format: fmt, hostTime: hostTime)
+            }
+        }
+
+        XCTAssertEqual(del.deliveredCallbacks.load(), 1)
+        XCTAssertEqual(
+            allocs,
+            0,
+            "First Debug microphone delivery must perform ZERO heap allocations on the audio thread (got \(allocs))"
+        )
+        XCTAssertNotNil(CaptureFanOut.debugLastDeliveredMicHostNs)
+    }
+
+    func testStreamBackedFanOutFirstDebugSinkDeliveryDoesNotAllocateOnAudioThread() throws {
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let stream = SyntheticCaptureStream()
+        let fanOut = CaptureFanOut(stream: stream, assumeStreamInitiallyActive: true)
+        guard let adapter = fanOut.makeAdapter() else {
+            return XCTFail("Expected adapter")
+        }
+        defer {
+            adapter.detach()
+            _ = adapter.terminateDevice()
+        }
+
+        let del = FakeADMDelegate()
+        del.device = adapter
+        XCTAssertTrue(adapter.initialize(with: del))
+        XCTAssertTrue(adapter.initializeRecording())
+        XCTAssertTrue(adapter.startRecording())
+        adapter.setGate(true)
+        fanOut.reconcileSinkSynchronously()
+
+        let installedSink = try XCTUnwrap(stream.sink, "Expected capture sink installed on stream")
+        let samples = [Int16](repeating: 200, count: 480)
+        let hostTime = mach_absolute_time()
+
+        let allocs = samples.withUnsafeBufferPointer { buf -> Int64 in
+            let ptr = buf.baseAddress!
+            return countHeapAllocationsOnCurrentThread {
+                installedSink(ptr, 480, fmt, hostTime)
+            }
+        }
+
+        XCTAssertEqual(del.deliveredCallbacks.load(), 1)
+        XCTAssertEqual(
+            allocs,
+            0,
+            "First Debug sink delivery on stream-backed CaptureFanOut must perform ZERO heap allocations (got \(allocs))"
+        )
+        XCTAssertNotNil(CaptureFanOut.debugLastDeliveredMicHostNs)
+    }
+    #endif
+}

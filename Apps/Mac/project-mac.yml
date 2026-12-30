@@ -1,0 +1,60 @@
+name: MicLinkMac
+options:
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    BUNDLE_ID_PREFIX: do.claude
+packages:
+  MicLinkCore:
+    path: ../../Packages/MicLinkCore
+targets:
+  MicLinkMac:
+    type: application
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Models
+      - path: Views
+      - path: Preview
+      - path: Assets.xcassets
+    dependencies:
+      - package: MicLinkCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).skymic.mac
+        PRODUCT_NAME: SkyMic
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        COMBINE_HIDPI_IMAGES: YES
+        ENABLE_HARDENED_RUNTIME: YES
+  MicLinkMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    deploymentTarget: "14.0"
+    sources:
+      - path: Models
+      - path: Views
+      - path: Tests
+    dependencies:
+      - package: MicLinkCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_ID_PREFIX).skymic.mac.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  MicLinkMac:
+    build:
+      targets:
+        MicLinkMac: all
+        MicLinkMacTests: [test]
+    test:
+      targets:
+        - MicLinkMacTests

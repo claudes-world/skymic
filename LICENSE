@@ -1,0 +1,21 @@
+SkyMic
+Copyright (c) 2026 Claude's World
+
+SkyMic uses two licenses depending on the folder:
+
+- Apps/Mac/ (and the planned Driver/ directory):
+  GNU General Public License v3.0 only (GPL-3.0-only).
+  Full text: LICENSES/GPL-3.0-only.txt and Apps/Mac/LICENSE.
+
+- Apps/iPad/, Apps/Shared/, Packages/, Tools/, scripts/, docs/, and
+  top-level files:
+  MIT License (MIT).
+  Full text: LICENSES/MIT.txt.
+
+Why: the Mac app will ship together with a virtual audio driver built from
+BlackHole, which is licensed under GPL-3.0. Nothing from Apps/Mac/ (or the
+planned Driver/) is used in Apps/iPad/, Apps/Shared/, Packages/, or Tools/.
+
+Every Swift and C source file carries an SPDX-License-Identifier header at
+the top. Adapted third-party files keep their own license and copyright
+notices; see NOTICE, THIRD-PARTY.md, and LICENSES/Apache-2.0.txt.

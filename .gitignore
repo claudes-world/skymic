@@ -1,0 +1,17 @@
+# Generated Xcode projects
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+
+# Build outputs
+.build/
+.swiftpm/
+DerivedData/
+build/
+
+# Logs and OS files
+*.log
+.DS_Store
+
+# Local release signing configuration (copy from scripts/release.env.example)
+scripts/release.env
