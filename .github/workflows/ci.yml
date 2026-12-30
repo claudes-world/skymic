@@ -16,8 +16,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    name: Build and test SkyMic (macOS)
+  packages:
+    name: Rules, protocol, and Swift packages
     runs-on: macos-15
     timeout-minutes: 28
 
@@ -53,6 +53,17 @@ jobs:
           (cd Tools/defaults-watch && swift test)
           (cd Tools/tone-out && swift test)
 
+  driver:
+    name: Audio driver and Mac installer
+    runs-on: macos-15
+    timeout-minutes: 28
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
       - name: Build SkyMic virtual audio driver (unsigned / ad-hoc)
         run: ./Driver/build-driver.sh "${RUNNER_TEMP:-/tmp/skymic-ci}/driver-build"
 
@@ -61,6 +72,17 @@ jobs:
 
       - name: Run Mac installer build and helper checks (no system install)
         run: ./scripts/tests/test-installer-build-checks.sh "${RUNNER_TEMP:-/tmp/skymic-ci}/installer-checks"
+
+  mac-app:
+    name: Mac app
+    runs-on: macos-15
+    timeout-minutes: 28
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Generate Xcode project
         run: |
@@ -74,6 +96,24 @@ jobs:
           xcodebuild -project SkyMic.xcodeproj -scheme MicLinkMac -configuration Debug \
             -derivedDataPath "${RUNNER_TEMP:-/tmp/skymic-ci}/dd-mac" \
             test
+
+  ios-app:
+    name: iPhone and iPad app with widget
+    runs-on: macos-15
+    timeout-minutes: 28
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Generate Xcode project
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen generate --spec project.yml
 
       - name: Build iPad/iPhone app with Live Activity widget and run simulator tests
         run: |

@@ -739,6 +739,8 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
             let stop = RTAtomicInt32(0)
             let playLeaks = RTAtomicInt64(0), playNonZero = RTAtomicInt64(0)
             let rxClosedGate = RTAtomicInt32(1)
+            // Local copies: Swift 6.1 (Xcode 16) rejects a capture of the test case in these closures.
+            let fmtIn = fmtIn48, fmtOut = fmtOut48
             let wg = DispatchGroup()
 
             wg.enter()
@@ -748,7 +750,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                 while stop.load() == 0 {
                     let tag = Int16(truncatingIfNeeded: activeTag.load())
                     for i in 0..<480 { buf[i] = tag }
-                    buf.withUnsafeBufferPointer { installedSink($0.baseAddress!, 480, self.fmtIn48, mach_absolute_time()) }
+                    buf.withUnsafeBufferPointer { installedSink($0.baseAddress!, 480, fmtIn, mach_absolute_time()) }
                     usleep(1_000)
                 }
             }
@@ -759,7 +761,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                 var out = [Int16](repeating: 0, count: 256 * 2)
                 while stop.load() == 0 {
                     let closedBefore = rxClosedGate.load() == 1
-                    out.withUnsafeMutableBufferPointer { physOut.pull($0.baseAddress!, frames: 256, format: self.fmtOut48) }
+                    out.withUnsafeMutableBufferPointer { physOut.pull($0.baseAddress!, frames: 256, format: fmtOut) }
                     let closedAfter = rxClosedGate.load() == 1
                     if out.contains(where: { $0 != 0 }) {
                         _ = playNonZero.addAndFetch(1)
