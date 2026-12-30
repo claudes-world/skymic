@@ -3762,13 +3762,10 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
     #if os(macOS)
     func testLiveBSDSocketPairingAndMaxSDPSessionWithProductionAdapters() async throws {
-        let liveID = try await TailscaleCLIIdentityProvider().currentIdentity()
-        guard let iface = SystemLocalInterfaceProvider().tailscaleInterface(forIPv4: liveID.selfAddress) else {
-            throw XCTSkip("No live utun interface for \(liveID.selfAddress)")
-        }
-        var peers = liveID.peerAddresses
-        peers.insert(liveID.selfAddress)
-        let testID = TailscaleIdentity(selfAddress: liveID.selfAddress, peerAddresses: peers)!
+        let live = try await requireLiveTailscale()
+        let liveID = live.identity
+        let iface = live.interface
+        let testID = live.selfAllowedIdentity
 
         let clock = ContinuousSignalingClock()
         let livePort: UInt16 = 47_656
@@ -3855,6 +3852,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         else {
             throw XCTSkip("Set MICLINK_CROSS_NODE_PROD_PORT to run the live cross-node production harness")
         }
+        _ = try await requireLiveTailscale()
 
         let logPath = ProcessInfo.processInfo.environment["MICLINK_CROSS_NODE_LOG"]
         let code1Str = ProcessInfo.processInfo.environment["MICLINK_PROD_CODE1"] ?? "0123-4567-89AB"

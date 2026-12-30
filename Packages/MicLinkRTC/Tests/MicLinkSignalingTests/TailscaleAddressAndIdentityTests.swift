@@ -117,16 +117,12 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
 
     #if os(macOS)
     func testLiveMacTailscaleCLIAndInterfaceMatch() async throws {
-        let cli = TailscaleCLIIdentityProvider()
-        let identity = try await cli.currentIdentity()
-        XCTAssertTrue(TailscaleAddress.isTailscaleIPv4(identity.selfAddress))
-        XCTAssertFalse(identity.peerAddresses.isEmpty)
-
-        let ifaceProvider = SystemLocalInterfaceProvider()
-        let iface = ifaceProvider.tailscaleInterface(forIPv4: identity.selfAddress)
-        XCTAssertNotNil(iface, "Expected active utun interface owning \(identity.selfAddress)")
-        XCTAssertNotEqual(iface?.index ?? 0, 0)
-        XCTAssertTrue(TailscaleAddress.isTailscaleInterfaceName(iface?.name ?? ""))
+        let live = try await requireLiveTailscale()
+        XCTAssertTrue(TailscaleAddress.isTailscaleIPv4(live.identity.selfAddress))
+        XCTAssertFalse(live.identity.peerAddresses.isEmpty)
+        XCTAssertNotEqual(live.interface.index, 0)
+        XCTAssertTrue(TailscaleAddress.isTailscaleInterfaceName(live.interface.name))
+        XCTAssertEqual(live.interface.address, live.identity.selfAddress)
     }
     #endif
 }

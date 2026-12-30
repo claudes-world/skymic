@@ -2939,12 +2939,14 @@ final class SignalingListenerTests: XCTestCase {
     }
 
     func testListenerFailsClosedWhenConfiguredInterfaceIndexDoesNotMatchKernelInterface() async throws {
-        let (testID, iface) = try await liveSelfIdentityAndInterface()
+        let live = try? await requireLiveTailscale()
+        let testID = live?.selfAllowedIdentity ?? TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.1"])!
+        let expectedUtunName = live?.interface.name ?? "utun4"
         let identityProvider = StubIdentityProvider(defaultResponse: .success(testID))
 
-        // 1. Non-existent interface index with valid utun name and live Tailscale IPv4.
+        // 1. Non-existent interface index with valid utun name and Tailscale IPv4.
         let bogusIndexProvider = StubInterfaceProvider([
-            LocalInterfaceAddress(name: iface.name, index: 999_999, address: testID.selfAddress),
+            LocalInterfaceAddress(name: expectedUtunName, index: 999_999, address: testID.selfAddress),
         ])
         let listenerBogus = SignalingListener(
             codec: FakeServerCodec(),
@@ -2953,26 +2955,45 @@ final class SignalingListenerTests: XCTestCase {
         )
         let (bogusState, _) = await listenerBogus.reconcile(token: 1, port: 47_651)
         await listenerBogus.stop()
-        if case .unavailable = bogusState {
-            // Expected fail-closed behavior.
+        if case .unavailable(let reason) = bogusState {
+            XCTAssertTrue(reason.contains("IP_BOUND_IF"), "Expected IP_BOUND_IF fail-closed reason, got: \(reason)")
         } else {
             XCTFail("Listener must fail closed for non-existent interface index 999999, got \(bogusState)")
         }
 
-        // 2. Real non-tunnel interface index (e.g. en0) paired with utun name and Tailscale IPv4.
+        // 2. Real loopback interface index (lo0) paired with utun name and Tailscale IPv4.
+        let loIndex = if_nametoindex("lo0")
+        XCTAssertGreaterThan(loIndex, 0, "Expected lo0 to exist on macOS")
+        let loopbackIndexProvider = StubInterfaceProvider([
+            LocalInterfaceAddress(name: expectedUtunName, index: loIndex, address: testID.selfAddress),
+        ])
+        let listenerLoopback = SignalingListener(
+            codec: FakeServerCodec(),
+            identityProvider: identityProvider,
+            interfaceProvider: loopbackIndexProvider
+        )
+        let (loopbackState, _) = await listenerLoopback.reconcile(token: 1, port: 47_652)
+        await listenerLoopback.stop()
+        if case .unavailable(let reason) = loopbackState {
+            XCTAssertTrue(reason.contains("IP_BOUND_IF"), "Expected IP_BOUND_IF fail-closed reason for lo0, got: \(reason)")
+        } else {
+            XCTFail("Listener must fail closed for mismatched interface index \(loIndex) (lo0), got \(loopbackState)")
+        }
+
+        // 3. Real non-tunnel interface index (e.g. en0) paired with utun name and Tailscale IPv4.
         if let lan = SystemLocalInterfaceProvider().ipv4Interfaces().first(where: { $0.name.hasPrefix("en") && $0.index != 0 }) {
             let wrongIndexProvider = StubInterfaceProvider([
-                LocalInterfaceAddress(name: iface.name, index: lan.index, address: testID.selfAddress),
+                LocalInterfaceAddress(name: expectedUtunName, index: lan.index, address: testID.selfAddress),
             ])
             let listenerWrong = SignalingListener(
                 codec: FakeServerCodec(),
                 identityProvider: identityProvider,
                 interfaceProvider: wrongIndexProvider
             )
-            let (wrongState, _) = await listenerWrong.reconcile(token: 1, port: 47_652)
+            let (wrongState, _) = await listenerWrong.reconcile(token: 1, port: 47_653)
             await listenerWrong.stop()
-            if case .unavailable = wrongState {
-                // Expected fail-closed behavior.
+            if case .unavailable(let reason) = wrongState {
+                XCTAssertTrue(reason.contains("IP_BOUND_IF"), "Expected IP_BOUND_IF fail-closed reason for \(lan.name), got: \(reason)")
             } else {
                 XCTFail("Listener must fail closed for mismatched interface index \(lan.index) (\(lan.name)), got \(wrongState)")
             }
@@ -3768,16 +3789,8 @@ final class SignalingListenerTests: XCTestCase {
     }
 
     private func liveSelfIdentityAndInterface() async throws -> (TailscaleIdentity, LocalInterfaceAddress) {
-        let liveID = try await TailscaleCLIIdentityProvider().currentIdentity()
-        let ifaceProvider = SystemLocalInterfaceProvider()
-        guard let iface = ifaceProvider.tailscaleInterface(forIPv4: liveID.selfAddress) else {
-            throw XCTSkip("No active local utun interface matching \(liveID.selfAddress)")
-        }
-        // Include Self IP in injected peer list ONLY for same-host client->listener loopback tests.
-        var peers = liveID.peerAddresses
-        peers.insert(liveID.selfAddress)
-        let testID = TailscaleIdentity(selfAddress: liveID.selfAddress, peerAddresses: peers)!
-        return (testID, iface)
+        let live = try await requireLiveTailscale()
+        return (live.selfAllowedIdentity, live.interface)
     }
 
     func testRealNetworkSessionExchangeMaxSDPAndBindingIsolation() async throws {
@@ -4161,7 +4174,8 @@ final class SignalingListenerTests: XCTestCase {
     }
 
     func testRealNetworkUnknownPeerRejected() async throws {
-        let liveID = try await TailscaleCLIIdentityProvider().currentIdentity()
+        let live = try await requireLiveTailscale()
+        let liveID = live.identity
         // Exclude selfAddress from peerAddresses -> same-host connect from selfAddress is NOT a known peer!
         let strictPeers = liveID.peerAddresses.subtracting([liveID.selfAddress])
         let strictID = TailscaleIdentity(selfAddress: liveID.selfAddress, peerAddresses: strictPeers)!
@@ -4340,6 +4354,7 @@ final class SignalingListenerTests: XCTestCase {
         else {
             throw XCTSkip("Set MICLINK_CROSS_NODE_PORT to run the live cross-node listener harness")
         }
+        _ = try await requireLiveTailscale()
 
         let logPath = ProcessInfo.processInfo.environment["MICLINK_CROSS_NODE_LOG"]
         let logLock = NSLock()

@@ -3515,10 +3515,9 @@ final class SignalingClientTests: XCTestCase {
     }
 
     func testRealSocketsAtMostThreeOpenAtEachStartAndScheduleDriftSmall() async throws {
-        let liveID = try await TailscaleCLIIdentityProvider().currentIdentity()
-        guard let iface = SystemLocalInterfaceProvider().tailscaleInterface(forIPv4: liveID.selfAddress) else {
-            throw XCTSkip("No live utun interface")
-        }
+        let live = try await requireLiveTailscale()
+        let liveID = live.identity
+        let iface = live.interface
 
         let stallingServer = try FullBacklogStallingTCPServer(
             localAddress: liveID.selfAddress,
@@ -3701,10 +3700,8 @@ final class SignalingClientTests: XCTestCase {
     }
 
     func testRealBSDSocketImmediateRefusalIsNotHiddenBehindOpenDeadline() async throws {
-        let liveID = try await TailscaleCLIIdentityProvider().currentIdentity()
-        guard SystemLocalInterfaceProvider().tailscaleInterface(forIPv4: liveID.selfAddress) != nil else {
-            throw XCTSkip("No live utun interface")
-        }
+        let live = try await requireLiveTailscale()
+        let liveID = live.identity
 
         // Unbound closed port on the Mac's live Tailscale IPv4 produces immediate ECONNREFUSED.
         // report refusal once three connects (0, 400, 800 ms) were refused, well before 3000 ms deadline.
@@ -3756,15 +3753,12 @@ final class SignalingClientTests: XCTestCase {
     }
 
     func testRealSocketsDescriptorCountReturnsToStartValueAfter200OpenSteps() async throws {
-        let liveID = try await TailscaleCLIIdentityProvider().currentIdentity()
-        guard let iface = SystemLocalInterfaceProvider().tailscaleInterface(forIPv4: liveID.selfAddress) else {
-            throw XCTSkip("No live utun interface")
-        }
+        let live = try await requireLiveTailscale()
+        let liveID = live.identity
+        let iface = live.interface
 
         // 1. Real SignalingListener on Tailscale IPv4 answering Hello -> Challenge.
-        var peers = liveID.peerAddresses
-        peers.insert(liveID.selfAddress)
-        let testID = TailscaleIdentity(selfAddress: liveID.selfAddress, peerAddresses: peers)!
+        let testID = live.selfAllowedIdentity
         let listener = SignalingListener(
             codec: FakeServerCodec(),
             identityProvider: StubIdentityProvider(defaultResponse: .success(testID))
@@ -4386,15 +4380,12 @@ final class SignalingClientTests: XCTestCase {
     }
 
     func testClientFailsClosedWhenConfiguredInterfaceIndexMismatchesKernel() async throws {
-        let liveID = try await TailscaleCLIIdentityProvider().currentIdentity()
-        guard let iface = SystemLocalInterfaceProvider().tailscaleInterface(forIPv4: liveID.selfAddress) else {
-            throw XCTSkip("No live utun interface")
-        }
+        let live = try await requireLiveTailscale()
+        let liveID = live.identity
+        let iface = live.interface
 
         // Start a real listener so any accidental unbound connect would actually succeed.
-        var peers = liveID.peerAddresses
-        peers.insert(liveID.selfAddress)
-        let testID = TailscaleIdentity(selfAddress: liveID.selfAddress, peerAddresses: peers)!
+        let testID = live.selfAllowedIdentity
         let listener = SignalingListener(
             codec: FakeServerCodec(),
             identityProvider: StubIdentityProvider(defaultResponse: .success(testID))
@@ -4438,14 +4429,11 @@ final class SignalingClientTests: XCTestCase {
     }
 
     func testDroppingRealBSDSessionChannelAndSuspendedBSDFramedConnectionDoesNotCrashAndClosesSocket() async throws {
-        let liveID = try await TailscaleCLIIdentityProvider().currentIdentity()
-        guard let iface = SystemLocalInterfaceProvider().tailscaleInterface(forIPv4: liveID.selfAddress) else {
-            throw XCTSkip("No live utun interface")
-        }
+        let live = try await requireLiveTailscale()
+        let liveID = live.identity
+        let iface = live.interface
 
-        var peers = liveID.peerAddresses
-        peers.insert(liveID.selfAddress)
-        let testID = TailscaleIdentity(selfAddress: liveID.selfAddress, peerAddresses: peers)!
+        let testID = live.selfAllowedIdentity
         let listener = SignalingListener(
             codec: FakeServerCodec(),
             identityProvider: StubIdentityProvider(defaultResponse: .success(testID))
