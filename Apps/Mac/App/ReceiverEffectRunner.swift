@@ -16,6 +16,11 @@ public struct ReceiverRunnerSnapshot: Sendable {
     public let activeRemoteAddress: String?
     public let activeRouteCount: Int
     public let activeOutputCount: Int
+    /// true when control expired, a mute request timed out, or arriving
+    /// BlackHole audio contradicted a Muted state for longer than 250 ms (`Timing.receiverMutedAudioGraceMs`).
+    public let isMuteStateUnknown: Bool
+    /// true when a peer session `Hello` was refused due to protocol version mismatch.
+    public let versionMismatch: Bool
 
     public static func initial(nowMs: UInt64 = 0) -> ReceiverRunnerSnapshot {
         ReceiverRunnerSnapshot(
@@ -25,7 +30,9 @@ public struct ReceiverRunnerSnapshot: Sendable {
             telemetry: .empty,
             activeRemoteAddress: nil,
             activeRouteCount: 0,
-            activeOutputCount: 0
+            activeOutputCount: 0,
+            isMuteStateUnknown: false,
+            versionMismatch: false
         )
     }
 }
@@ -120,6 +127,15 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
     private var rttFreshnessTracker = RTTFreshnessTracker()
     private var onSnapshot: (@Sendable (ReceiverRunnerSnapshot) -> Void)?
     private var lastLoggedSummary: String = ""
+    /// 5 (250 ms muted-audio contradiction tracking, accessed strictly on `runnerQueue`).
+    /// Keyed on `machine.activeLastVerifiedStateSeq` so unrelated `ping` controls never clear it.
+    private var mutedConfirmedAt: (linkID: UUID, sinceMs: UInt64)?
+    private var fallbackNonSilentSinceMs: UInt64?
+    private var contradictedMutedSnapshot: (linkID: UUID, stateSeq: UInt64)?
+    private var mutedAudioCheckTimer: DispatchSourceTimer?
+    private var mutedAudioCheckTimerIntervalMs: UInt64 = 0
+    /// tracks protocol version mismatch refused at `Hello` until a compatible link connects or sleep/cred change.
+    private var versionMismatchDetected: Bool = false
 
     #if DEBUG
     var debugSeveredLinks: Set<UUID> = []
@@ -359,6 +375,48 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
         }
     }
 
+    /// Records a protocol version mismatch observed on session `Hello` refusal.
+    public func recordVersionMismatch() {
+        runnerQueue.async {
+            guard !self.isShutDown else { return }
+            let nowMs = self.clock.nowMs()
+            self.versionMismatchDetected = true
+            self.diagnostics.record(monotonicMs: nowMs, category: "connect", detail: "version_mismatch")
+            self.publishSnapshotLocked(nowMs: nowMs)
+        }
+    }
+
+    /// Requests an explicit remote mute value on the paired iPad.
+    public func requestMute(_ muted: Bool) {
+        requestMute(ExplicitMuteRequest(desiredMuted: muted))
+    }
+
+    /// Validates press-time link identity and mute revision on the serialized `runnerQueue`
+    /// before submitting the explicit target value.
+    /// Never inverts live machine state after press time.
+    public func requestMute(_ request: ExplicitMuteRequest) {
+        runnerQueue.async {
+            guard !self.isShutDown,
+                  self.machine.canRequestMute(desiredMuted: request.desiredMuted),
+                  let active = self.machine.state.active
+            else { return }
+
+            if let expectedLinkID = request.expectedLinkID, active.id != expectedLinkID {
+                return
+            }
+            if let expectedRev = request.expectedMuteRevision,
+               active.muteRevision != expectedRev,
+               !request.desiredMuted
+            {
+                // 2: Refuse stale unmute immediately if observed revision already advanced.
+                // Explicit MUTE (`desiredMuted == true`) is always allowed per the MUTE exception
+                // even when stored `active.muted == true` (e.g. during audio-contradiction Mute unknown).
+                return
+            }
+            self.processEventOnQueue(.requestMute(request.desiredMuted))
+        }
+    }
+
     /// One definitive, idempotent shutdown: invalidates the background signaling command stream,
     /// steps `Event.shutdown` and drains all returned effects in exact order, marks the runner closed,
     /// detaches output observers, cancels residual alarms/links, and returns BOTH the machine's final
@@ -377,8 +435,9 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
             self.runnerGeneration &+= 1
             self.output.onState = nil
             self.output.onDeviceReturned = nil
+            self.cancelMutedAudioCheckTimerLocked()
             self.alarmScheduler.cancelAll()
-            self.router.route(to: nil)
+            _ = self.router.route(to: nil)
             self.currentRoutedLinkID = nil
             self.currentOutputRunning = false
             let allIDs = Array(self.links.keys)
@@ -444,12 +503,53 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
     }
 
     private func stepAndExecuteLocked(_ event: Event, nowMs: UInt64) {
+        let prevActiveID = machine.state.active?.id
+        let prevActiveMuted = machine.state.active?.muted ?? false
         recordEventMetadataBeforeStepLocked(event, nowMs: nowMs)
 
         let effects = machine.step(event, nowMs: nowMs, newID: newID)
 
         for effect in effects {
             executeEffectLocked(effect, nowMs: nowMs)
+        }
+
+        // clear version-mismatch notice once a compatible link connects, on sleep, or on credential change.
+        if machine.state.active != nil || machine.state.staged != nil || machine.state.asleep {
+            versionMismatchDetected = false
+        } else if case .credential = event {
+            versionMismatchDetected = false
+        }
+
+        // 5: track exact monotonic onset when active link becomes confirmed Muted
+        // (never reset on repeated `muted == true` snapshots so continuous sound cannot hide behind refresh!).
+        // Clear any contradiction latch ONLY on a newer verified `state` snapshot (`activeLastVerifiedStateSeq`)
+        // or link change — never on unrelated `ping` controls.
+        if let active = machine.state.active, active.phase == .receiving, active.muted {
+            if prevActiveID != active.id || !prevActiveMuted || mutedConfirmedAt?.linkID != active.id {
+                mutedConfirmedAt = (linkID: active.id, sinceMs: nowMs)
+            }
+            let verifiedStateSeq = machine.activeLastVerifiedStateSeq
+            if let contradicted = contradictedMutedSnapshot {
+                if contradicted.linkID != active.id || verifiedStateSeq > contradicted.stateSeq {
+                    contradictedMutedSnapshot = nil
+                }
+            }
+            reconcileMutedAudioMonitorLocked(nowMs: nowMs)
+        } else {
+            mutedConfirmedAt = nil
+            fallbackNonSilentSinceMs = nil
+            contradictedMutedSnapshot = nil
+            cancelMutedAudioCheckTimerLocked()
+        }
+
+        let settled = machine.state
+        let outputInactive: Bool
+        switch settled.output {
+        case .stopped, .deviceMissing, .failed: outputInactive = true
+        case .starting, .running: outputInactive = false
+        }
+        if settled.active == nil && settled.staged == nil && outputInactive {
+            output.syncIdleOutputAttachment(isIdle: true)
         }
 
         logStateChangesLocked(nowMs: nowMs)
@@ -525,6 +625,8 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
             diagnostics.record(monotonicMs: nowMs, category: "store", detail: "store_failed")
         case .pathChanged:
             diagnostics.record(monotonicMs: nowMs, category: "connect", detail: "path_changed")
+        case let .requestMute(muted):
+            diagnostics.record(monotonicMs: nowMs, category: "mute", detail: "request muted=\(muted)")
         default:
             break
         }
@@ -640,12 +742,30 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
             )
 
         case let .route(from, to):
-            let targetLink: (any ReceiverRTCLinkHandle)? = to.flatMap { links[$0]?.rtcLink }
-            router.route(to: targetLink)
-            currentRoutedLinkID = (targetLink != nil) ? to : nil
+            let result: RouteResult
+            if let toID = to {
+                if let targetLink = links[toID]?.rtcLink {
+                    result = router.route(to: targetLink)
+                } else {
+                    result = .failed
+                }
+            } else {
+                result = router.route(to: nil)
+            }
+            if let toID = to {
+                if result == .switched {
+                    currentRoutedLinkID = toID
+                } else {
+                    let failedEpoch = links[toID]?.epoch ?? machine.state.epoch
+                    disposeLinkLocked(id: toID, reason: .unavailable)
+                    send(.link(epoch: failedEpoch, id: toID, .closed(.unavailable)))
+                }
+            } else if result == .cleared {
+                currentRoutedLinkID = nil
+            }
             #if DEBUG
             let nowHost = DebugHostClock.nowNs()
-            if let toID = to, targetLink != nil {
+            if let toID = to, result == .switched {
                 if var t = debugStageTimingsByLink[toID] {
                     // Record `outputAlreadyRunningAtRoute` explicitly rather than
                     // copying a route timestamp into `outputRunningHostNs`.
@@ -654,7 +774,7 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
                     }
                     debugStageTimingsByLink[toID] = t
                 }
-            } else {
+            } else if to == nil {
                 debugRevokeTiming.lastRouteDetachedHostNs = nowHost
             }
             #endif
@@ -665,7 +785,7 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
             diagnostics.record(
                 monotonicMs: nowMs,
                 category: "route",
-                detail: "from=\(diagnostics.alias(forOptional: from) ?? "none") to=\(diagnostics.alias(forOptional: to) ?? "none") activeRoutes=\(router.activeRouteCount)"
+                detail: "from=\(diagnostics.alias(forOptional: from) ?? "none") to=\(diagnostics.alias(forOptional: to) ?? "none") result=\(result) activeRoutes=\(router.activeRouteCount)"
             )
 
         case let .reply(id, ticket, reply):
@@ -714,7 +834,7 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
         case let .notify(message):
             diagnostics.record(monotonicMs: nowMs, category: "notify", detail: message)
 
-        case .requestPermission, .checkPermissionStatus, .applySettings, .start, .stop, .retryCapture, .mute:
+        case .requestPermission, .checkPermissionStatus, .applySettings, .start, .stop, .retryCapture, .mute, .remoteMuteRequest:
             break
         }
     }
@@ -909,7 +1029,7 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
             task.cancel()
         }
         if currentRoutedLinkID == id {
-            router.route(to: nil)
+            _ = router.route(to: nil)
             currentRoutedLinkID = nil
             #if DEBUG
             debugRevokeTiming.lastRouteDetachedHostNs = DebugHostClock.nowNs()
@@ -923,17 +1043,173 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
         }
     }
 
+    // MARK: -, 5 & 8: 250 ms Muted-Audio Contradiction Guard (Off-Main Runner Queue)
+
+    private static let mutedAudioWatchPollIntervalMs: UInt64 = 80
+
+    private var shouldMonitorMutedAudioContradictionLocked: Bool {
+        guard !isShutDown,
+              !machine.state.asleep,
+              let active = machine.state.active,
+              active.phase == .receiving,
+              active.muted,
+              machine.state.output == .running
+        else { return false }
+        let verifiedStateSeq = machine.activeLastVerifiedStateSeq
+        if let contradicted = contradictedMutedSnapshot,
+           contradicted.linkID == active.id,
+           verifiedStateSeq <= contradicted.stateSeq
+        {
+            return false
+        }
+        return true
+    }
+
+    private func cancelMutedAudioCheckTimerLocked() {
+        mutedAudioCheckTimer?.cancel()
+        mutedAudioCheckTimer = nil
+        mutedAudioCheckTimerIntervalMs = 0
+    }
+
+    private func reconcileMutedAudioMonitorLocked(nowMs: UInt64) {
+        guard shouldMonitorMutedAudioContradictionLocked else {
+            cancelMutedAudioCheckTimerLocked()
+            return
+        }
+        _ = evaluateMutedAudioContradictionLocked(nowMs: nowMs)
+        if shouldMonitorMutedAudioContradictionLocked && mutedAudioCheckTimer == nil {
+            armMutedAudioRepeatingMonitorLocked(intervalMs: Self.mutedAudioWatchPollIntervalMs)
+        }
+    }
+
+    private func armMutedAudioRepeatingMonitorLocked(intervalMs: UInt64) {
+        let clampedMs = max(5, intervalMs)
+        if mutedAudioCheckTimer != nil && mutedAudioCheckTimerIntervalMs == clampedMs {
+            return
+        }
+        cancelMutedAudioCheckTimerLocked()
+        let timer = DispatchSource.makeTimerSource(queue: runnerQueue)
+        timer.schedule(
+            deadline: .now() + .milliseconds(Int(clamping: clampedMs)),
+            repeating: .milliseconds(Int(clamping: clampedMs)),
+            leeway: .milliseconds(min(10, Int(clamping: clampedMs / 2)))
+        )
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.isShutDown else { return }
+            guard self.shouldMonitorMutedAudioContradictionLocked else {
+                self.cancelMutedAudioCheckTimerLocked()
+                return
+            }
+            let nowMs = self.clock.nowMs()
+            let becameContradicted = self.evaluateMutedAudioContradictionLocked(nowMs: nowMs)
+            if becameContradicted {
+                self.publishSnapshotLocked(nowMs: nowMs)
+            }
+        }
+        mutedAudioCheckTimer = timer
+        mutedAudioCheckTimerIntervalMs = clampedMs
+        timer.resume()
+    }
+
+    private func armMutedAudioOneShotCheckLocked(delayMs: UInt64) {
+        cancelMutedAudioCheckTimerLocked()
+        let clampedMs = max(5, delayMs)
+        let timer = DispatchSource.makeTimerSource(queue: runnerQueue)
+        timer.schedule(deadline: .now() + .milliseconds(Int(clamping: clampedMs)), leeway: .milliseconds(5))
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.isShutDown else { return }
+            self.cancelMutedAudioCheckTimerLocked()
+            let nowMs = self.clock.nowMs()
+            let becameContradicted = self.evaluateMutedAudioContradictionLocked(nowMs: nowMs)
+            if becameContradicted {
+                self.publishSnapshotLocked(nowMs: nowMs)
+            } else if self.shouldMonitorMutedAudioContradictionLocked && self.mutedAudioCheckTimer == nil {
+                self.armMutedAudioRepeatingMonitorLocked(intervalMs: Self.mutedAudioWatchPollIntervalMs)
+            }
+        }
+        mutedAudioCheckTimer = timer
+        mutedAudioCheckTimerIntervalMs = 0
+        timer.resume()
+    }
+
+    private func evaluateMutedAudioContradictionLocked(nowMs: UInt64) -> Bool {
+        guard !machine.state.asleep,
+              let active = machine.state.active,
+              active.phase == .receiving,
+              active.muted,
+              machine.state.output == .running
+        else {
+            fallbackNonSilentSinceMs = nil
+            cancelMutedAudioCheckTimerLocked()
+            return false
+        }
+
+        let verifiedStateSeq = machine.activeLastVerifiedStateSeq
+        if let contradicted = contradictedMutedSnapshot,
+           contradicted.linkID == active.id,
+           verifiedStateSeq <= contradicted.stateSeq
+        {
+            cancelMutedAudioCheckTimerLocked()
+            return true
+        }
+
+        let currentLevel = analyzer?.fastLevelDBFS ?? output.levelDBFS
+        let isNonSilentNow = currentLevel.isFinite && currentLevel > IslandWaveEngine.silenceFloorDBFS
+        guard isNonSilentNow else {
+            fallbackNonSilentSinceMs = nil
+            if shouldMonitorMutedAudioContradictionLocked && mutedAudioCheckTimerIntervalMs != Self.mutedAudioWatchPollIntervalMs {
+                armMutedAudioRepeatingMonitorLocked(intervalMs: Self.mutedAudioWatchPollIntervalMs)
+            }
+            return false
+        }
+
+        let audioStartMs: UInt64
+        if let analyzerStart = analyzer?.nonSilentAudioRunStartMs {
+            audioStartMs = analyzerStart
+        } else {
+            if fallbackNonSilentSinceMs == nil {
+                fallbackNonSilentSinceMs = nowMs
+            }
+            audioStartMs = fallbackNonSilentSinceMs!
+        }
+
+        let muteStartMs = (mutedConfirmedAt?.linkID == active.id) ? mutedConfirmedAt!.sinceMs : nowMs
+        let overlapStartMs = max(muteStartMs, audioStartMs)
+        let elapsedMs = nowMs >= overlapStartMs ? (nowMs - overlapStartMs) : 0
+        if elapsedMs >= Timing.receiverMutedAudioGraceMs {
+            contradictedMutedSnapshot = (linkID: active.id, stateSeq: verifiedStateSeq)
+            cancelMutedAudioCheckTimerLocked()
+            return true
+        }
+
+        // Schedule a precise one-shot re-check at `overlapStartMs + 250 ms` so we never exceed 250 ms.
+        let remainingMs = Timing.receiverMutedAudioGraceMs - elapsedMs
+        if mutedAudioCheckTimer == nil || mutedAudioCheckTimerIntervalMs == Self.mutedAudioWatchPollIntervalMs {
+            armMutedAudioOneShotCheckLocked(delayMs: remainingMs)
+        }
+        return false
+    }
+
+    private func isMuteStateUnknownLocked(nowMs: UInt64) -> Bool {
+        if machine.isMuteStateUnknown(at: nowMs) {
+            return true
+        }
+        return evaluateMutedAudioContradictionLocked(nowMs: nowMs)
+    }
+
     // MARK: - Telemetry & Snapshot Building
 
-    private func buildTelemetryLocked() -> AudioLinkTelemetry {
+    private func buildTelemetryLocked(muteUnknown: Bool? = nil) -> AudioLinkTelemetry {
         guard let active = machine.state.active,
               let rtcLink = links[active.id]?.rtcLink
         else {
             rttFreshnessTracker.reset()
             return .empty
         }
+        let nowMs = clock.nowMs()
+        let effectiveMuteUnknown = muteUnknown ?? isMuteStateUnknownLocked(nowMs: nowMs)
         let stats = rtcLink.lastStatistics
-        let freshness = rttFreshnessTracker.observe(linkID: active.id, stats: stats, nowMs: clock.nowMs())
+        let freshness = rttFreshnessTracker.observe(linkID: active.id, stats: stats, nowMs: nowMs)
         let lossPercent: Double?
         if let inbound = stats?.inboundAudio {
             let received = Double(inbound.packetsReceived)
@@ -944,8 +1220,9 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
             lossPercent = nil
         }
         let level: Double?
-        if active.phase == .receiving && !active.muted && machine.state.output == .running {
-            // Strictly lock-free atomic level read — NEVER run FFT on runnerQueue!
+        if active.phase == .receiving && (!active.muted || effectiveMuteUnknown) && machine.state.output == .running {
+            // Strictly lock-free atomic level read — also active while Mute unknown
+            // so both the island waves and menu bar meter show the real arriving sound.
             let analyzed = analyzer?.fastLevelDBFS ?? output.levelDBFS
             level = Double(analyzed)
         } else {
@@ -969,14 +1246,17 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
     private func buildSnapshotLocked(nowMs: UInt64) -> ReceiverRunnerSnapshot {
         snapshotGeneration &+= 1
         let remoteAddr = machine.state.active?.boundary?.remoteAddress ?? machine.state.staged?.boundary?.remoteAddress
+        let muteUnknown = isMuteStateUnknownLocked(nowMs: nowMs)
         return ReceiverRunnerSnapshot(
             generation: snapshotGeneration,
             machine: machine,
             nowMs: nowMs,
-            telemetry: buildTelemetryLocked(),
+            telemetry: buildTelemetryLocked(muteUnknown: muteUnknown),
             activeRemoteAddress: remoteAddr,
             activeRouteCount: router.activeRouteCount,
-            activeOutputCount: output.runningOutputUnitCount
+            activeOutputCount: output.runningOutputUnitCount,
+            isMuteStateUnknown: muteUnknown,
+            versionMismatch: versionMismatchDetected
         )
     }
 
@@ -986,7 +1266,7 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
     }
 
     private func logStateChangesLocked(nowMs: UInt64) {
-        let summary = "listener=\(DiagnosticsSanitizer.listenerStateName(machine.state.listener)) output=\(DiagnosticsSanitizer.outputStateName(machine.state.output)) active=\(machine.state.active?.phase.descriptionForDiag ?? "none") staged=\(machine.state.staged?.phase.descriptionForDiag ?? "none") routed=\(diagnostics.alias(forOptional: machine.routedLinkID) ?? "none") delayed=\(machine.isControlDelayed)"
+        let summary = "listener=\(DiagnosticsSanitizer.listenerStateName(machine.state.listener)) output=\(DiagnosticsSanitizer.outputStateName(machine.state.output)) active=\(machine.state.active?.phase.descriptionForDiag ?? "none") staged=\(machine.state.staged?.phase.descriptionForDiag ?? "none") routed=\(diagnostics.alias(forOptional: machine.routedLinkID) ?? "none") delayed=\(machine.isControlDelayed) muted=\(machine.state.active?.muted ?? false) mutePending=\(machine.pendingMuteRequest != nil)"
         if summary != lastLoggedSummary {
             lastLoggedSummary = summary
             diagnostics.record(monotonicMs: nowMs, category: "state", detail: summary)

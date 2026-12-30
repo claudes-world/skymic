@@ -1,0 +1,96 @@
+SkyMic Third-Party Notices and Binary Redistribution Licenses
+=============================================================
+
+This notice accompanies binary distributions of SkyMic for macOS
+(SkyMic-<version>.pkg, SkyMic-Uninstaller-<version>.pkg, SkyMic.app, and
+SkyMic.driver).
+
+Licensing & Source Links
+------------------------
+- SkyMic.driver is licensed under GNU General Public License v3.0 (GPL-3.0-only),
+  built from BlackHole by Existential Audio.
+- SkyMic.app is a separate program licensed under the license in the repository's
+  LICENSE file (Apps/Mac/LICENSE), delivered in the same package.
+- Source code for SkyMic.driver and SkyMic.app ({{RELEASE_TAG}}):
+    {{CORRESPONDING_SOURCE_URL}}
+- LiveKit WebRTC build (version 150.7871.10):
+    Package:     https://github.com/livekit/webrtc-xcframework/releases/tag/150.7871.10
+    Build repo:  https://github.com/webrtc-sdk/webrtc-build/commit/53945b3410b403cdcd1a96cd691102932d94fae6
+    WebRTC fork: https://github.com/webrtc-sdk/webrtc/commit/45da21b2e48019b9b7c4ef158e73aad7cfb7793e
+
+Complete Checked-In License Files Shipped in SkyMic.app/Contents/Resources/
+---------------------------------------------------------------------------
+- LICENSE-App.txt            (repository Apps/Mac/LICENSE)
+- LICENSE-BlackHole.txt      (verbatim Driver/BlackHole/LICENSE — GPL-3.0)
+- DRIVER-NOTICE.txt          (SkyMic.driver GPL-3.0 notice & patch list)
+- LICENSE-WebRTC.txt         (verbatim WebRTC LICENSE, PATENTS, NOTICE for 150.7871.10)
+- LICENSE-LiveKitWebRTC.txt  (verbatim LiveKit webrtc-xcframework 150.7871.10 LICENSE & NOTICE)
+- LICENSE-WebRTC-Parts.txt   (verbatim licenses of bundled WebRTC parts at pinned DEPS revisions)
+- LICENSE-Apache-2.0.txt     (complete Apache License, Version 2.0)
+- LICENSE-LLVM-Exception.txt (complete Apache License 2.0 with LLVM Exceptions)
+
+===============================================================================
+1. Existential Audio BlackHole (v0.7.3) — GNU General Public License v3.0
+===============================================================================
+Project:  https://github.com/ExistentialAudio/BlackHole
+Sponsor:  https://github.com/sponsors/ExistentialAudio
+Pinned:   v0.7.3 (commit fd80bb03a7e64de91f95698acff67168d28ab195)
+License:  GNU General Public License v3.0 (GPL-3.0)
+
+Copyright (C) 2019-2026 Existential Audio Inc.
+
+The SkyMic audio driver is built from BlackHole by Existential Audio. Only the
+virtual audio device itself has its own name ("SkyMic"), because BlackHole's
+license asks custom builds not to use the BlackHole name or branding. Upstream
+BlackHole source is kept verbatim under Driver/BlackHole/, and fixes we make to
+BlackHole's code are kept as separate patches under Driver/patches/.
+
+Full verbatim license text: LICENSE-BlackHole.txt (and SkyMic.driver/Contents/Resources/LICENSE).
+
+===============================================================================
+2. WebRTC & LiveKit WebRTC (150.7871.10)
+===============================================================================
+LiveKitWebRTC.framework (version 150.7871.10, SHA-256 checksum
+8a521ec9ce843b143310c92260077717d3ddb4df82c21f3d99da92c455b7dd60) bundles
+WebRTC (BSD-3-Clause + PATENTS grant + Shiguredo Apache-2.0 NOTICE), LiveKit's
+MIT packaging, and its pinned third-party libraries (BoringSSL, FIAT, Opus,
+Abseil C++, libvpx, libaom, dav1d, libsrtp, libyuv, crc32c, libjpeg_turbo,
+pffft, RNNoise, dcSCTP, G.711, G.722, FFT, Ooura, spl_sqrt_floor, and LLVM
+libc++/libc++abi). Complete verbatim texts are provided in LICENSE-WebRTC.txt,
+LICENSE-LiveKitWebRTC.txt, LICENSE-WebRTC-Parts.txt, LICENSE-Apache-2.0.txt,
+and LICENSE-LLVM-Exception.txt.
+
+===============================================================================
+3. Sill — Apache License, Version 2.0
+===============================================================================
+Repository: https://github.com/Saffsanity/sill
+Copyright 2026 Noah Saffer
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+this work except in compliance with the License. The complete text of the Apache
+License, Version 2.0 is provided in LICENSE-Apache-2.0.txt (and in this
+installer's License panel).
+
+===============================================================================
+4. Remote Microphone — MIT License
+===============================================================================
+Repository: https://github.com/wherexml/remote-microphone
+Copyright (c) 2026 Remote Microphone contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

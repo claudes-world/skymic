@@ -1,0 +1,72 @@
+Subject: Check ring-buffer allocation before committing StartIO state
+What: Allocate and verify gRingBuffer before incrementing gDevice_IOIsRunning /
+      gDevice2_IOIsRunning or resetting timestamp state in BlackHole_StartIO,
+      return kAudioHardwareUnspecifiedError on allocation failure, and guard
+      BlackHole_DoIOOperation against a NULL gRingBuffer.
+Why:  BlackHole_StartIO previously incremented the running counter before
+      calling calloc and ignored NULL returns, reporting success with a NULL
+      ring buffer and crashing in BlackHole_DoIOOperation.
+Date: 2026-12-30
+Upstream: ExistentialAudio/BlackHole v0.7.3 (commit fd80bb03a7e64de91f95698acff67168d28ab195)
+
+--- a/BlackHole/BlackHole.c
++++ b/BlackHole/BlackHole.c
+@@ -4350,27 +4350,38 @@
+ 	//	check the arguments
+ 	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "BlackHole_StartIO: bad driver reference");
+ 	FailWithAction(inDeviceObjectID != kObjectID_Device && inDeviceObjectID != kObjectID_Device2, theAnswer = kAudioHardwareBadObjectError, Done, "BlackHole_StartIO: bad device ID");
+-    FailWithAction(inDeviceObjectID == kObjectID_Device && gDevice_IOIsRunning == UINT64_MAX, theAnswer = kAudioHardwareIllegalOperationError, Done, "BlackHole_StartIO: overflow error.");
+-    FailWithAction(inDeviceObjectID == kObjectID_Device2 && gDevice2_IOIsRunning == UINT64_MAX, theAnswer = kAudioHardwareIllegalOperationError, Done, "BlackHole_StartIO: overflow error.");
+ 
+ 	//	we need to hold the state lock
+ 	pthread_mutex_lock(&gPlugIn_StateMutex);
+-	
+-    
+-    if (inDeviceObjectID == kObjectID_Device) { gDevice_IOIsRunning += 1; }
+-    if (inDeviceObjectID == kObjectID_Device2) { gDevice2_IOIsRunning += 1; }
+-    
+-    // allocate ring buffer
+-    if ((gDevice_IOIsRunning || gDevice2_IOIsRunning) && gRingBuffer == NULL)
++
++    if ((inDeviceObjectID == kObjectID_Device && gDevice_IOIsRunning == UINT64_MAX) ||
++        (inDeviceObjectID == kObjectID_Device2 && gDevice2_IOIsRunning == UINT64_MAX))
+     {
++        pthread_mutex_unlock(&gPlugIn_StateMutex);
++        theAnswer = kAudioHardwareIllegalOperationError;
++        goto Done;
++    }
++
++    // allocate ring buffer before committing running state
++    if (gRingBuffer == NULL)
++    {
++        Float32* newRingBuffer = calloc(kRing_Buffer_Frame_Size * kNumber_Of_Channels, sizeof(Float32));
++        if (newRingBuffer == NULL)
++        {
++            pthread_mutex_unlock(&gPlugIn_StateMutex);
++            theAnswer = kAudioHardwareUnspecifiedError;
++            goto Done;
++        }
++        gRingBuffer = newRingBuffer;
+         gDevice_NumberTimeStamps = 0;
+         gDevice_AnchorSampleTime = 0;
+         gDevice_AnchorHostTime = mach_absolute_time();
+         gDevice_PreviousTicks = 0;
+-        gRingBuffer = calloc(kRing_Buffer_Frame_Size * kNumber_Of_Channels, sizeof(Float32));
+     }
+-    
+-    
++
++    if (inDeviceObjectID == kObjectID_Device) { gDevice_IOIsRunning += 1; }
++    if (inDeviceObjectID == kObjectID_Device2) { gDevice2_IOIsRunning += 1; }
++
+ 	//	unlock the state lock
+ 	pthread_mutex_unlock(&gPlugIn_StateMutex);
+ 	
+@@ -4556,6 +4567,7 @@
+ 	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "BlackHole_DoIOOperation: bad driver reference");
+ 	FailWithAction(inDeviceObjectID != kObjectID_Device && inDeviceObjectID != kObjectID_Device2, theAnswer = kAudioHardwareBadObjectError, Done, "BlackHole_DoIOOperation: bad device ID");
+ 	FailWithAction((inStreamObjectID != kObjectID_Stream_Input) && (inStreamObjectID != kObjectID_Stream_Output), theAnswer = kAudioHardwareBadObjectError, Done, "BlackHole_DoIOOperation: bad stream ID");
++	FailWithAction(gRingBuffer == NULL, theAnswer = kAudioHardwareNotRunningError, Done, "BlackHole_DoIOOperation: ring buffer not allocated");
+ 
+     // Calculate the ring buffer offsets and splits.
+     UInt64 mSampleTime = inOperationID == kAudioServerPlugInIOOperationReadInput ? inIOCycleInfo->mInputTime.mSampleTime : inIOCycleInfo->mOutputTime.mSampleTime;

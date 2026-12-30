@@ -30,6 +30,7 @@ struct MicLinkMacApp: App {
     private static let pairingWindowID = "pairing"
     private static let permissionWindowID = "microphone-permission"
     private static let diagnosticsWindowID = "diagnostics"
+    private static let aboutWindowID = "about"
 
     init() {
         let comp = MacAppComposer()
@@ -44,23 +45,37 @@ struct MicLinkMacApp: App {
                 actions: composer.popoverActions(
                     openPairingWindow: { openWindow(id: Self.pairingWindowID) },
                     openPermissionWindow: { openWindow(id: Self.permissionWindowID) },
-                    openDiagnosticsWindow: { openWindow(id: Self.diagnosticsWindowID) }
+                    openDiagnosticsWindow: { openWindow(id: Self.diagnosticsWindowID) },
+                    openAboutWindow: { openWindow(id: Self.aboutWindowID) }
                 )
             )
+            .onAppear {
+                composer.setSystemMenuBarPopoverVisible(true)
+            }
+            .onDisappear {
+                composer.setSystemMenuBarPopoverVisible(false)
+            }
         } label: {
-            MenuBarIconView(state: composer.model.iconState)
-                .onAppear {
-                    composer.registerPairingWindowHandlers(
-                        openWindow: { openWindow(id: Self.pairingWindowID) },
-                        dismissWindow: { dismissWindow(id: Self.pairingWindowID) }
-                    )
-                }
+            MenuBarIconView(
+                state: composer.model.iconState,
+                accessibilityLabelOverride: composer.model.menuBarAccessibilityLabel
+            )
+            .onAppear {
+                composer.registerWindowHandlers(
+                    openPairingWindow: { openWindow(id: Self.pairingWindowID) },
+                    dismissPairingWindow: { dismissWindow(id: Self.pairingWindowID) },
+                    openPermissionWindow: { openWindow(id: Self.permissionWindowID) },
+                    openDiagnosticsWindow: { openWindow(id: Self.diagnosticsWindowID) },
+                    openAboutWindow: { openWindow(id: Self.aboutWindowID) }
+                )
+            }
         }
         .menuBarExtraStyle(.window)
 
         Window("Pair iPad or iPhone", id: Self.pairingWindowID) {
             PairingSheetView(
                 model: composer.pairingSheet,
+                outputDeviceName: composer.model.outputDeviceName,
                 actions: composer.pairingSheetActions(
                     closeWindow: { dismissWindow(id: Self.pairingWindowID) }
                 )
@@ -85,8 +100,9 @@ struct MicLinkMacApp: App {
         }
         .windowResizability(.contentSize)
 
-        Window("Microphone Access for BlackHole 2ch", id: Self.permissionWindowID) {
+        Window("Microphone Access", id: Self.permissionWindowID) {
             MicrophonePermissionView(
+                outputDeviceName: composer.model.outputDeviceName,
                 actions: composer.permissionSheetActions(
                     closeWindow: { dismissWindow(id: Self.permissionWindowID) }
                 )
@@ -101,6 +117,13 @@ struct MicLinkMacApp: App {
                 onClose: { dismissWindow(id: Self.diagnosticsWindowID) }
             )
         }
+
+        Window("About SkyMic", id: Self.aboutWindowID) {
+            AboutSkyMicView(
+                onClose: { dismissWindow(id: Self.aboutWindowID) }
+            )
+        }
+        .windowResizability(.contentSize)
     }
 }
 

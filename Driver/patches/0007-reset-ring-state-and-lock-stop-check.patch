@@ -1,0 +1,101 @@
+Subject: Reset ring buffer state on StartIO/StopIO and check StopIO underflow under mutex
+What: Move lastOutputSampleTime and isBufferClear to file scope, reset both when
+      the first client starts IO and when the last client stops IO, and perform
+      the BlackHole_StopIO running-count underflow checks inside gPlugIn_StateMutex.
+Why:  Function-local ring metadata previously survived across full StartIO/StopIO
+      lifecycles, and StopIO checked gDevice_IOIsRunning/gDevice2_IOIsRunning
+      before locking gPlugIn_StateMutex.
+Date: 2026-12-30
+Upstream: ExistentialAudio/BlackHole v0.7.3 (commit fd80bb03a7e64de91f95698acff67168d28ab195)
+
+--- a/BlackHole/BlackHole.c
++++ b/BlackHole/BlackHole.c
+@@ -355,6 +355,8 @@
+ #define                             kBytes_Per_Frame                    (kNumber_Of_Channels * kBytes_Per_Channel)
+ #define                             kRing_Buffer_Frame_Size             ((65536 + kLatency_Frame_Size))
+ static Float32*                     gRingBuffer = NULL;
++static Float64                      gLastOutputSampleTime = 0;
++static Boolean                      gIsBufferClear = true;
+ 
+ 
+ //==================================================================================================
+@@ -4395,6 +4397,8 @@
+             goto Done;
+         }
+         gRingBuffer = newRingBuffer;
++        gLastOutputSampleTime = 0;
++        gIsBufferClear = true;
+         pthread_mutex_lock(&gDevice_IOMutex);
+         gDevice_NumberTimeStamps = 0;
+         gDevice_AnchorSampleTime = 0;
+@@ -4426,13 +4430,18 @@
+ 	//	check the arguments
+ 	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "BlackHole_StopIO: bad driver reference");
+ 	FailWithAction(inDeviceObjectID != kObjectID_Device && inDeviceObjectID != kObjectID_Device2, theAnswer = kAudioHardwareBadObjectError, Done, "BlackHole_StopIO: bad device ID");
+-    FailWithAction(inDeviceObjectID == kObjectID_Device && gDevice_IOIsRunning == 0, theAnswer = kAudioHardwareIllegalOperationError, Done, "BlackHole_StartIO: underflow error.");
+-    FailWithAction(inDeviceObjectID == kObjectID_Device2 && gDevice2_IOIsRunning == 0, theAnswer = kAudioHardwareIllegalOperationError, Done, "BlackHole_StartIO: underflow error.");
+ 
+ 	//	we need to hold the state lock
+ 	pthread_mutex_lock(&gPlugIn_StateMutex);
+-	
+-    
++
++    if ((inDeviceObjectID == kObjectID_Device && gDevice_IOIsRunning == 0) ||
++        (inDeviceObjectID == kObjectID_Device2 && gDevice2_IOIsRunning == 0))
++    {
++        pthread_mutex_unlock(&gPlugIn_StateMutex);
++        theAnswer = kAudioHardwareIllegalOperationError;
++        goto Done;
++    }
++
+     if (inDeviceObjectID == kObjectID_Device) { gDevice_IOIsRunning -= 1; }
+     if (inDeviceObjectID == kObjectID_Device2) { gDevice2_IOIsRunning -= 1; }
+     
+@@ -4441,6 +4450,8 @@
+     {
+         free(gRingBuffer);
+         gRingBuffer = NULL;
++        gLastOutputSampleTime = 0;
++        gIsBufferClear = true;
+     }
+ 	
+ 	//	unlock the state lock
+@@ -4608,24 +4619,20 @@
+         secondPartFrameSize = inIOBufferFrameSize - firstPartFrameSize;
+     }
+     
+-    // Keep track of last outputSampleTime and the cleared buffer status.
+-    static Float64 lastOutputSampleTime = 0;
+-    static Boolean isBufferClear = true;
+-    
+     // From BlackHole to Application
+     if(inOperationID == kAudioServerPlugInIOOperationReadInput)
+     {
+         // If mute is one let's just fill the buffer with zeros or if there's no apps outputting audio
+-        if (gMute_Master_Value || lastOutputSampleTime - inIOBufferFrameSize < inIOCycleInfo->mInputTime.mSampleTime)
++        if (gMute_Master_Value || gLastOutputSampleTime - inIOBufferFrameSize < inIOCycleInfo->mInputTime.mSampleTime)
+         {
+             // Clear the ioMainBuffer
+             vDSP_vclr(ioMainBuffer, 1, inIOBufferFrameSize * kNumber_Of_Channels);
+             
+             // Clear the ring buffer.
+-            if (!isBufferClear)
++            if (!gIsBufferClear)
+             {
+                 vDSP_vclr(gRingBuffer, 1, kRing_Buffer_Frame_Size * kNumber_Of_Channels);
+-                isBufferClear = true;
++                gIsBufferClear = true;
+             }
+         }
+         else
+@@ -4662,8 +4669,8 @@
+         memcpy(gRingBuffer, (Float32*)ioMainBuffer + firstPartFrameSize * kNumber_Of_Channels, secondPartFrameSize * kNumber_Of_Channels * sizeof(Float32));
+         
+         // Save the last output time.
+-        lastOutputSampleTime = inIOCycleInfo->mOutputTime.mSampleTime + inIOBufferFrameSize;
+-        isBufferClear = false;
++        gLastOutputSampleTime = inIOCycleInfo->mOutputTime.mSampleTime + inIOBufferFrameSize;
++        gIsBufferClear = false;
+     }
+ 
+ Done:

@@ -24,7 +24,7 @@ struct SenderDiagnosticsView: View {
                         .padding()
                 }
             }
-            .navigationTitle("Connection Diagnostics")
+            .navigationTitle("Diagnostics")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

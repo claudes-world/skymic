@@ -237,15 +237,24 @@ private final class FakePlayoutRouter: ReceiverPlayoutRouting, @unchecked Sendab
     private let lock = NSLock()
     private(set) var routedLinkID: UUID?
     private(set) var routeHistory: [UUID?] = []
+    var failTargetIDs: Set<UUID> = []
 
     var activeRouteCount: Int {
         lock.withLock { routedLinkID == nil ? 0 : 1 }
     }
 
-    func route(to link: (any ReceiverRTCLinkHandle)?) {
+    func route(to link: (any ReceiverRTCLinkHandle)?) -> RouteResult {
         lock.withLock {
-            routedLinkID = link?.id
             routeHistory.append(link?.id)
+            guard let link else {
+                routedLinkID = nil
+                return .cleared
+            }
+            if failTargetIDs.contains(link.id) {
+                return .failed
+            }
+            routedLinkID = link.id
+            return .switched
         }
     }
 }
@@ -386,7 +395,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         let sentInitialHealth = await waitUntil { !link.sentControls.isEmpty }
         XCTAssertTrue(sentInitialHealth)
 
-        link.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false)))
+        link.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0)))
         link.emit(.packets(5))
 
         let routed = await waitUntil {
@@ -417,16 +426,19 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         let impairedModel = MacReceiverModel.from(
             receiver: runner.currentSnapshot().machine,
             pairedDevice: PairedDeviceSummary(revision: revision, name: "iPad"),
-            telemetry: .empty,
+            telemetry: AudioLinkTelemetry(levelDBFS: -22.0),
             microphonePermission: .granted,
             launchAtLogin: false,
             nowMs: clock.nowMs()
         )
         XCTAssertTrue(impairedModel.controlDelayed)
-        XCTAssertEqual(impairedModel.statusBadgeText, "Impaired")
+        XCTAssertTrue(impairedModel.muteStateUnknown)
+        XCTAssertEqual(impairedModel.statusBadgeText, "Mute unknown")
+        XCTAssertEqual(impairedModel.iconState, .muteUnknown)
+        XCTAssertTrue(impairedModel.showsLiveAudioLevel)
 
         // Next verified snapshot clears controlDelayed.
-        link.emit(.control(.state(seq: 2, ack: 1, capture: "running", muted: false)))
+        link.emit(.control(.state(seq: 2, ack: 1, capture: "running", muted: false, muteRev: 0)))
         let cleared = await waitUntil { !runner.currentSnapshot().machine.isControlDelayed }
         XCTAssertTrue(cleared)
     }
@@ -534,7 +546,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         link.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
         link.emit(.channelOpen)
         _ = await waitUntil { !link.sentControls.isEmpty }
-        link.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false)))
+        link.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0)))
         link.emit(.packets(3))
         _ = await waitUntil { router.routedLinkID == linkID }
 
@@ -3156,7 +3168,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         linkA.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
         linkA.emit(.channelOpen)
         _ = await waitUntil { !linkA.sentControls.isEmpty }
-        linkA.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false)))
+        linkA.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0)))
         linkA.emit(.packets(5))
         let routedA = await waitUntil { runner.currentSnapshot().machine.routedLinkID == linkAID }
         XCTAssertTrue(routedA)
@@ -3170,7 +3182,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         linkB.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
         linkB.emit(.channelOpen)
         _ = await waitUntil { !linkB.sentControls.isEmpty }
-        linkB.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false)))
+        linkB.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0)))
         linkB.emit(.packets(10))
         let routedB = await waitUntil { runner.currentSnapshot().machine.routedLinkID == linkBID }
         XCTAssertTrue(routedB)
@@ -4395,4 +4407,76 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         )
     }
     #endif
+
+    func testFailedWarmRouteSuppressesSelectedHealthClosesIncumbentAndNotifiesMachine() async throws {
+        let revision = UUID()
+        let clock = FakeReceiverClock(startMs: 1_000)
+        let alarms = FakeReceiverAlarmScheduler()
+        let signaling = FakeReceiverSignaling(activeRevision: revision)
+        let rtcFactory = FakeReceiverRTCLinkFactory()
+        let router = FakePlayoutRouter()
+        let output = FakeReceiverOutput()
+
+        let runner = ReceiverEffectRunner(
+            signaling: signaling,
+            rtcFactory: rtcFactory,
+            router: router,
+            output: output,
+            clock: clock,
+            alarmScheduler: alarms
+        )
+        defer { runner.shutdown() }
+
+        signaling.onReconcile = { [weak runner] token, port, _ in
+            if let port {
+                runner?.send(.listener(token: token, .listening(address: "100.64.10.1", index: 11, port: port), invalidLinks: []))
+            }
+        }
+        runner.sendSync(.credential(active: revision))
+        runner.sendSync(.boot(47_611))
+        _ = await waitUntil {
+            if case .listening = runner.currentSnapshot().machine.state.listener { return true }
+            return false
+        }
+
+        // 1. Establish and select incumbent Link A.
+        let linkAID = UUID()
+        runner.sendSync(.offer(id: linkAID, ticket: UUID(), peer: peerID, revision: revision, session: UUID(), boundary: boundary, sdp: sampleSDP))
+        _ = await waitUntil { runner.currentSnapshot().machine.state.staged?.committed == true }
+        let linkA = try XCTUnwrap(rtcFactory.link(for: linkAID))
+        linkA.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
+        linkA.emit(.channelOpen)
+        _ = await waitUntil { !linkA.sentControls.isEmpty }
+        linkA.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0)))
+        linkA.emit(.packets(3))
+        let aSelected = await waitUntil { router.routedLinkID == linkAID && runner.currentSnapshot().machine.state.active?.id == linkAID }
+        XCTAssertTrue(aSelected)
+
+        // 2. Stage replacement Link B, configure router to FAIL switching to B!
+        let linkBID = UUID()
+        router.failTargetIDs = [linkBID]
+        runner.sendSync(.offer(id: linkBID, ticket: UUID(), peer: peerID, revision: revision, session: UUID(), boundary: boundary, sdp: sampleSDP))
+        _ = await waitUntil { runner.currentSnapshot().machine.state.staged?.id == linkBID && runner.currentSnapshot().machine.state.staged?.committed == true }
+        let linkB = try XCTUnwrap(rtcFactory.link(for: linkBID))
+        linkB.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
+        linkB.emit(.channelOpen)
+        _ = await waitUntil { !linkB.sentControls.isEmpty }
+        linkB.emit(.control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0)))
+        linkB.emit(.packets(3))
+
+        // 3. Machine must NOT remain selected on failed B; B must NEVER receive `health(..., selected: true)`,
+        //    B must be closed with `.unavailable`, and incumbent A must be closed cleanly!
+        let settled = await waitUntil {
+            runner.currentSnapshot().machine.state.active == nil
+                && !linkA.closedReasons.isEmpty
+                && linkB.closedReasons.contains(.unavailable)
+        }
+        XCTAssertTrue(settled, "Failed warm replacement must close both A and B and clear active selection")
+        let bReceivedSelectedTrue = linkB.sentControls.contains(where: { ctrl in
+            if case .health(_, _, _, selected: true, _) = ctrl { return true }
+            return false
+        })
+        XCTAssertFalse(bReceivedSelectedTrue, "Point 4: failed route target B must NEVER receive health(selected: true)")
+        XCTAssertNil(runner.currentSnapshot().machine.state.active, "Point 4: machine must not stay selected and silent")
+    }
 }

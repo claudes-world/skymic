@@ -1,0 +1,36 @@
+Subject: Retain box name before releasing gPlugIn_StateMutex
+What: Call CFRetain on gBox_Name while holding gPlugIn_StateMutex inside
+      BlackHole_GetBoxPropertyData (kAudioObjectPropertyName).
+Why:  Unlocking gPlugIn_StateMutex before calling CFRetain allows a concurrent
+      BlackHole_SetBoxPropertyData rename to release the final reference to
+      gBox_Name before the getter retains it, causing a use-after-free in
+      coreaudiod.
+Date: 2026-12-30
+Upstream: ExistentialAudio/BlackHole v0.7.3 (commit fd80bb03a7e64de91f95698acff67168d28ab195)
+
+--- a/BlackHole/BlackHole.c
++++ b/BlackHole/BlackHole.c
+@@ -1934,14 +1934,17 @@
+ 		case kAudioObjectPropertyName:
+ 			//	This is the human readable name of the maker of the box.
+ 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetBoxPropertyData: not enough space for the return value of kAudioObjectPropertyManufacturer for the box");
+-			pthread_mutex_lock(&gPlugIn_StateMutex);
+-			*((CFStringRef*)outData) = gBox_Name;
+-			pthread_mutex_unlock(&gPlugIn_StateMutex);
+-			if(*((CFStringRef*)outData) != NULL)
+ 			{
+-				CFRetain(*((CFStringRef*)outData));
++				pthread_mutex_lock(&gPlugIn_StateMutex);
++				CFStringRef theBoxName = gBox_Name;
++				if(theBoxName != NULL)
++				{
++					CFRetain(theBoxName);
++				}
++				pthread_mutex_unlock(&gPlugIn_StateMutex);
++				*((CFStringRef*)outData) = theBoxName;
++				*outDataSize = sizeof(CFStringRef);
+ 			}
+-			*outDataSize = sizeof(CFStringRef);
+ 			break;
+ 			
+ 		case kAudioObjectPropertyModelName:

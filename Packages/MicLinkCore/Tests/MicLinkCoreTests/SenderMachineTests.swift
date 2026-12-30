@@ -309,7 +309,7 @@ final class SenderMachineTests: XCTestCase {
         XCTAssertTrue(pauseEffects.cancelledAlarms(kind: .audio).count == 1)
         XCTAssertEqual(
             pauseEffects.sentControls(for: linkID),
-            [.state(seq: 2, ack: 1, capture: "interrupted", muted: false)]
+            [.state(seq: 2, ack: 1, capture: "interrupted", muted: false, muteRev: 0)]
         )
         XCTAssertEqual(driver.machine.state.active?.proofFloor, 2)
 
@@ -328,7 +328,7 @@ final class SenderMachineTests: XCTestCase {
         XCTAssertEqual(driver.machine.state.alarm(kind: .snapshot, link: linkID), snapshotAlarmBefore)
         XCTAssertEqual(
             resumeEffects.sentControls(for: linkID),
-            [.state(seq: 3, ack: 2, capture: "running", muted: false)]
+            [.state(seq: 3, ack: 2, capture: "running", muted: false, muteRev: 0)]
         )
         XCTAssertEqual(driver.machine.state.active?.proofFloor, 3)
 
@@ -352,7 +352,7 @@ final class SenderMachineTests: XCTestCase {
         XCTAssertTrue(muteEffects.contains(.mute(epoch, true)))
         XCTAssertEqual(
             muteEffects.sentControls(for: linkID),
-            [.state(seq: 2, ack: 1, capture: "running", muted: true)]
+            [.state(seq: 2, ack: 1, capture: "running", muted: true, muteRev: 1)]
         )
         // Schedule intact and audio deadline still active while running muted!
         XCTAssertEqual(driver.machine.state.alarm(kind: .snapshot, link: linkID), snapshotAlarmBefore)
@@ -578,7 +578,7 @@ final class SenderMachineTests: XCTestCase {
         XCTAssertEqual(driver.machine.state.staged?.seen, 1)
         XCTAssertEqual(driver.machine.state.staged?.rx, 3)
         XCTAssertTrue(applyEffects.sentControls(for: bID).contains {
-            if case .state(seq: 1, ack: 1, capture: "running", muted: false) = $0 { return true }
+            if case .state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0) = $0 { return true }
             return false
         })
 
@@ -760,7 +760,7 @@ final class SenderMachineTests: XCTestCase {
         do {
             var (driver, epoch, aID) = makeConnectedSender(startMs: 1_000)
             let errEffects = driver.sendRaw(
-                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false))),
+                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false, muteRev: 0))),
                 at: 1_200
             )
             XCTAssertNil(driver.machine.state.active)
@@ -1232,7 +1232,7 @@ final class SenderMachineTests: XCTestCase {
         XCTAssertFalse(driver.machine.isSending)
         XCTAssertEqual(
             recEffects.sentControls(for: aID),
-            [.state(seq: 2, ack: 1, capture: CaptureStateWireName.name(for: .recovering), muted: false)]
+            [.state(seq: 2, ack: 1, capture: CaptureStateWireName.name(for: .recovering), muted: false, muteRev: 0)]
         )
 
         // Renews on reports alone while .recovering without advancing rx.
@@ -1251,7 +1251,7 @@ final class SenderMachineTests: XCTestCase {
         XCTAssertEqual(driver.machine.state.alarm(kind: .report, link: aID), reportAfterRenew)
         XCTAssertEqual(
             startEffects.sentControls(for: aID),
-            [.state(seq: 3, ack: 2, capture: CaptureStateWireName.name(for: .starting), muted: false)]
+            [.state(seq: 3, ack: 2, capture: CaptureStateWireName.name(for: .starting), muted: false, muteRev: 0)]
         )
 
         // Returning to .running rearms audio deadline and requires post-resumption RTP advance for isSending.

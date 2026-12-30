@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
-
 import Foundation
 import UIKit
 
 /// Observes UIKit application foreground/background transitions for the linked iPad sender.
+/// Distinguishes real background entry (`didEnterBackgroundNotification`) from temporary
+/// inactivity (`willResignActiveNotification`, e.g., Control Center or system alerts) while
+/// preserving the lifecycle rule that marks capture/runner inactive on both resign-active and background.
 @MainActor
 final class SenderLifecycleMonitor {
     private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
@@ -12,7 +14,10 @@ final class SenderLifecycleMonitor {
         stop()
     }
 
-    func start(onForegroundChange: @escaping @MainActor (Bool) -> Void) {
+    func start(
+        onForegroundChange: @escaping @MainActor (Bool) -> Void,
+        onDidEnterBackground: (@MainActor () -> Void)? = nil
+    ) {
         stop()
         let nc = NotificationCenter.default
         observers.append(
@@ -35,6 +40,7 @@ final class SenderLifecycleMonitor {
             nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
                 Task { @MainActor in
                     onForegroundChange(false)
+                    onDidEnterBackground?()
                 }
             }
         )

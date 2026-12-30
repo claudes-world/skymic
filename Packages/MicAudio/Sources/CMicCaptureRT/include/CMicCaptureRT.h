@@ -140,6 +140,9 @@ float mic_rt_level_dbfs(MicRTStateRef _Nonnull state);
 /// Returns monotonic time in nanoseconds using mach_continuous_time().
 uint64_t mic_rt_now_ns(MicRTStateRef _Nonnull state);
 
+typedef OSStatus (*MicRTRenderProc)(AudioUnit _Nonnull, AudioUnitRenderActionFlags * _Nonnull, const AudioTimeStamp * _Nonnull, UInt32, UInt32, AudioBufferList * _Nonnull);
+void mic_rt_set_render_proc_for_testing(MicRTStateRef _Nonnull state, MicRTRenderProc _Nullable proc);
+
 /// Core Audio input callback (lock-free, allocation-free, zero Swift/ObjC runtime calls).
 OSStatus mic_rt_input_callback(
     void * _Nonnull inRefCon,

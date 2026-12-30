@@ -1,0 +1,90 @@
+Subject: Make Box name, model, manufacturer, serial, and internal strings configurable
+What: Introduce compile-time macros kBox_Name, kBox_Model_Name,
+      kBox_Manufacturer_Name, and kBox_Serial_Number with upstream defaults,
+      and derive the host dispatch queue label and identify log message from
+      branding macros (leaving upstream default plug-in manufacturer unchanged).
+Why:  Downstream custom builds required by BlackHole's license to replace
+      BlackHole branding could not override the hardcoded Box name, model,
+      manufacturer, serial number, queue label, or identify log string via
+      preprocessor definitions.
+Date: 2026-12-30
+Upstream: ExistentialAudio/BlackHole v0.7.3 (commit fd80bb03a7e64de91f95698acff67168d28ab195)
+
+--- a/BlackHole/BlackHole.c
++++ b/BlackHole/BlackHole.c
+@@ -232,6 +232,22 @@
+ #define                             kManufacturer_Name                  "Existential Audio Inc."
+ #endif
+ 
++#ifndef kBox_Name
++#define                             kBox_Name                           "BlackHole Box"
++#endif
++
++#ifndef kBox_Model_Name
++#define                             kBox_Model_Name                     "BlackHole"
++#endif
++
++#ifndef kBox_Manufacturer_Name
++#define                             kBox_Manufacturer_Name              kManufacturer_Name
++#endif
++
++#ifndef kBox_Serial_Number
++#define                             kBox_Serial_Number                  "dd658747-4b9a-4de8-a001-c6a2ef1bb235"
++#endif
++
+ #ifndef kLatency_Frame_Size
+ #define                             kLatency_Frame_Size                 0
+ #endif
+@@ -769,7 +785,7 @@
+ 	gPlugIn_Host = inHost;
+     
+     // setup the host queue
+-    gPlugIn_HostQueue = dispatch_queue_create("BlackHole.HostQueue", DISPATCH_QUEUE_SERIAL);
++    gPlugIn_HostQueue = dispatch_queue_create(kDriver_Name ".HostQueue", DISPATCH_QUEUE_SERIAL);
+ 	
+ 	//	initialize the box acquired property from the settings
+ 	CFPropertyListRef theSettingsData = NULL;
+@@ -804,7 +820,7 @@
+ 	//	set the box name directly as a last resort
+ 	if(gBox_Name == NULL)
+ 	{
+-		gBox_Name = CFSTR("BlackHole Box");
++		gBox_Name = CFSTR(kBox_Name);
+ 	}
+ 	
+ 	//	calculate the host ticks per frame
+@@ -1952,14 +1968,14 @@
+ 		case kAudioObjectPropertyModelName:
+ 			//	This is the human readable name of the maker of the box.
+ 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetBoxPropertyData: not enough space for the return value of kAudioObjectPropertyManufacturer for the box");
+-			*((CFStringRef*)outData) = CFSTR("BlackHole");
++			*((CFStringRef*)outData) = CFSTR(kBox_Model_Name);
+ 			*outDataSize = sizeof(CFStringRef);
+ 			break;
+ 			
+ 		case kAudioObjectPropertyManufacturer:
+ 			//	This is the human readable name of the maker of the box.
+ 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetBoxPropertyData: not enough space for the return value of kAudioObjectPropertyManufacturer for the box");
+-			*((CFStringRef*)outData) = CFSTR("Existential Audio Inc.");
++			*((CFStringRef*)outData) = CFSTR(kBox_Manufacturer_Name);
+ 			*outDataSize = sizeof(CFStringRef);
+ 			break;
+ 			
+@@ -1978,7 +1994,7 @@
+ 		case kAudioObjectPropertySerialNumber:
+ 			//	This is the human readable serial number of the box.
+ 			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetBoxPropertyData: not enough space for the return value of kAudioObjectPropertySerialNumber for the box");
+-			*((CFStringRef*)outData) = CFSTR("dd658747-4b9a-4de8-a001-c6a2ef1bb235");
++			*((CFStringRef*)outData) = CFSTR(kBox_Serial_Number);
+ 			*outDataSize = sizeof(CFStringRef);
+ 			break;
+ 			
+@@ -2149,7 +2165,7 @@
+ 			//	of this property should only send the notification if the hardware wants the app to
+ 			//	flash it's UI for the device.
+ 			{
+-				syslog(LOG_NOTICE, "The identify property has been set on the Box implemented by the BlackHole driver.");
++				syslog(LOG_NOTICE, "The identify property has been set on the Box implemented by the %s driver.", kBox_Model_Name);
+ 				FailWithAction(inDataSize != sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_SetBoxPropertyData: wrong size for the data for kAudioObjectPropertyIdentify");
+ 				dispatch_after(dispatch_time(0, 2ULL * 1000ULL * 1000ULL * 1000ULL), dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0),	^()
+ 																																		{

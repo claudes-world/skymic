@@ -18,8 +18,9 @@ public enum SignalFailure: Error, Equatable, Sendable {
 }
 
 public enum Control: Equatable, Sendable {
-    case state(seq: UInt64, ack: UInt64, capture: String, muted: Bool)
+    case state(seq: UInt64, ack: UInt64, capture: String, muted: Bool, muteRev: UInt64)
     case health(seq: UInt64, ack: UInt64, rx: UInt64, selected: Bool, output: Bool)
+    case muteRequest(seq: UInt64, id: UInt64, muted: Bool, muteRev: UInt64)
     case bye(seq: UInt64, reason: String)
     case ping(seq: UInt64, ns: UInt64), pong(seq: UInt64, ns: UInt64)
 }

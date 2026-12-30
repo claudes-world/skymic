@@ -6,10 +6,16 @@ import SwiftUI
 /// line to paste on iPad or iPhone.
 public struct PairingSheetView: View {
     public let model: PairingSheetModel
+    public let outputDeviceName: String
     public let actions: MacReceiverActions
 
-    public init(model: PairingSheetModel, actions: MacReceiverActions = .noop) {
+    public init(
+        model: PairingSheetModel,
+        outputDeviceName: String = "SkyMic",
+        actions: MacReceiverActions = .noop
+    ) {
         self.model = model
+        self.outputDeviceName = outputDeviceName
         self.actions = actions
     }
 
@@ -191,8 +197,8 @@ public struct PairingSheetView: View {
                 icon: "checkmark.circle.fill",
                 title: "Pairing Complete",
                 message: deviceName.flatMap {
-                    $0.isEmpty ? nil : "\($0) is ready to send microphone audio into BlackHole 2ch whenever you tap Start."
-                } ?? "Your iPad or iPhone is ready to send microphone audio into BlackHole 2ch whenever you tap Start.",
+                    $0.isEmpty ? nil : "\($0) is ready to send microphone audio into \(outputDeviceName) whenever you tap Start."
+                } ?? "Your iPad or iPhone is ready to send microphone audio into \(outputDeviceName) whenever you tap Start.",
                 tone: .live
             )
 

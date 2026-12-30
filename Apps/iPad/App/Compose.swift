@@ -54,7 +54,69 @@ typealias FloatingControlHandle = any FloatingControlDriving
 typealias FloatingControlHandle = FloatingControlController
 #endif
 
+/// Adapter connecting `LiveActivityManager` / `FloatingWindowOpenCoordinator`'s
+/// `FloatingWindowControlling` seam to `FloatingControlHandle` (real `FloatingControlController`
+/// in Release, `FloatingControlDriving` in DEBUG).
+/// The "Floating window" button is shown ONLY when the option is enabled AND the device supports PiP.
+@MainActor
+final class FloatingControlWindowAdapter: FloatingWindowControlling {
+    private weak var driver: FloatingControlHandle?
+
+    init(driver: FloatingControlHandle) {
+        self.driver = driver
+    }
+
+    var isFloatingWindowSupported: Bool {
+        guard let driver else { return false }
+        return driver.isEnabled && driver.isPictureInPictureSupported
+    }
+
+    var isFloatingWindowOpen: Bool {
+        driver?.isWindowOpen ?? false
+    }
+
+    @discardableResult
+    func requestOpenFloatingWindow() -> Bool {
+        guard let driver, driver.isEnabled, driver.isPictureInPictureSupported else {
+            return false
+        }
+        if driver.isWindowOpen {
+            return true
+        }
+        driver.openFloatingWindow()
+        return driver.isWindowOpen || driver.windowStatus == .starting || driver.isPictureInPicturePossible
+    }
+}
+
+/// Callback indirection box so `LiveActivityManager` can be initialized before `self` is complete
+/// in both Debug and Release `iPadAppComposer` initializers without duplicating setup.
+@MainActor
+private final class LiveActivityCallbackBox {
+    var onSetMuted: ((_ expectedEpoch: UInt64, _ desiredMuted: Bool, _ expectedMuteOrder: UInt64?) -> Void)?
+    var onOpenFloating: ((_ expectedEpoch: UInt64) -> Void)?
+    var levelDBFSProvider: (() -> Float?)?
+}
+
 #if DEBUG
+/// Lightweight disabled Live Activity driver used as the default in headless unit/property tests
+/// so `iPadAppComposer` never touches system ActivityKit or spawns background Tasks during
+/// synchronous 100,000-sequence runs while still exercising `LiveActivityManager` intent handling.
+@MainActor
+private final class HeadlessDisabledLiveActivityDriver: LiveActivityDriving {
+    var areActivitiesEnabled: Bool { false }
+    func existingActivities() -> [LiveActivityHandle] { [] }
+    func requestActivity(
+        attributes: MicLinkActivityAttributes,
+        state: MicLinkActivityAttributes.ContentState,
+        staleDate: Date?
+    ) throws -> LiveActivityHandle {
+        LiveActivityHandle(id: "headless-noop", sessionID: attributes.sessionID, systemState: .ended)
+    }
+    func updateActivity(id: String, state: MicLinkActivityAttributes.ContentState, staleDate: Date?) async {}
+    func endActivity(id: String, finalState: MicLinkActivityAttributes.ContentState?, dismissalPolicy: LiveActivityDismissalPolicy) async {}
+    func observeActivityState(id: String, onStateChange: @escaping @MainActor (LiveActivitySystemState) -> Void) -> (@MainActor () -> Void)? { nil }
+}
+
 private final class NoOpCaptureDiagnosticsSource: CaptureDiagnosticsReadingSource, @unchecked Sendable {
     func readDiagnosticsAsync(_ completion: @escaping @Sendable (CaptureLiveDiagnosticsReading) -> Void) {}
     func setDiagnosticsCallbacksAsync(
@@ -119,7 +181,30 @@ final class iPadAppComposer {
     @ObservationIgnored let capture: any SenderCaptureDriving
     @ObservationIgnored let runner: SenderEffectRunner
     @ObservationIgnored let pairingStore: any PairingStore
-    @ObservationIgnored private let fanOut: CaptureFanOut?
+    @ObservationIgnored let backgroundStopCoordinator: BackgroundStopAssertionCoordinator?
+    @ObservationIgnored private let liveActivityCallbacks = LiveActivityCallbackBox()
+    @ObservationIgnored let liveActivityManager: LiveActivityManager
+    @ObservationIgnored let floatingWindowCoordinator: FloatingWindowOpenCoordinator
+    @ObservationIgnored private var floatingWindowAdapter: FloatingControlWindowAdapter?
+    @ObservationIgnored var floatingWindowController: (any FloatingWindowControlling)? {
+        get { floatingWindowCoordinator.controller }
+        set {
+            floatingWindowCoordinator.controller = newValue
+            syncLiveActivityFromCurrentSnapshot()
+        }
+    }
+    var pendingFloatingWindowOpen: Bool {
+        floatingWindowCoordinator.hasPendingRequest
+    }
+    /// True ONLY when the Floating Window option is on AND the device supports Picture-in-Picture
+    /// (or an explicit controller override reports supported); otherwise the Mute button takes full width.
+    var isFloatingWindowButtonAvailable: Bool {
+        if let adapter = floatingWindowAdapter, floatingWindowCoordinator.controller === adapter {
+            return floatingControlEnabled && adapter.isFloatingWindowSupported
+        }
+        return floatingWindowCoordinator.controller?.isFloatingWindowSupported ?? false
+    }
+    @ObservationIgnored let fanOut: CaptureFanOut?
     @ObservationIgnored private let clock: any MonotonicClock
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let muteStateStore: any MuteStatePersisting
@@ -232,6 +317,8 @@ final class iPadAppComposer {
             checkRecordPermissionStatus: nil,
             installSystemMonitors: true,
             startRefreshTimer: true,
+            backgroundExecutionAsserter: UIKitBackgroundExecutionAsserter(),
+            liveActivityDriver: ProductionLiveActivityDriver(),
             prebuiltDebugState: debugState
         )
         #else
@@ -289,6 +376,8 @@ final class iPadAppComposer {
         checkRecordPermissionStatus: (@Sendable () -> CapturePermission)? = nil,
         installSystemMonitors: Bool = false,
         startRefreshTimer: Bool = false,
+        backgroundExecutionAsserter: (any BackgroundExecutionAsserting)? = nil,
+        liveActivityDriver: (any LiveActivityDriving)? = nil,
         prebuiltDebugState: Any? = nil,
         runnerExecutor: (any RunnerSerialExecuting)? = nil,
         initialPeerForTesting: PeerRecord? = nil,
@@ -315,6 +404,10 @@ final class iPadAppComposer {
         self.settings = initialSettings
         self.lastConfirmedMuted = savedMuteState.muted
         self.persistedRequiresTwoTapUnmute = savedMuteState.requiresTwoTapUnmute
+        let backgroundStopCoordinator = backgroundExecutionAsserter.map {
+            BackgroundStopAssertionCoordinator(asserter: $0)
+        }
+        self.backgroundStopCoordinator = backgroundStopCoordinator
         self.runner = SenderEffectRunner(
             localID: localID,
             store: pairingStore,
@@ -329,16 +422,34 @@ final class iPadAppComposer {
             initialMachine: initialMachine,
             muteStateStore: muteStateStore,
             initialRequiresTwoTapUnmute: savedMuteState.requiresTwoTapUnmute,
+            backgroundStopCoordinator: backgroundStopCoordinator,
             runnerExecutor: runnerExecutor
         )
         self.lastRunnerSnapshot = SenderRunnerSnapshot(
             generation: 0, machine: initialMachine, nowMs: clock.nowMs(),
             recoveryReason: nil, haltReason: nil, storeErrorMessage: nil,
             networkQuality: .empty, txAudioPackets: 0, inputLevelDBFS: -120.0,
+            confirmedCaptureMuted: savedMuteState.muted,
             requiresTwoTapUnmute: savedMuteState.requiresTwoTapUnmute
         )
         self.isInForeground = isApplicationActive()
         self.model = iPadSenderModel(muted: savedMuteState.muted, settings: initialSettings)
+        self.floatingWindowCoordinator = FloatingWindowOpenCoordinator(
+            nowMs: { clock.nowMs() },
+            isAppActive: isApplicationActive
+        )
+        let callbacks = self.liveActivityCallbacks
+        self.liveActivityManager = LiveActivityManager(
+            driver: liveActivityDriver ?? HeadlessDisabledLiveActivityDriver(),
+            backgroundStopCoordinator: backgroundStopCoordinator,
+            levelDBFSProvider: { callbacks.levelDBFSProvider?() },
+            onRequestSetMuted: { expectedEpoch, desiredMuted, expectedMuteOrder in
+                callbacks.onSetMuted?(expectedEpoch, desiredMuted, expectedMuteOrder)
+            },
+            onRequestOpenFloatingWindow: { expectedEpoch in
+                callbacks.onOpenFloating?(expectedEpoch)
+            }
+        )
         finishComposerSetup(
             localID: localID, localName: localName, pairingStore: pairingStore,
             signaling: signaling, initialSettings: initialSettings,
@@ -381,20 +492,42 @@ final class iPadAppComposer {
         self.settings = initialSettings
         self.lastConfirmedMuted = savedMuteState.muted
         self.persistedRequiresTwoTapUnmute = savedMuteState.requiresTwoTapUnmute
+        let backgroundStopCoordinator = BackgroundStopAssertionCoordinator(
+            asserter: UIKitBackgroundExecutionAsserter()
+        )
+        self.backgroundStopCoordinator = backgroundStopCoordinator
         self.runner = SenderEffectRunner(
             localID: localID, store: pairingStore, capture: capture, signaling: signaling,
             rtcFactory: rtcFactory, clock: clock, diagnostics: diagnostics,
             initialMachine: initialMachine, muteStateStore: muteStateStore,
-            initialRequiresTwoTapUnmute: savedMuteState.requiresTwoTapUnmute
+            initialRequiresTwoTapUnmute: savedMuteState.requiresTwoTapUnmute,
+            backgroundStopCoordinator: backgroundStopCoordinator
         )
         self.lastRunnerSnapshot = SenderRunnerSnapshot(
             generation: 0, machine: initialMachine, nowMs: clock.nowMs(),
             recoveryReason: nil, haltReason: nil, storeErrorMessage: nil,
             networkQuality: .empty, txAudioPackets: 0, inputLevelDBFS: -120.0,
+            confirmedCaptureMuted: savedMuteState.muted,
             requiresTwoTapUnmute: savedMuteState.requiresTwoTapUnmute
         )
         self.isInForeground = UIApplication.shared.applicationState == .active
         self.model = iPadSenderModel(muted: savedMuteState.muted, settings: initialSettings)
+        self.floatingWindowCoordinator = FloatingWindowOpenCoordinator(
+            nowMs: { clock.nowMs() },
+            isAppActive: { UIApplication.shared.applicationState == .active }
+        )
+        let callbacks = self.liveActivityCallbacks
+        self.liveActivityManager = LiveActivityManager(
+            driver: ProductionLiveActivityDriver(),
+            backgroundStopCoordinator: backgroundStopCoordinator,
+            levelDBFSProvider: { callbacks.levelDBFSProvider?() },
+            onRequestSetMuted: { expectedEpoch, desiredMuted, expectedMuteOrder in
+                callbacks.onSetMuted?(expectedEpoch, desiredMuted, expectedMuteOrder)
+            },
+            onRequestOpenFloatingWindow: { expectedEpoch in
+                callbacks.onOpenFloating?(expectedEpoch)
+            }
+        )
         finishComposerSetup(
             localID: localID, localName: localName, pairingStore: pairingStore,
             signaling: signaling, initialSettings: initialSettings,
@@ -516,17 +649,73 @@ final class iPadAppComposer {
 
     private func finishLifecycleAndMonitors(installSystemMonitors: Bool, startRefreshTimer: Bool) {
 
+        fanOut?.onHealthStateChanged = { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.rebuildModel()
+                }
+            }
+        }
+
         let isActive = isApplicationActiveProvider()
         capture.setAppActive(isActive)
         runner.send(.foreground(isActive))
 
+        liveActivityCallbacks.onSetMuted = { [weak self] expectedEpoch, desiredMuted, expectedMuteOrder in
+            guard let self else { return }
+            if desiredMuted {
+                self.floatingControlDriver?.notifyExternalMute()
+            }
+            self.runner.setMuteIfCurrentSession(
+                expectedEpoch: expectedEpoch,
+                muted: desiredMuted,
+                expectedMuteOrder: desiredMuted ? nil : expectedMuteOrder,
+                requireActiveAudioPath: false,
+                origin: .sessionSurface
+            )
+        }
+        liveActivityCallbacks.onOpenFloating = { [weak self] expectedEpoch in
+            self?.requestOpenFloatingWindowFromLiveActivity(expectedEpoch: expectedEpoch)
+        }
+        liveActivityCallbacks.levelDBFSProvider = { [weak self] in
+            guard let self else { return nil }
+            #if DEBUG
+            if let modulated = self.debugModulatedLevelDBFS(rawLevelDBFS: self.capture.levelDBFS) {
+                return modulated
+            }
+            #endif
+            return self.capture.levelDBFS
+        }
+
+        liveActivityManager.handleForegroundChanged(isActive)
+
         if installSystemMonitors {
+            LiveActivityIntentBridge.shared.register(
+                onSetMuted: { [weak self] sessionID, desiredMuted, expectedMuteOrder in
+                    await MainActor.run {
+                        _ = self?.liveActivityManager.handleSetMutedIntent(
+                            sessionID: sessionID,
+                            desiredMuted: desiredMuted,
+                            expectedMuteOrder: expectedMuteOrder
+                        )
+                    }
+                },
+                onOpenFloatingWindow: { [weak self] sessionID in
+                    await MainActor.run {
+                        _ = self?.liveActivityManager.handleOpenFloatingWindowIntent(sessionID: sessionID)
+                    }
+                }
+            )
+            liveActivityManager.reconcileOnLaunch()
+
             lifecycleMonitor.start { [weak self] active in
                 guard let self else { return }
                 self.capture.setAppActive(active)
                 self.runner.send(.foreground(active))
+                self.liveActivityManager.handleForegroundChanged(active)
                 if active {
                     self.pairingController?.retryMetadataRefreshIfNeeded()
+                    self.drainPendingFloatingWindowOpenIfPossible()
                 }
             }
             let monitor = DeduplicatingPathMonitor(label: "do.claude.skymic.pathmonitor")
@@ -629,6 +818,10 @@ final class iPadAppComposer {
             detachFloatingControlCallbacks(retiring)
         }
         retiringFloatingControlDrivers.removeAll()
+        floatingWindowCoordinator.clear()
+        if installSystemMonitors {
+            LiveActivityIntentBridge.shared.clear()
+        }
         uiRefreshTimer?.cancel()
         uiRefreshTimer = nil
         pathMonitor?.stop()
@@ -638,10 +831,11 @@ final class iPadAppComposer {
         #if DEBUG
         debugState.stop()
         #endif
-        // Drain pending requests on runnerQueue and save final authoritative
-        // mute + two-tap requirement BEFORE stopping snapshot delivery.
+        // Drain pending requests on runnerQueue, save final authoritative
+        // mute + two-tap requirement, and stop capture BEFORE liveActivityManager's final assertion drain!
         runner.shutdown()
         snapshotCoalescer?.stop()
+        liveActivityManager.shutdown()
     }
 
     // MARK: - Live UI Projection (Model + Optional Floating Control)
@@ -958,6 +1152,23 @@ final class iPadAppComposer {
         floatingControlDriver?.closeFloatingWindow()
     }
 
+    func requestOpenFloatingWindowFromLiveActivity(expectedEpoch: UInt64) {
+        let st = lastRunnerSnapshot.machine.state
+        _ = floatingWindowCoordinator.requestOpen(
+            expectedEpoch: expectedEpoch,
+            currentEpoch: st.epoch,
+            wanted: st.wanted
+        )
+    }
+
+    func drainPendingFloatingWindowOpenIfPossible() {
+        let st = lastRunnerSnapshot.machine.state
+        _ = floatingWindowCoordinator.drainIfPossible(
+            currentEpoch: st.epoch,
+            wanted: st.wanted
+        )
+    }
+
     func changeVoiceProcessing(_ value: VoiceProcessing) {
         guard settings.voiceProcessing != value else { return }
         settings.voiceProcessing = value
@@ -1048,6 +1259,7 @@ final class iPadAppComposer {
     func handleDidEnterBackground() {
         isInForeground = false
         floatingControlDriver?.setAppInBackground(true)
+        liveActivityManager.handleDidEnterBackground()
     }
 
     func handleWillEnterForeground() {
@@ -1075,10 +1287,15 @@ final class iPadAppComposer {
             controller.update(Self.makeFloatingControlInput(from: model))
             controller.isEnabled = true
             self.floatingControlDriver = controller
+            let adapter = FloatingControlWindowAdapter(driver: controller)
+            self.floatingWindowAdapter = adapter
+            self.floatingWindowCoordinator.controller = adapter
         } else {
             // Keep audio session observers active independently of PiP option.
             teardownFloatingControl()
         }
+        syncLiveActivityFromCurrentSnapshot()
+        drainPendingFloatingWindowOpenIfPossible()
     }
 
     private func bindFloatingControlCallbacks(_ controller: FloatingControlHandle) {
@@ -1098,7 +1315,7 @@ final class iPadAppComposer {
             guard let self else { return }
             if required {
                 self.persistedRequiresTwoTapUnmute = true
-                if !self.isApplyingRunnerSnapshot {
+                if !self.isApplyingRunnerSnapshot || !self.lastRunnerSnapshot.requiresTwoTapUnmute {
                     self.runner.recordRequiresTwoTapUnmute()
                 }
             }
@@ -1115,6 +1332,11 @@ final class iPadAppComposer {
     }
 
     private func teardownFloatingControl(forceImmediate: Bool = false) {
+        if let adapter = floatingWindowAdapter, floatingWindowCoordinator.controller === adapter {
+            floatingWindowCoordinator.controller = nil
+        }
+        floatingWindowAdapter = nil
+        floatingWindowCoordinator.clear()
         guard let controller = floatingControlDriver else { return }
         if controller.requiresTwoTapUnmute {
             persistedRequiresTwoTapUnmute = true
@@ -1226,6 +1448,7 @@ final class iPadAppComposer {
         guard snapshot.generation >= lastAppliedSnapshotGeneration else { return }
         isApplyingRunnerSnapshot = true
         defer { isApplyingRunnerSnapshot = false }
+        let prevMuteOrder = lastRunnerSnapshot.muteOrder
         lastAppliedSnapshotGeneration = snapshot.generation
         lastRunnerSnapshot = snapshot
 
@@ -1270,18 +1493,29 @@ final class iPadAppComposer {
         // Push confirmed state to FloatingControl immediately; runnerQueue already persisted
         // accepted `(muted, requiresTwoTapUnmute)` changes before this snapshot went out.
         if let controller = floatingControlDriver {
+            // If a newly accepted mute (e.g. from Mac or app) advanced muteOrder, disarm any
+            // active two-tap unmute prompt before syncing confirmed state.
+            if confirmedMuted && snapshot.muteOrder > prevMuteOrder {
+                controller.notifyExternalMute()
+            }
             controller.update(Self.makeFloatingControlInput(from: newModel))
             if snapshot.requiresTwoTapUnmute && !controller.requiresTwoTapUnmute {
                 controller.restorePersistedTwoTapRequirement(true)
             }
             persistedRequiresTwoTapUnmute = controller.requiresTwoTapUnmute || snapshot.requiresTwoTapUnmute
         } else {
+            let clearedByAcceptedUnmute = lastConfirmedMuted && !confirmedMuted && !snapshot.isAudioInterrupted
             persistedRequiresTwoTapUnmute = snapshot.requiresTwoTapUnmute
+                || (persistedRequiresTwoTapUnmute && !clearedByAcceptedUnmute)
         }
 
         lastConfirmedMuted = confirmedMuted
 
         model = newModel
+        let st = snapshot.machine.state
+        floatingWindowCoordinator.reconcile(currentEpoch: st.epoch, wanted: st.wanted)
+        syncLiveActivity(snapshot: snapshot, baseModel: newModel)
+        drainPendingFloatingWindowOpenIfPossible()
         if isDiagnosticsPresented {
             refreshDiagnosticsText()
         }
@@ -1299,7 +1533,28 @@ final class iPadAppComposer {
         #endif
     }
 
-    private func rebuildModel() {
+    private func syncLiveActivityFromCurrentSnapshot() {
+        syncLiveActivity(snapshot: lastRunnerSnapshot, baseModel: model)
+    }
+
+    private func syncLiveActivity(snapshot: SenderRunnerSnapshot, baseModel: iPadSenderModel) {
+        let st = snapshot.machine.state
+        #if DEBUG
+        let activityModel = debugEffectiveLiveActivityModel(baseModel: baseModel, snapshot: snapshot)
+        #else
+        let activityModel = baseModel
+        #endif
+        liveActivityManager.applyConfirmedSnapshot(
+            epoch: st.epoch,
+            captureStarted: st.captureStarted,
+            model: activityModel,
+            confirmedCaptureMuted: snapshot.confirmedCaptureMuted,
+            muteOrder: snapshot.muteOrder,
+            showFloatingWindowButton: isFloatingWindowButtonAvailable
+        )
+    }
+
+    func rebuildModel() {
         let newModel = makeBaseModel(from: lastRunnerSnapshot)
         model = newModel
         if let controller = floatingControlDriver {
@@ -1330,9 +1585,12 @@ final class iPadAppComposer {
             settings: settings,
             nowMs: max(snap.nowMs, clock.nowMs()),
             muteOrder: snap.muteOrder,
+            isAudioInterrupted: snap.isAudioInterrupted,
+            confirmedCaptureMuted: snap.confirmedCaptureMuted,
             recoveryReason: snap.recoveryReason,
             haltReason: snap.haltReason,
             storeErrorMessage: snap.storeErrorMessage,
+            routeRestartNotice: fanOut?.restartNoticeText,
             credentialMetadataUnavailable: pairingController?.needsMetadataRecovery ?? false
         )
     }

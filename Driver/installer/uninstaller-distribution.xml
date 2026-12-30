@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Uninstall SkyMic {{VERSION}}</title>
+    <welcome file="uninstaller-welcome.html"/>
+    <conclusion file="uninstaller-conclusion.html"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <options customize="never" require-scripts="false" hostArchitectures="{{HOST_ARCHS_CSV}}"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="{{MIN_MACOS}}"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="do.claude.skymic.uninstaller"/>
+    </choices-outline>
+    <choice id="do.claude.skymic.uninstaller" visible="true" enabled="false" selected="true" title="Remove SkyMic App and Driver">
+        <pkg-ref id="do.claude.skymic.uninstaller.pkg"/>
+    </choice>
+    <pkg-ref id="do.claude.skymic.uninstaller.pkg" version="{{VERSION}}" onConclusion="None">skymic-uninstaller-component.pkg</pkg-ref>
+</installer-gui-script>

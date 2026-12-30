@@ -43,6 +43,7 @@ uint64_t mic_rt_continuous_now_ns(void) {
 
 struct MicRTState {
     AudioUnit audioUnit;
+    MicRTRenderProc renderProc;
     int16_t *pcmBuffer;
     uint32_t bufferCapacityFrames;
     double sampleRate;
@@ -193,6 +194,7 @@ MicRTState *mic_rt_state_create(uint32_t bufferCapacityFrames, MicRTSinkTrampoli
     state->bufferCapacityFrames = bufferCapacityFrames;
     state->sampleRate = 48000.0;
     state->channels = 1;
+    state->renderProc = AudioUnitRender;
     state->sinkTrampoline = trampoline;
 
     atomic_init(&state->sinkSlots[0].context, NULL);
@@ -866,6 +868,10 @@ void mic_rt_process_samples(
     }
 }
 
+void mic_rt_set_render_proc_for_testing(MicRTState *state, MicRTRenderProc proc) {
+    state->renderProc = proc != NULL ? proc : AudioUnitRender;
+}
+
 OSStatus mic_rt_input_callback(
     void *inRefCon,
     AudioUnitRenderActionFlags *ioActionFlags,
@@ -917,7 +923,9 @@ OSStatus mic_rt_input_callback(
     bufferList.mBuffers[0].mDataByteSize = byteSize;
     bufferList.mBuffers[0].mData = state->pcmBuffer;
 
-    OSStatus status = AudioUnitRender(
+    uint64_t acquisitionHostTime = mach_absolute_time();
+
+    OSStatus status = state->renderProc(
         state->audioUnit,
         ioActionFlags,
         inTimeStamp,
@@ -931,9 +939,9 @@ OSStatus mic_rt_input_callback(
         return status;
     }
 
-    uint64_t hostTime = (inTimeStamp != NULL && (inTimeStamp->mFlags & kAudioTimeStampHostTimeValid) != 0)
+    uint64_t hostTime = (inTimeStamp != NULL && (inTimeStamp->mFlags & kAudioTimeStampHostTimeValid) != 0 && inTimeStamp->mHostTime != 0)
         ? inTimeStamp->mHostTime
-        : 0;
+        : acquisitionHostTime;
 
     mic_rt_process_samples(state, state->pcmBuffer, inNumberFrames, hostTime, nowNs);
     return noErr;

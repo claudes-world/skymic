@@ -74,7 +74,7 @@ def vectors():
                   KRI=KRI, body=body, tagInput=tagInput, offerTag=offerTag)
     fields.update(PairInit=frame(1, b'\x01'+I), PairResp=frame(2, R),
                   PairConfirmI=frame(3, tagI), PairConfirmR=frame(4, tagR+tagKR),
-                  PairDone=frame(5, tagKI), Hello=frame(16, b'\x01'+idI+cn),
+                  PairDone=frame(5, tagKI), Hello=frame(16, b'\x02'+idI+cn),
                   Challenge=frame(17, idR+sn), Offer=frame(18, body+offerTag))
     return {k: v.hex() for k, v in fields.items()}
 

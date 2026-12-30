@@ -5,16 +5,18 @@ import SwiftUI
 /// Menu bar status icon rendered in `MenuBarExtra` for each receiver state.
 public struct MenuBarIconView: View {
     public let state: MenuBarIconState
+    public let accessibilityLabelOverride: String?
 
-    public init(state: MenuBarIconState) {
+    public init(state: MenuBarIconState, accessibilityLabelOverride: String? = nil) {
         self.state = state
+        self.accessibilityLabelOverride = accessibilityLabelOverride
     }
 
     public var body: some View {
         Image(systemName: state.symbolName)
             .font(.system(size: 14, weight: .medium))
             .symbolRenderingMode(.monochrome)
-            .accessibilityLabel(state.accessibilityLabel)
+            .accessibilityLabel(accessibilityLabelOverride ?? state.accessibilityLabel)
     }
 }
 
@@ -142,7 +144,7 @@ public struct MenuBarIconCatalogView: View {
             }
         }
         .padding(16)
-        .frame(width: 620)
+        .frame(width: 720)
         .background(.windowBackground)
     }
 
@@ -164,6 +166,7 @@ public struct MenuBarIconCatalogView: View {
                                 .font(.system(size: 9))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)

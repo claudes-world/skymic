@@ -292,8 +292,8 @@ struct MutatingSenderMachine: InspectableSender {
                 st.capture = .needsUserStart
                 stateOverride = st
                 for i in effects.indices {
-                    if case let .link(lEp, id, .send(.state(seq, ack, _, muted))) = effects[i] {
-                        effects[i] = .link(epoch: lEp, id: id, .send(.state(seq: seq, ack: ack, capture: "needsUserStart", muted: muted)))
+                    if case let .link(lEp, id, .send(.state(seq, ack, _, muted, muteRev))) = effects[i] {
+                        effects[i] = .link(epoch: lEp, id: id, .send(.state(seq: seq, ack: ack, capture: "needsUserStart", muted: muted, muteRev: muteRev)))
                     }
                 }
                 return effects
@@ -592,6 +592,18 @@ struct MutatingReceiverMachine: InspectableReceiver {
         inner.activeStallCause
     }
 
+    var pendingMuteRequest: ReceiverPendingMuteRequest? {
+        inner.pendingMuteRequest
+    }
+
+    var lastMuteError: ReceiverMuteError? {
+        inner.lastMuteError
+    }
+
+    var canRequestMute: Bool {
+        inner.canRequestMute
+    }
+
     mutating func step(_ event: Event, nowMs: UInt64, newID: () -> UUID) -> [Effect] {
         let beforeState = state
         let beforeRoute = routedLinkID
@@ -616,7 +628,7 @@ struct MutatingReceiverMachine: InspectableReceiver {
             var effects = inner.step(event, nowMs: nowMs, newID: newID)
             stateOverride = nil
             routedOverride = nil
-            if case let .link(ep, id, .control(.state(_, _, capture, _))) = event,
+            if case let .link(ep, id, .control(.state(_, _, capture, _, _))) = event,
                ep == beforeState.epoch,
                LedgerCaptureTable.isWireRunning(capture),
                beforeState.active?.id == id,
@@ -880,10 +892,10 @@ struct MutatingReceiverMachine: InspectableReceiver {
             // Planted capture misclassification: treat known pause `"recovering"` as terminal (closes link).
             stateOverride = nil
             routedOverride = nil
-            if case let .link(ep, id, .control(.state(seq, ack, capture, muted))) = event,
+            if case let .link(ep, id, .control(.state(seq, ack, capture, muted, muteRev))) = event,
                capture == "recovering"
             {
-                return inner.step(.link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: "hardwareFailure", muted: muted))), nowMs: nowMs, newID: newID)
+                return inner.step(.link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: "hardwareFailure", muted: muted, muteRev: muteRev))), nowMs: nowMs, newID: newID)
             }
             return inner.step(event, nowMs: nowMs, newID: newID)
 
@@ -891,10 +903,10 @@ struct MutatingReceiverMachine: InspectableReceiver {
             // Planted capture misclassification: treat terminal `"needsUserStart"` as known pause (keeps link alive).
             stateOverride = nil
             routedOverride = nil
-            if case let .link(ep, id, .control(.state(seq, ack, capture, muted))) = event,
+            if case let .link(ep, id, .control(.state(seq, ack, capture, muted, muteRev))) = event,
                capture == "needsUserStart"
             {
-                let effects = inner.step(.link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: "starting", muted: muted))), nowMs: nowMs, newID: newID)
+                let effects = inner.step(.link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: "starting", muted: muted, muteRev: muteRev))), nowMs: nowMs, newID: newID)
                 var st = inner.state
                 if st.active?.id == id { st.active?.capture = "needsUserStart" }
                 if st.staged?.id == id { st.staged?.capture = "needsUserStart" }
@@ -907,10 +919,10 @@ struct MutatingReceiverMachine: InspectableReceiver {
             // Planted capture misclassification: treat known pause `"interrupted"` as `"running"` (does not silence/pause).
             stateOverride = nil
             routedOverride = nil
-            if case let .link(ep, id, .control(.state(seq, ack, capture, muted))) = event,
+            if case let .link(ep, id, .control(.state(seq, ack, capture, muted, muteRev))) = event,
                capture == "interrupted"
             {
-                let effects = inner.step(.link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: "running", muted: muted))), nowMs: nowMs, newID: newID)
+                let effects = inner.step(.link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: "running", muted: muted, muteRev: muteRev))), nowMs: nowMs, newID: newID)
                 var st = inner.state
                 if st.active?.id == id { st.active?.capture = "interrupted" }
                 if st.staged?.id == id { st.staged?.capture = "interrupted" }
@@ -1407,8 +1419,8 @@ final class MachineMutationTests: XCTestCase {
                     stateOverride = st
                     let trueWire = LedgerCaptureTable.wireName(for: cap)
                     for i in effects.indices {
-                        if case let .link(lEp, id, .send(.state(seq, ack, _, muted))) = effects[i] {
-                            effects[i] = .link(epoch: lEp, id: id, .send(.state(seq: seq, ack: ack, capture: trueWire, muted: muted)))
+                        if case let .link(lEp, id, .send(.state(seq, ack, _, muted, muteRev))) = effects[i] {
+                            effects[i] = .link(epoch: lEp, id: id, .send(.state(seq: seq, ack: ack, capture: trueWire, muted: muted, muteRev: muteRev)))
                         }
                     }
                     return effects
@@ -1434,9 +1446,12 @@ final class MachineMutationTests: XCTestCase {
             var routedLinkID: UUID? { inner.routedLinkID }
             var controlDelayedLinks: Set<UUID> { inner.controlDelayedLinks }
             var activeStallCause: ReceiverStallCause? { inner.activeStallCause }
+            var pendingMuteRequest: ReceiverPendingMuteRequest? { inner.pendingMuteRequest }
+            var lastMuteError: ReceiverMuteError? { inner.lastMuteError }
+            var canRequestMute: Bool { inner.canRequestMute }
 
             mutating func step(_ event: Event, nowMs: UInt64, newID: () -> UUID) -> [Effect] {
-                if case let .link(ep, id, .control(.state(seq, ack, cap, muted))) = event,
+                if case let .link(ep, id, .control(.state(seq, ack, cap, muted, muteRev))) = event,
                    ep == inner.state.epoch,
                    !inner.state.asleep,
                    cap == targetWireName
@@ -1447,7 +1462,7 @@ final class MachineMutationTests: XCTestCase {
                     case .knownPause: substituteWire = "starting"
                     case .terminal: substituteWire = "hardwareFailure"
                     }
-                    let effects = inner.step(.link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: substituteWire, muted: muted))), nowMs: nowMs, newID: newID)
+                    let effects = inner.step(.link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: substituteWire, muted: muted, muteRev: muteRev))), nowMs: nowMs, newID: newID)
                     var st = inner.state
                     if st.active?.id == id { st.active?.capture = cap }
                     if st.staged?.id == id { st.staged?.capture = cap }
@@ -1545,17 +1560,17 @@ final class MachineMutationTests: XCTestCase {
             var seq: UInt64 = 1
             if LedgerCaptureTable.classify(targetState) == .running {
                 let hSeq = receiver.state.staged?.sent ?? 0
-                if let v = send(.link(epoch: ep, id: linkID, .control(.state(seq: seq, ack: hSeq, capture: "noInputAvailable", muted: false)))) { return v }
+                if let v = send(.link(epoch: ep, id: linkID, .control(.state(seq: seq, ack: hSeq, capture: "noInputAvailable", muted: false, muteRev: 0)))) { return v }
                 seq += 1
             } else {
                 let hSeq = receiver.state.staged?.sent ?? 0
-                if let v = send(.link(epoch: ep, id: linkID, .control(.state(seq: seq, ack: hSeq, capture: "running", muted: false)))) { return v }
+                if let v = send(.link(epoch: ep, id: linkID, .control(.state(seq: seq, ack: hSeq, capture: "running", muted: false, muteRev: 0)))) { return v }
                 seq += 1
                 if let v = send(.link(epoch: ep, id: linkID, .packets(1))) { return v }
             }
 
             let hSeqNow = receiver.state.active?.sent ?? receiver.state.staged?.sent ?? 0
-            if let v = send(.link(epoch: ep, id: linkID, .control(.state(seq: seq, ack: hSeqNow, capture: targetWire, muted: false)))) { return v }
+            if let v = send(.link(epoch: ep, id: linkID, .control(.state(seq: seq, ack: hSeqNow, capture: targetWire, muted: false, muteRev: 0)))) { return v }
             return nil
         }
 

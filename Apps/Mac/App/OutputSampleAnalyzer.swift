@@ -76,6 +76,7 @@ public final class OutputSampleAnalyzer: @unchecked Sendable {
     private let longestCallbackGapNsAtomic = AnalyzerAtomicInt64(0)
     private let firstNonSilentMsAtomic = AnalyzerAtomicInt64(-1)
     private let lastNonSilentMsAtomic = AnalyzerAtomicInt64(-1)
+    private let nonSilentRunStartMsAtomic = AnalyzerAtomicInt64(-1)
     private let lastNonSilentNsAtomic = AnalyzerAtomicInt64(0)
     private let longestNonSilentGapNsAtomic = AnalyzerAtomicInt64(0)
     private let gapsOver100MsAtomic = AnalyzerAtomicInt64(0)
@@ -108,6 +109,23 @@ public final class OutputSampleAnalyzer: @unchecked Sendable {
         Float(bitPattern: UInt32(bitPattern: levelDBFSBits.load()))
     }
 
+    /// Lock-free monotonic timestamp (`ms`) when the current uninterrupted run of non-silent
+    /// output (`> -56 dBFS`) started, or `nil` when silent.
+    public var nonSilentAudioRunStartMs: UInt64? {
+        let raw = nonSilentRunStartMsAtomic.load()
+        guard raw >= 0 else { return nil }
+        return UInt64(bitPattern: raw)
+    }
+
+    /// Off-audio-thread reset to silence when the playout pull is detached.
+    public func resetLevelToSilence() {
+        let silenceBits = Int32(bitPattern: Float(-120.0).bitPattern)
+        levelDBFSBits.store(silenceBits)
+        leftLevelDBFSBits.store(silenceBits)
+        rightLevelDBFSBits.store(silenceBits)
+        nonSilentRunStartMsAtomic.store(-1)
+    }
+
     public func setOnDevice(_ active: Bool, sampleRate: Double? = nil) {
         if let sampleRate, sampleRate > 0 {
             sampleRateAtomic.store(Int64(sampleRate.rounded()))
@@ -115,6 +133,7 @@ public final class OutputSampleAnalyzer: @unchecked Sendable {
         onDeviceFlag.store(active ? 1 : 0)
         if !active {
             lastCallbackNsAtomic.store(0)
+            nonSilentRunStartMsAtomic.store(-1)
             levelDBFSBits.store(Int32(bitPattern: Float(-120.0).bitPattern))
             leftLevelDBFSBits.store(Int32(bitPattern: Float(-120.0).bitPattern))
             rightLevelDBFSBits.store(Int32(bitPattern: Float(-120.0).bitPattern))
@@ -133,6 +152,7 @@ public final class OutputSampleAnalyzer: @unchecked Sendable {
         longestCallbackGapNsAtomic.store(0)
         firstNonSilentMsAtomic.store(-1)
         lastNonSilentMsAtomic.store(-1)
+        nonSilentRunStartMsAtomic.store(-1)
         lastNonSilentNsAtomic.store(0)
         longestNonSilentGapNsAtomic.store(0)
         gapsOver100MsAtomic.store(0)
@@ -242,6 +262,18 @@ public final class OutputSampleAnalyzer: @unchecked Sendable {
         leftLevelDBFSBits.store(Int32(bitPattern: dbfsL.bitPattern))
         rightLevelDBFSBits.store(Int32(bitPattern: dbfsR.bitPattern))
         levelDBFSBits.store(Int32(bitPattern: dbfsStereo.bitPattern))
+
+        if dbfsStereo > -56.0 {
+            let nowMs = Int64(bitPattern: clock.nowMs())
+            if nonSilentRunStartMsAtomic.load() < 0 {
+                nonSilentRunStartMsAtomic.store(nowMs)
+            }
+        } else {
+            let prevNonSilentNs = UInt64(bitPattern: lastNonSilentNsAtomic.load())
+            if prevNonSilentNs == 0 || (nowNs > prevNonSilentNs && (nowNs - prevNonSilentNs) > 80_000_000) {
+                nonSilentRunStartMsAtomic.store(-1)
+            }
+        }
 
         if peak >= Self.nonSilentPeakThreshold {
             let nowMs = Int64(bitPattern: clock.nowMs())
@@ -377,11 +409,25 @@ public final class AnalyzedLoopbackOutput: LoopbackOutput, @unchecked Sendable {
     private var streamEventBox: StreamEventHandlerBox?
 
     #if DEBUG
-    private let routeGenerationAtomic = AnalyzerAtomicInt64(0)
+    private let nextRouteGenerationAtomic = AnalyzerAtomicInt64(0)
+    private let activeRouteGenerationAtomic = AnalyzerAtomicInt64(0)
 
-    /// Most recently installed non-nil pull generation (0 when detached).
+    /// Most recently activated non-nil route generation (0 when detached/unrouted).
     public var currentRouteGeneration: UInt64 {
-        UInt64(bitPattern: routeGenerationAtomic.load())
+        UInt64(bitPattern: activeRouteGenerationAtomic.load())
+    }
+
+    @discardableResult
+    public func advanceRouteGeneration() -> UInt64 {
+        let gen = UInt64(bitPattern: nextRouteGenerationAtomic.addAndFetch(1))
+        activeRouteGenerationAtomic.store(Int64(bitPattern: gen))
+        analyzer.notifyRoutePullReplaced(generation: gen)
+        return gen
+    }
+
+    public func clearRouteGeneration() {
+        activeRouteGenerationAtomic.store(0)
+        analyzer.notifyRoutePullReplaced(generation: 0)
     }
     #endif
 
@@ -427,19 +473,22 @@ public final class AnalyzedLoopbackOutput: LoopbackOutput, @unchecked Sendable {
 
     public func replacePull(_ pull: PlayoutPull?) {
         guard let pull else {
-            #if DEBUG
-            routeGenerationAtomic.store(0)
-            analyzer.notifyRoutePullReplaced(generation: 0)
-            #endif
+            // Detach pull FIRST (`BlackHoleOutput.replacePull(nil)` guarantees reader
+            // quiescence on return), then reset generation and silence atomics so no in-flight
+            // callback can overwrite the reset.
             inner.replacePull(nil)
+            #if DEBUG
+            clearRouteGeneration()
+            #endif
+            analyzer.resetLevelToSilence()
             return
         }
         let analyzer = self.analyzer
         #if DEBUG
-        let gen = UInt64(bitPattern: routeGenerationAtomic.addAndFetch(1))
-        analyzer.notifyRoutePullReplaced(generation: gen)
+        let activeGen = self.activeRouteGenerationAtomic
         let wrapped: PlayoutPull = { samples, frames, format in
             pull(samples, frames, format)
+            let gen = UInt64(bitPattern: activeGen.load())
             analyzer.recordOnAudioThread(samples: samples, frames: frames, format: format, routeGeneration: gen)
         }
         #else

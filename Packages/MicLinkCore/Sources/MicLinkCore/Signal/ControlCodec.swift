@@ -22,6 +22,7 @@ public enum ControlCodecError: Error, Equatable, Sendable {
     case missingOrExtraFields
     case invalidFieldType(String)
     case invalidSequenceNumber
+    case invalidRequestID
     case invalidCaptureState(String)
     case invalidByeReason(String)
     case testMessagesDisabled
@@ -96,6 +97,8 @@ public enum ByeReason {
 // MARK: - Control Codec (Strict Hand-Written JSON, No Synthesized Enum Encoding)
 
 public struct ControlCodec: Sendable {
+    public static let protocolVersion: UInt64 = 2
+
     public let allowTestMessages: Bool
 
     public init(allowTestMessages: Bool = false) {
@@ -105,7 +108,7 @@ public struct ControlCodec: Sendable {
     public func encode(_ message: Control, direction: ControlDirection) throws -> Data {
         let json: String
         switch message {
-        case let .state(seq, ack, capture, muted):
+        case let .state(seq, ack, capture, muted, muteRev):
             guard direction == .initiatorToResponder else {
                 throw ControlCodecError.wrongDirection
             }
@@ -115,7 +118,7 @@ public struct ControlCodec: Sendable {
             guard CaptureStateWireName.allNames.contains(capture) else {
                 throw ControlCodecError.invalidCaptureState(capture)
             }
-            json = #"{"v":1,"t":"state","seq":\#(seq),"ack":\#(ack),"capture":"\#(capture)","muted":\#(muted ? "true" : "false")}"#
+            json = #"{"v":2,"t":"state","seq":\#(seq),"ack":\#(ack),"capture":"\#(capture)","muted":\#(muted ? "true" : "false"),"muteRev":\#(muteRev)}"#
 
         case let .health(seq, ack, rx, selected, output):
             guard direction == .responderToInitiator else {
@@ -124,7 +127,19 @@ public struct ControlCodec: Sendable {
             guard seq >= 1 else {
                 throw ControlCodecError.invalidSequenceNumber
             }
-            json = #"{"v":1,"t":"health","seq":\#(seq),"ack":\#(ack),"rx":\#(rx),"selected":\#(selected ? "true" : "false"),"output":\#(output ? "true" : "false")}"#
+            json = #"{"v":2,"t":"health","seq":\#(seq),"ack":\#(ack),"rx":\#(rx),"selected":\#(selected ? "true" : "false"),"output":\#(output ? "true" : "false")}"#
+
+        case let .muteRequest(seq, id, muted, muteRev):
+            guard direction == .responderToInitiator else {
+                throw ControlCodecError.wrongDirection
+            }
+            guard seq >= 1 else {
+                throw ControlCodecError.invalidSequenceNumber
+            }
+            guard id >= 1 else {
+                throw ControlCodecError.invalidRequestID
+            }
+            json = #"{"v":2,"t":"mute","seq":\#(seq),"id":\#(id),"muted":\#(muted ? "true" : "false"),"muteRev":\#(muteRev)}"#
 
         case let .bye(seq, reason):
             guard seq >= 1 else {
@@ -133,7 +148,7 @@ public struct ControlCodec: Sendable {
             guard ByeReason.isValid(reason, direction: direction) else {
                 throw ControlCodecError.invalidByeReason(reason)
             }
-            json = #"{"v":1,"t":"bye","seq":\#(seq),"reason":"\#(reason)"}"#
+            json = #"{"v":2,"t":"bye","seq":\#(seq),"reason":"\#(reason)"}"#
 
         case let .ping(seq, ns):
             guard allowTestMessages else {
@@ -145,7 +160,7 @@ public struct ControlCodec: Sendable {
             guard seq >= 1 else {
                 throw ControlCodecError.invalidSequenceNumber
             }
-            json = #"{"v":1,"t":"ping","seq":\#(seq),"ns":\#(ns)}"#
+            json = #"{"v":2,"t":"ping","seq":\#(seq),"ns":\#(ns)}"#
 
         case let .pong(seq, ns):
             guard allowTestMessages else {
@@ -157,7 +172,7 @@ public struct ControlCodec: Sendable {
             guard seq >= 1 else {
                 throw ControlCodecError.invalidSequenceNumber
             }
-            json = #"{"v":1,"t":"pong","seq":\#(seq),"ns":\#(ns)}"#
+            json = #"{"v":2,"t":"pong","seq":\#(seq),"ns":\#(ns)}"#
         }
 
         let data = Data(json.utf8)
@@ -196,7 +211,7 @@ public struct ControlCodec: Sendable {
         guard case let .uint64(version) = versionVal else {
             throw ControlCodecError.invalidFieldType("v")
         }
-        guard version == 1 else {
+        guard version == Self.protocolVersion else {
             throw ControlCodecError.unsupportedVersion(version)
         }
 
@@ -212,7 +227,7 @@ public struct ControlCodec: Sendable {
             guard direction == .initiatorToResponder else {
                 throw ControlCodecError.wrongDirection
             }
-            guard fields.count == 6 else {
+            guard fields.count == 7 else {
                 throw ControlCodecError.missingOrExtraFields
             }
             let seq = try requireUInt64(fields, key: "seq")
@@ -223,7 +238,8 @@ public struct ControlCodec: Sendable {
                 throw ControlCodecError.invalidCaptureState(capture)
             }
             let muted = try requireBool(fields, key: "muted")
-            return .state(seq: seq, ack: ack, capture: capture, muted: muted)
+            let muteRev = try requireUInt64(fields, key: "muteRev")
+            return .state(seq: seq, ack: ack, capture: capture, muted: muted, muteRev: muteRev)
 
         case "health":
             guard direction == .responderToInitiator else {
@@ -239,6 +255,21 @@ public struct ControlCodec: Sendable {
             let selected = try requireBool(fields, key: "selected")
             let output = try requireBool(fields, key: "output")
             return .health(seq: seq, ack: ack, rx: rx, selected: selected, output: output)
+
+        case "mute":
+            guard direction == .responderToInitiator else {
+                throw ControlCodecError.wrongDirection
+            }
+            guard fields.count == 6 else {
+                throw ControlCodecError.missingOrExtraFields
+            }
+            let seq = try requireUInt64(fields, key: "seq")
+            guard seq >= 1 else { throw ControlCodecError.invalidSequenceNumber }
+            let id = try requireUInt64(fields, key: "id")
+            guard id >= 1 else { throw ControlCodecError.invalidRequestID }
+            let muted = try requireBool(fields, key: "muted")
+            let muteRev = try requireUInt64(fields, key: "muteRev")
+            return .muteRequest(seq: seq, id: id, muted: muted, muteRev: muteRev)
 
         case "bye":
             guard fields.count == 4 else {
@@ -361,12 +392,22 @@ public struct ControlChannelState: Sendable {
         return seq
     }
 
-    public mutating func encodeOutgoingState(capture: String, muted: Bool) throws -> (Control, Data) {
+    public mutating func encodeOutgoingState(
+        capture: String,
+        muted: Bool,
+        muteRev: UInt64 = 0
+    ) throws -> (Control, Data) {
         guard localDirection == .initiatorToResponder else {
             throw ControlCodecError.wrongDirection
         }
         let seq = try candidateOutgoingSeq()
-        let msg = Control.state(seq: seq, ack: lastReceivedStatusSeq, capture: capture, muted: muted)
+        let msg = Control.state(
+            seq: seq,
+            ack: lastReceivedStatusSeq,
+            capture: capture,
+            muted: muted,
+            muteRev: muteRev
+        )
         let data = try codec.encode(msg, direction: localDirection)
         lastSentSeq = seq
         lastSentStatusSeq = seq
@@ -382,6 +423,21 @@ public struct ControlChannelState: Sendable {
         let data = try codec.encode(msg, direction: localDirection)
         lastSentSeq = seq
         lastSentStatusSeq = seq
+        return (msg, data)
+    }
+
+    public mutating func encodeOutgoingMuteRequest(
+        id: UInt64,
+        muted: Bool,
+        muteRev: UInt64 = 0
+    ) throws -> (Control, Data) {
+        guard localDirection == .responderToInitiator else {
+            throw ControlCodecError.wrongDirection
+        }
+        let seq = try candidateOutgoingSeq()
+        let msg = Control.muteRequest(seq: seq, id: id, muted: muted, muteRev: muteRev)
+        let data = try codec.encode(msg, direction: localDirection)
+        lastSentSeq = seq
         return (msg, data)
     }
 
@@ -422,7 +478,7 @@ public struct ControlChannelState: Sendable {
         let isStatus: Bool
 
         switch msg {
-        case let .state(s, a, _, _):
+        case let .state(s, a, _, _, _):
             seq = s
             ack = a
             isStatus = true
@@ -430,6 +486,10 @@ public struct ControlChannelState: Sendable {
             seq = s
             ack = a
             isStatus = true
+        case let .muteRequest(s, _, _, _):
+            seq = s
+            ack = nil
+            isStatus = false
         case let .bye(s, _):
             seq = s
             ack = nil

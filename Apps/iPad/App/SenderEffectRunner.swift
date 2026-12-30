@@ -20,6 +20,8 @@ public enum SenderMuteOrigin: Equatable, Sendable {
     case floatingWindowPlay(twoTapConfirmed: Bool, knownCaptureInterruptionGeneration: UInt64)
     /// Session-scoped surface such as Dynamic Island / Live Activity (`setMuteIfCurrentSession`).
     case sessionSurface
+    /// Authenticated remote mute/unmute request from the paired Mac over the `ctl` channel.
+    case remoteMac(linkID: UUID)
 }
 
 #if DEBUG
@@ -82,6 +84,7 @@ public struct SenderRunnerSnapshot: Sendable {
     public let networkQuality: NetworkQualityMetrics
     public let txAudioPackets: UInt64
     public let inputLevelDBFS: Float
+    public let confirmedCaptureMuted: Bool
     public let requiresTwoTapUnmute: Bool
     public let isAudioInterrupted: Bool
     public let captureInterruptionGeneration: UInt64
@@ -97,6 +100,7 @@ public struct SenderRunnerSnapshot: Sendable {
         networkQuality: NetworkQualityMetrics,
         txAudioPackets: UInt64,
         inputLevelDBFS: Float,
+        confirmedCaptureMuted: Bool = false,
         requiresTwoTapUnmute: Bool = false,
         isAudioInterrupted: Bool = false,
         captureInterruptionGeneration: UInt64 = 0,
@@ -111,6 +115,7 @@ public struct SenderRunnerSnapshot: Sendable {
         self.networkQuality = networkQuality
         self.txAudioPackets = txAudioPackets
         self.inputLevelDBFS = inputLevelDBFS
+        self.confirmedCaptureMuted = confirmedCaptureMuted
         self.requiresTwoTapUnmute = requiresTwoTapUnmute
         self.isAudioInterrupted = isAudioInterrupted
         self.captureInterruptionGeneration = captureInterruptionGeneration
@@ -169,6 +174,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
     private let requestRecordPermission: @Sendable () async -> Bool
     private let checkRecordPermissionStatus: @Sendable () -> CapturePermission
     private let muteStateStore: (any MuteStatePersisting)?
+    private let backgroundStopCoordinator: BackgroundStopAssertionCoordinator?
     public let diagnostics: SenderDiagnosticsLog
 
     // All mutable state below is accessed strictly on `runnerExecutor` (`runnerQueue`).
@@ -197,7 +203,11 @@ public final class SenderEffectRunner: @unchecked Sendable {
     private var externalInterruptionEpoch: UInt64?
     private var latestCaptureInterruptionGen: UInt64 = 0
     private var captureInterruptionGeneration: UInt64 = 0
-    private var muteOrder: UInt64 = 0
+    /// Single authoritative mute counter shared by the runner (`muteOrder`) and wire protocol (`muteRev` / `machine.state.muteRevision`).
+    /// Advances exactly once per accepted mute/unmute transition and never advances on rejection.
+    private var muteOrder: UInt64 {
+        machine.state.muteRevision
+    }
 
     #if DEBUG
     struct DebugControlEchoState {
@@ -299,7 +309,8 @@ public final class SenderEffectRunner: @unchecked Sendable {
         diagnostics: SenderDiagnosticsLog = SenderDiagnosticsLog(),
         initialMachine: SenderMachine = SenderMachine(),
         muteStateStore: (any MuteStatePersisting)? = nil,
-        initialRequiresTwoTapUnmute: Bool = false
+        initialRequiresTwoTapUnmute: Bool = false,
+        backgroundStopCoordinator: BackgroundStopAssertionCoordinator? = nil
     ) {
         self.localID = localID
         self.store = store
@@ -312,6 +323,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
         self.requestRecordPermission = requestRecordPermission
         self.checkRecordPermissionStatus = checkRecordPermissionStatus
         self.muteStateStore = muteStateStore
+        self.backgroundStopCoordinator = backgroundStopCoordinator
         self.diagnostics = diagnostics
         self.machine = initialMachine
         self.requiresTwoTapUnmute = initialRequiresTwoTapUnmute
@@ -341,6 +353,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
         initialMachine: SenderMachine = SenderMachine(),
         muteStateStore: (any MuteStatePersisting)? = nil,
         initialRequiresTwoTapUnmute: Bool = false,
+        backgroundStopCoordinator: BackgroundStopAssertionCoordinator? = nil,
         runnerExecutor: (any RunnerSerialExecuting)?
     ) {
         self.init(
@@ -357,7 +370,8 @@ public final class SenderEffectRunner: @unchecked Sendable {
             diagnostics: diagnostics,
             initialMachine: initialMachine,
             muteStateStore: muteStateStore,
-            initialRequiresTwoTapUnmute: initialRequiresTwoTapUnmute
+            initialRequiresTwoTapUnmute: initialRequiresTwoTapUnmute,
+            backgroundStopCoordinator: backgroundStopCoordinator
         )
         if let runnerExecutor {
             self.runnerExecutor = runnerExecutor
@@ -667,11 +681,12 @@ public final class SenderEffectRunner: @unchecked Sendable {
             self.permissionTask?.cancel()
             self.permissionTask = nil
             self.alarmScheduler.cancelAll()
-            if self.activeCaptureEpoch != nil {
+            if let remainingEpoch = self.activeCaptureEpoch {
                 self.activeCaptureEpoch = nil
                 self.capture.onState = nil
                 self.capture.onInterruptionOnset = nil
                 self.capture.onCaptureRecovered = nil
+                self.backgroundStopCoordinator?.acquireBeforeCaptureStop(epoch: remainingEpoch)
                 self.capture.stop()
             }
             let allIDs = Array(self.links.keys)
@@ -742,13 +757,31 @@ public final class SenderEffectRunner: @unchecked Sendable {
 
     private func applyMuteTransitionLocked(
         muted: Bool,
-        nowMs: UInt64
+        nowMs: UInt64,
+        publishSnapshot: Bool = true
     ) {
+        let prevActiveID = machine.state.active?.id
+        let prevStagedID = machine.state.staged?.id
         let wasMuted = machine.state.muted
-        stepAndExecuteLocked(.mute(muted), nowMs: nowMs)
-        let nowMuted = machine.state.muted
-        muteOrder &+= 1
 
+        // Step SenderMachine once (advances the single `muteRevision`/`muteOrder` counter exactly once).
+        let effects = machine.step(.mute(muted), nowMs: nowMs, newID: newID)
+
+        // Apply capture mute FIRST, then update two-tap and persist BEFORE sending
+        // any wire `.state(...)` confirmation or publishing UI confirmation!
+        for effect in effects {
+            if case .mute = effect {
+                executeEffectLocked(effect, nowMs: nowMs)
+            }
+        }
+        if muted, activeCaptureEpoch == machine.state.epoch, !capture.muted {
+            capture.muted = true
+            #if DEBUG
+            debugRecordCaptureMuteLocked(true)
+            #endif
+        }
+
+        let nowMuted = machine.state.muted
         if !muted,
            wasMuted,
            !nowMuted,
@@ -758,9 +791,25 @@ public final class SenderEffectRunner: @unchecked Sendable {
             requiresTwoTapUnmute = false
         }
 
-        // Persist accepted mute + two-tap state on runnerQueue BEFORE confirmation goes out.
+        // Persist authoritative (muted, requiresTwoTapUnmute) on runnerQueue BEFORE confirmation goes out.
         persistMuteStateIfNeededLocked()
-        publishSnapshotLocked(nowMs: nowMs)
+
+        // Now send wire confirmation `.state(...)` (and any other non-mute effects).
+        for effect in effects {
+            if case .mute = effect {
+                continue
+            }
+            executeEffectLocked(effect, nowMs: nowMs)
+        }
+
+        logStateChangesLocked(
+            prevActiveID: prevActiveID,
+            prevStagedID: prevStagedID,
+            nowMs: nowMs
+        )
+        if publishSnapshot {
+            publishSnapshotLocked(nowMs: nowMs)
+        }
     }
 
     private func applySessionScopedMuteLocked(
@@ -768,11 +817,15 @@ public final class SenderEffectRunner: @unchecked Sendable {
         muted: Bool,
         expectedMuteOrder: UInt64?,
         requireActiveAudioPath: Bool,
-        origin: SenderMuteOrigin
+        origin: SenderMuteOrigin,
+        drainAlarms: Bool = true,
+        publishSnapshot: Bool = true
     ) -> Bool {
         guard !isShutDown else { return false }
         let nowMs = clock.nowMs()
-        drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+        if drainAlarms {
+            drainAndExecuteDueAlarmsLocked(nowMs: nowMs)
+        }
 
         guard machine.state.epoch == expectedEpoch,
               activeCaptureEpoch == expectedEpoch,
@@ -780,6 +833,15 @@ public final class SenderEffectRunner: @unchecked Sendable {
               machine.state.captureStarted
         else {
             return false
+        }
+
+        if case let .remoteMac(expectedLinkID) = origin {
+            guard let active = machine.state.active,
+                  active.id == expectedLinkID,
+                  active.revision == machine.state.revision
+            else {
+                return false
+            }
         }
 
         if muted {
@@ -790,14 +852,17 @@ public final class SenderEffectRunner: @unchecked Sendable {
                  .noInputAvailable, .microphoneCoveredOrMuted, .needsForeground:
                 break
             }
-            applyMuteTransitionLocked(muted: true, nowMs: nowMs)
+            applyMuteTransitionLocked(muted: true, nowMs: nowMs, publishSnapshot: publishSnapshot)
             return true
         } else {
-            guard machine.state.capture == .running,
-                  !isExternalAudioInterrupted,
-                  capture.muted,
-                  machine.state.muted
-            else {
+            guard iPadSenderModel.canUnmuteWhileRunning(
+                wanted: machine.state.wanted,
+                captureStarted: machine.state.captureStarted && activeCaptureEpoch == expectedEpoch,
+                capture: machine.state.capture,
+                isAudioInterrupted: isExternalAudioInterrupted,
+                muted: machine.state.muted,
+                confirmedCaptureMuted: capture.muted
+            ) else {
                 return false
             }
 
@@ -822,8 +887,53 @@ public final class SenderEffectRunner: @unchecked Sendable {
                 }
             }
 
-            applyMuteTransitionLocked(muted: false, nowMs: nowMs)
+            applyMuteTransitionLocked(muted: false, nowMs: nowMs, publishSnapshot: publishSnapshot)
             return true
+        }
+    }
+
+    /// Synchronously processes a validated remote mute/unmute request from the paired Mac directly on
+    /// `runnerQueue` through the single authoritative mute owner.
+    private func handleRemoteMuteRequestLocked(
+        epoch: UInt64,
+        linkID: UUID,
+        muted: Bool,
+        observedMuteRev: UInt64,
+        nowMs: UInt64
+    ) {
+        guard !isShutDown else { return }
+        guard machine.state.epoch == epoch,
+              activeCaptureEpoch == epoch,
+              machine.state.wanted,
+              machine.state.captureStarted,
+              let active = machine.state.active,
+              active.id == linkID,
+              active.revision == machine.state.revision
+        else {
+            return
+        }
+
+        if muted {
+            // Remote Mac MUTE always acts regardless of observed order, including when already muted
+            // or during a capture pause, advancing the single counter once and persisting before confirming.
+            applyMuteTransitionLocked(muted: true, nowMs: nowMs, publishSnapshot: false)
+            return
+        }
+
+        // Remote Mac UNMUTE requires current link + credential + epoch + exact observed mute order +
+        // running, non-interrupted, currently muted capture + active audio path (never substitutes current order).
+        let accepted = applySessionScopedMuteLocked(
+            expectedEpoch: epoch,
+            muted: false,
+            expectedMuteOrder: observedMuteRev,
+            requireActiveAudioPath: true,
+            origin: .remoteMac(linkID: linkID),
+            drainAlarms: false,
+            publishSnapshot: false
+        )
+        if !accepted {
+            // On rejection, return the current authoritative state on `linkID` without advancing the counter.
+            stepAndExecuteLocked(.publishStateSnapshot(epoch: epoch, linkID: linkID), nowMs: nowMs)
         }
     }
 
@@ -837,7 +947,14 @@ public final class SenderEffectRunner: @unchecked Sendable {
 
         guard machine.state.epoch == expectedEpoch,
               !machine.state.wanted,
-              machine.state.muted
+              iPadSenderModel.canUnmuteInApp(
+                  wanted: machine.state.wanted,
+                  captureStarted: machine.state.captureStarted,
+                  capture: machine.state.capture,
+                  isAudioInterrupted: isExternalAudioInterrupted,
+                  muted: machine.state.muted,
+                  confirmedCaptureMuted: capture.muted
+              )
         else {
             return false
         }
@@ -1156,6 +1273,15 @@ public final class SenderEffectRunner: @unchecked Sendable {
             debugRecordCaptureMuteLocked(muted)
             #endif
 
+        case let .remoteMuteRequest(epoch, linkID, muted, observedMuteRev):
+            handleRemoteMuteRequestLocked(
+                epoch: epoch,
+                linkID: linkID,
+                muted: muted,
+                observedMuteRev: observedMuteRev,
+                nowMs: nowMs
+            )
+
         case let .applySettings(epoch, settings):
             guard activeCaptureEpoch == epoch else { return }
             capture.apply(settings)
@@ -1332,6 +1458,9 @@ public final class SenderEffectRunner: @unchecked Sendable {
         capture.onState = nil
         capture.onInterruptionOnset = nil
         capture.onCaptureRecovered = nil
+        // 6: Acquire bounded background execution time tagged with `epoch` strictly
+        // BEFORE `capture.stop()` releases the audio background mode.
+        backgroundStopCoordinator?.acquireBeforeCaptureStop(epoch: epoch)
         capture.stop()
         #if DEBUG
         debugRevokeTiming.lastCaptureStoppedHostNs = DebugHostClock.nowNs()
@@ -2023,6 +2152,9 @@ public final class SenderEffectRunner: @unchecked Sendable {
     private func buildSnapshotLocked(nowMs: UInt64) -> SenderRunnerSnapshot {
         snapshotGeneration &+= 1
         let stats = activeLinkStatsLocked()
+        let confirmedMuted = (activeCaptureEpoch == machine.state.epoch)
+            ? capture.muted
+            : machine.state.muted
         return SenderRunnerSnapshot(
             generation: snapshotGeneration,
             machine: machine,
@@ -2033,6 +2165,7 @@ public final class SenderEffectRunner: @unchecked Sendable {
             networkQuality: stats.quality,
             txAudioPackets: stats.txPackets,
             inputLevelDBFS: capture.levelDBFS,
+            confirmedCaptureMuted: confirmedMuted,
             requiresTwoTapUnmute: requiresTwoTapUnmute,
             isAudioInterrupted: isExternalAudioInterrupted || Self.isInterruptedCaptureState(machine.state.capture),
             captureInterruptionGeneration: captureInterruptionGeneration,

@@ -1,0 +1,29 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; font-size: 13px; line-height: 1.5; color: #1d1d1f; margin: 16px; }
+  h1 { font-size: 18px; margin-bottom: 10px; }
+  .notice { background: #fff4e5; border: 1px solid #f0c36d; border-radius: 6px; padding: 10px 12px; margin: 12px 0; }
+  a { color: #0066cc; text-decoration: none; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>Uninstall SkyMic</h1>
+  <p>This uninstaller verifies ownership and bundle identity and removes only SkyMic's own components:</p>
+  <ul>
+    <li><code>/Applications/SkyMic.app</code> (bundle ID <code>do.claude.skymic.mac</code>, quitting it first for all users)</li>
+    <li><code>/Library/Audio/Plug-Ins/HAL/SkyMic.driver</code> (bundle ID <code>do.claude.skymic.driver</code>)</li>
+    <li>SkyMic installer package receipts</li>
+  </ul>
+  <div class="notice">
+    <strong>Sound stops for a few seconds — end active recordings and calls first:</strong>
+    Removal restarts macOS's system audio service (<code>coreaudiod</code>) once for <strong>all logged-in users</strong> and verifies the SkyMic audio device is gone. Affected audio or recording apps may need to be reopened afterward. <strong>No Mac restart is required.</strong>
+  </div>
+  <p>Other installed audio drivers (including BlackHole), shared HAL folder permissions, and your default audio devices are left untouched.</p>
+  <p>Source (<code>{{RELEASE_TAG}}</code>): <a href="{{CORRESPONDING_SOURCE_URL}}">{{CORRESPONDING_SOURCE_URL}}</a> · LiveKit WebRTC <code>150.7871.10</code>: <a href="https://github.com/livekit/webrtc-xcframework/releases/tag/150.7871.10">webrtc-xcframework</a>.</p>
+</body>
+</html>

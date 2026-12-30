@@ -103,13 +103,16 @@ final class ContractsTests: XCTestCase {
         XCTAssertEqual(SignalFailure.badTag, .badTag)
         XCTAssertNotEqual(SignalFailure.badTag, .timeout)
 
-        let state = Control.state(seq: 1, ack: 0, capture: "running", muted: false)
+        let state = Control.state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0)
         let health = Control.health(seq: 1, ack: 1, rx: 42, selected: true, output: true)
+        let muteReq = Control.muteRequest(seq: 2, id: 1, muted: true, muteRev: 0)
         let bye = Control.bye(seq: 2, reason: "stop")
         let ping = Control.ping(seq: 3, ns: 123)
         let pong = Control.pong(seq: 4, ns: 123)
-        XCTAssertEqual(state, .state(seq: 1, ack: 0, capture: "running", muted: false))
+        XCTAssertEqual(state, .state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0))
+        XCTAssertEqual(muteReq, .muteRequest(seq: 2, id: 1, muted: true, muteRev: 0))
         XCTAssertNotEqual(state, health)
+        XCTAssertNotEqual(muteReq, health)
         XCTAssertNotEqual(bye, ping)
         XCTAssertNotEqual(ping, pong)
 
@@ -136,9 +139,9 @@ final class ContractsTests: XCTestCase {
 
         let allTimers: Set<TimerKind> = [
             .retry, .open, .negotiation, .snapshot, .report, .audio, .verify,
-            .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck,
+            .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck, .muteConfirm,
         ]
-        XCTAssertEqual(allTimers.count, 14)
+        XCTAssertEqual(allTimers.count, 15)
 
         let allPhases: [Slot.Phase] = [
             .opening, .creating, .preparing, .negotiating, .applying, .answering,
@@ -225,9 +228,11 @@ final class ContractsTests: XCTestCase {
             .output(token: 1, .running),
             .deviceReturned,
             .blackHolePresent(true),
+            .requestMute(true),
+            .publishStateSnapshot(epoch: 1, linkID: linkID),
             .shutdown,
         ]
-        XCTAssertEqual(events.count, 25)
+        XCTAssertEqual(events.count, 27)
 
         let effects: [Effect] = [
             .requestPermission(1),
@@ -236,6 +241,7 @@ final class ContractsTests: XCTestCase {
             .stop(1),
             .retryCapture(1),
             .mute(1, true),
+            .remoteMuteRequest(epoch: 1, linkID: linkID, muted: true, observedMuteRev: 0),
             .applySettings(1, CaptureSettings(voiceProcessing: .on, bluetoothMic: false)),
             .link(epoch: 1, id: linkID, .close),
             .reply(id: linkID, ticket: ticket, .busy),
@@ -245,9 +251,9 @@ final class ContractsTests: XCTestCase {
             .output(token: 1, run: true),
             .notify("hi"),
         ]
-        XCTAssertEqual(effects.count, 14)
-        XCTAssertEqual(effects[7], .link(epoch: 1, id: linkID, .close))
-        XCTAssertNotEqual(effects[7], .cancelPairing)
+        XCTAssertEqual(effects.count, 15)
+        XCTAssertEqual(effects[8], .link(epoch: 1, id: linkID, .close))
+        XCTAssertNotEqual(effects[8], .cancelPairing)
 
         let statuses: [SenderConnectionStatus] = [
             .stopped, .waitingForPermission, .waitingForActivation,

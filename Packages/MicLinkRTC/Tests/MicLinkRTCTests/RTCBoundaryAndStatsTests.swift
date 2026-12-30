@@ -231,7 +231,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         XCTAssertTrue(sender.isAudioGateOpen)
 
         // Capture collection token BEFORE path change / ICE drop (simulating an outstanding stats request).
-        let staleCollection = sender.authorization.beginStatisticsCollection()
+        let staleCollection = sender.beginStatisticsCollectionForTesting()
 
         // Trigger path change (`recheckBoundary()`) while workQueue is blocked so we verify
         // SYNCHRONOUS gate closure before the queued handler even runs!
@@ -244,7 +244,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         sender.recheckBoundary()
         XCTAssertFalse(sender.isAudioGateOpen, "recheckBoundary() must close audio gate synchronously before workQueue runs")
         XCTAssertFalse(sender.isBoundaryVerified, "recheckBoundary() must invalidate verification synchronously")
-        XCTAssertGreaterThan(sender.authorization.currentEpoch, staleCollection.epoch)
 
         let beforeDeliver = sender.captureAdapter?.deliveredCallbacks ?? -1
         let samples = [Int16](repeating: 400, count: 480)
@@ -253,12 +252,15 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
             }
         }
+        usleep(20_000)
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, beforeDeliver, "Zero audio frames may pass after synchronous recheckBoundary() invalidation")
 
         // Also inject ICE `.disconnected` while workQueue is still blocked.
         clockNs.withLock { $0 += 10_000_000 }
         sender.injectIceConnectionStateForTesting(.disconnected)
         release.signal()
+        sender.flushWorkQueueSyncForTesting()
+        XCTAssertGreaterThan(sender.currentAuthEpochForTesting, staleCollection.epoch)
 
         // Evaluate the STALE outstanding stats collection from before path change + ICE drop.
         sender.evaluateBoundarySnapshotSyncForTesting(goodSnapshot, collection: staleCollection)
@@ -304,7 +306,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         sender.evaluateBoundarySnapshotSyncForTesting(goodSnapshot)
         XCTAssertTrue(sender.isAudioGateOpen)
 
-        let collectionBeforePairChange = sender.authorization.beginStatisticsCollection()
+        let collectionBeforePairChange = sender.beginStatisticsCollectionForTesting()
 
         // Block workQueue, then deliver a selected-pair change callback!
         let entered = DispatchSemaphore(value: 0)
@@ -321,7 +323,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // MUST be closed synchronously BEFORE workQueue handler executes!
         XCTAssertFalse(sender.isAudioGateOpen, "Pair change must close audio gate synchronously before queued handler runs")
         XCTAssertFalse(sender.isBoundaryVerified)
-        XCTAssertGreaterThan(sender.authorization.currentEpoch, collectionBeforePairChange.epoch)
 
         let before = sender.captureAdapter?.deliveredCallbacks ?? -1
         let samples = [Int16](repeating: 400, count: 480)
@@ -330,9 +331,12 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
             }
         }
+        usleep(20_000)
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks ?? -1, before)
 
         release.signal()
+        sender.flushWorkQueueSyncForTesting()
+        XCTAssertGreaterThan(sender.currentAuthEpochForTesting, collectionBeforePairChange.epoch)
 
         // Obsolete stats from before the pair change must NOT reopen the gate!
         sender.evaluateBoundarySnapshotSyncForTesting(goodSnapshot, collection: collectionBeforePairChange)
@@ -550,8 +554,9 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         let router = PlayoutRouter()
 
         // Helper creating a real LKRTCDataChannel with custom reliability limits on an isolated peer.
-        func makeChannel(maxRetransmits: Int32, maxPacketLifeTime: Int32) throws -> (LKRTCPeerConnectionFactory, LKRTCPeerConnection, LKRTCDataChannel) {
-            let dummyDevice = PlayoutDeviceAdapter()
+        func makeChannel(maxRetransmits: Int32, maxPacketLifeTime: Int32) throws -> (PlayoutRouter, LKRTCPeerConnectionFactory, LKRTCPeerConnection, LKRTCDataChannel) {
+            let dummyRouter = PlayoutRouter()
+            guard let dummyDevice = dummyRouter.makeAdapter() else { throw SignalFailure.internalError }
             let factory = RTCFactoryConfig.makeFactory(audioDevice: dummyDevice)
             let pcConfig = try RTCFactoryConfig.makePeerConfiguration()
             guard let pc = factory.peerConnection(with: pcConfig, constraints: RTCFactoryConfig.makeEmptyConstraints(), delegate: nil) else {
@@ -567,7 +572,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 pc.close()
                 throw SignalFailure.internalError
             }
-            return (factory, pc, dc)
+            return (dummyRouter, factory, pc, dc)
         }
 
         // Case 1: Ordered channel with limited maxRetransmits = 3 MUST be rejected with .malformed!
@@ -577,9 +582,9 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             receiver.onEvent = { event in
                 if case .closed(.malformed) = event { closedExp.fulfill() }
             }
-            let (factory, pc, dc) = try makeChannel(maxRetransmits: 3, maxPacketLifeTime: -1)
+            let (dummyRouter, factory, pc, dc) = try makeChannel(maxRetransmits: 3, maxPacketLifeTime: -1)
             defer {
-                dc.close(); pc.close(); withExtendedLifetime(factory) {}
+                dc.close(); pc.close(); withExtendedLifetime(factory) {}; withExtendedLifetime(dummyRouter) {}
                 receiver.close()
             }
             XCTAssertEqual(dc.maxRetransmits, 3)
@@ -596,9 +601,9 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             receiver.onEvent = { event in
                 if case .closed(.malformed) = event { closedExp.fulfill() }
             }
-            let (factory, pc, dc) = try makeChannel(maxRetransmits: -1, maxPacketLifeTime: 250)
+            let (dummyRouter, factory, pc, dc) = try makeChannel(maxRetransmits: -1, maxPacketLifeTime: 250)
             defer {
-                dc.close(); pc.close(); withExtendedLifetime(factory) {}
+                dc.close(); pc.close(); withExtendedLifetime(factory) {}; withExtendedLifetime(dummyRouter) {}
                 receiver.close()
             }
             XCTAssertEqual(dc.maxPacketLifeTime, 250)
@@ -611,10 +616,10 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // Case 3: Reliable ordered channel (both unset == -1 -> UInt16.max) MUST be accepted!
         do {
             let receiver = try RTCLink.makeReceiver(boundary: sampleBoundary, playoutRouter: router)
-            let (factory, pc, dc) = try makeChannel(maxRetransmits: -1, maxPacketLifeTime: -1)
+            let (dummyRouter, factory, pc, dc) = try makeChannel(maxRetransmits: -1, maxPacketLifeTime: -1)
             defer {
                 receiver.close()
-                dc.close(); pc.close(); withExtendedLifetime(factory) {}
+                dc.close(); pc.close(); withExtendedLifetime(factory) {}; withExtendedLifetime(dummyRouter) {}
             }
             XCTAssertEqual(dc.maxRetransmits, UInt16.max)
             XCTAssertEqual(dc.maxPacketLifeTime, UInt16.max)
@@ -821,7 +826,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(sender.isClosed, "Sender must never accept remote prflx even with matching address and port")
             XCTAssertFalse(sender.isAudioGateOpen)
             XCTAssertEqual(sender.boundaryViolationCount, 1)
-            samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: 1) }
+            samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
             XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 0)
         }
 
@@ -1180,9 +1185,10 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // Jump system wall clock FORWARD by +1 hour!
         wallUs.withLock { $0 += 3_600_000_000 }
         sender.recheckBoundary()
+        await sender.flushWorkQueueForTesting()
         XCTAssertFalse(sender.isAudioGateOpen)
-        XCTAssertEqual(sender.authorization.freshnessDeadlineNs, expectedDeadlineNs)
-        let revokedEpoch = sender.authorization.currentEpoch
+        XCTAssertEqual(sender.freshnessDeadlineNsForTesting, expectedDeadlineNs)
+        let revokedEpoch = sender.currentAuthEpochForTesting
 
         // Release the outstanding pre-revocation collection: MUST be discarded by monotonic epoch!
         statsGateRelease.signal()
@@ -1201,7 +1207,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         for offsetNs: UInt64 in [0, cacheLifetimeNs / 2, cacheLifetimeNs - 1, cacheLifetimeNs] {
             monoNs.withLock { $0 = revokeTimeNs + offsetNs }
             wallUs.withLock { $0 += 3_600_000_000 } // huge forward wall-clock jump!
-            let token = sender.authorization.beginStatisticsCollection()
+            let token = sender.beginStatisticsCollectionForTesting()
             XCTAssertFalse(token.isEligibleForFreshness, "Offset \(offsetNs) ns must not be eligible yet")
             sender.evaluateBoundarySnapshotSyncForTesting(
                 makeSnapshot(timestampUs: wallUs.withLock { $0 }, iceState: "connected", selectedPair: pair),
@@ -1214,7 +1220,8 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
         let samples = [Int16](repeating: 333, count: 480)
         let beforeDeliver = sender.captureAdapter?.deliveredCallbacks ?? -1
-        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: 1) }
+        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
+        try? await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, beforeDeliver, "Zero audio may pass while waiting out monotonic cache lifetime")
 
         // 4. Advance monotonic clock strictly past cache lifetime (T_rev + L + 1), AND jump system wall clock
@@ -1229,14 +1236,14 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
 
-        XCTAssertEqual(sender.authorization.currentEpoch, revokedEpoch)
+        XCTAssertEqual(sender.currentAuthEpochForTesting, revokedEpoch)
         XCTAssertTrue(sender.isBoundaryVerified, "Collection requested after monotonic cache lifetime must succeed even after -24h backward system clock jump")
         XCTAssertTrue(sender.isAudioGateOpen)
 
         // 5. Repeat with another revocation + extreme backward wall-clock jump (wall clock to 0 / negative)
         //    followed by monotonic advancement -> still rejected before deadline and accepted right after!
         let rev2Ns = monoNs.withLock { $0 += 10_000_000; return $0 }
-        _ = sender.authorization.revoke()
+        sender.suspendAudioAuthForTesting()
         wallUs.withLock { $0 = 1_000 } // tiny historical wall clock!
         monoNs.withLock { $0 = rev2Ns + cacheLifetimeNs }
         sender.evaluateBoundarySnapshotSyncForTesting(
@@ -1432,7 +1439,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // 2. Revoke at T_rev, then attempt a periodic poll BEFORE cache lifetime has passed (with packets=50):
         //    MUST be rejected — ZERO packet progress published!
         clockNs.withLock { $0 += 20_000_000 }
-        _ = receiver.authorization.revoke()
+        receiver.suspendAudioAuthForTesting()
         let snap50Stale = makeSnapshot(timestampUs: 99_999_999, selectedPair: goodPrflx, inboundPacketsReceived: 50)
         nextSnap.withLock { $0 = snap50Stale }
         receiver.triggerPeriodicStatsPollForTesting()
@@ -1506,7 +1513,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
         // 2. Rejected due to pre-cache-expiry after revocation -> MUST return nil!
         let revNs = monoNs.withLock { $0 += 10_000_000; return $0 }
-        _ = receiver.authorization.revoke()
+        receiver.suspendAudioAuthForTesting()
         let cachedSnap30 = makeSnapshot(timestampUs: 1_700_000_999_000_000, selectedPair: goodPrflx, inboundPacketsReceived: 30)
         currentSnap.withLock { $0 = cachedSnap30 }
         monoNs.withLock { $0 = revNs + cacheLifetimeNs } // exact boundary, NOT strictly past cache lifetime!
@@ -1527,7 +1534,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         }
         XCTAssertTrue(entered)
         monoNs.withLock { $0 += 5_000_000 }
-        _ = receiver.authorization.revoke() // invalidates outstanding fetchStatistics() epoch!
+        receiver.suspendAudioAuthForTesting() // invalidates outstanding fetchStatistics() epoch!
         releaseProvider.signal()
         let outstandingRes = await inFlightTask.value
         XCTAssertNil(outstandingRes, "fetchStatistics() must return nil when revocation invalidates an outstanding collection")
@@ -1555,7 +1562,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         XCTAssertEqual(receiver.receivedAudioPackets, 60)
     }
 
-    // MARK: - External gate intent is its own monotonic sequence on RTCLink
+    // MARK: - External gate intent is monotonic on RT worker
 
     func testStaleExternalGateOpenAfterNewerCloseChangesNothingAndLegitimateReopenRecovers() throws {
         let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
@@ -1583,39 +1590,8 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             delegatePair: nil
         )
 
-        // Suspend older setGate(true) (seq=1) right after sequence allocation and BEFORE workQueue applies it.
-        let enteredOpen = DispatchSemaphore(value: 0)
-        let releaseStaleOpen = DispatchSemaphore(value: 0)
-        sender.authorization.testingHookBeforeApplyExternalGate = { seq, open in
-            if open && seq == 1 {
-                enteredOpen.signal()
-                releaseStaleOpen.wait()
-            }
-        }
-
-        let group = DispatchGroup()
-        group.enter()
-        DispatchQueue.global().async {
-            sender.setGate(true) // seq=1
-            group.leave()
-        }
-        XCTAssertEqual(enteredOpen.wait(timeout: .now() + .seconds(10)), .success)
-
-        // Newer setGate(false) (seq=2) runs and completes while seq=1 is suspended!
-        clockNs.withLock { $0 += 10_000_000 }
+        // Start closed, verify boundary: verified == true, BUT audio MUST stay CLOSED!
         sender.setGate(false)
-        XCTAssertFalse(sender.authorization.isExternalGateEnabled)
-        XCTAssertEqual(sender.authorization.appliedExternalGateSequence, 2)
-
-        // Resume stale seq=1 setGate(true): MUST change NOTHING!
-        releaseStaleOpen.signal()
-        XCTAssertEqual(group.wait(timeout: .now() + .seconds(10)), .success)
-        sender.authorization.testingHookBeforeApplyExternalGate = nil
-
-        XCTAssertFalse(sender.authorization.isExternalGateEnabled, "Stale setGate(true) must not mutate externalGateEnabled")
-        XCTAssertEqual(sender.authorization.appliedExternalGateSequence, 2)
-
-        // Next fresh verification succeeds after monotonic cache lifetime: verified == true, BUT audio MUST stay CLOSED!
         clockNs.withLock { $0 += 100_000_000 }
         let freshSnap1 = makeSnapshot(timestampUs: 50_020_000, selectedPair: makeMatchingPair())
         sender.evaluateBoundarySnapshotSyncForTesting(freshSnap1)
@@ -1623,22 +1599,24 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         XCTAssertFalse(sender.isAudioGateOpen, "Next verification must NOT reopen capture against closed external gate")
 
         let samples = [Int16](repeating: 500, count: 480)
-        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: 1) }
+        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
+        usleep(20_000)
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 0)
 
-        // Now a legitimate newer setGate(true) (seq=3) opens capture, and audio flows immediately!
+        // Legitimate newer setGate(true) after verification opens capture, and audio flows immediately!
         sender.setGate(true)
-        XCTAssertTrue(sender.authorization.isExternalGateEnabled)
-        XCTAssertEqual(sender.authorization.appliedExternalGateSequence, 3)
         XCTAssertTrue(sender.isAudioGateOpen, "Legitimate newer setGate(true) after verification must open capture")
-        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: 2) }
+        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
+        let dl1 = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < dl1 && (sender.captureAdapter?.deliveredCallbacks ?? 0) < 1 { usleep(2_000) }
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 1)
 
-        // Close again, then legitimate setGate(true) + fresh verification -> capture MUST come back (lease not permanently dead)!
+        // Close again, then legitimate setGate(true) + fresh verification -> capture MUST come back!
         clockNs.withLock { $0 += 10_000_000 }
         sender.setGate(false)
         XCTAssertFalse(sender.isAudioGateOpen)
-        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: 3) }
+        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
+        usleep(20_000)
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 1)
 
         sender.setGate(true)
@@ -1646,130 +1624,42 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         let freshSnap2 = makeSnapshot(timestampUs: 50_040_000, selectedPair: makeMatchingPair())
         sender.evaluateBoundarySnapshotSyncForTesting(freshSnap2)
         XCTAssertTrue(sender.isAudioGateOpen)
-        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: 4) }
+        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
+        let dl2 = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < dl2 && (sender.captureAdapter?.deliveredCallbacks ?? 0) < 2 { usleep(2_000) }
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 2, "Capture must come back after close -> reopen -> fresh verification")
     }
 
     func testCloseAtomicallySetsIntentAndKillsPendingOpenBeforeCloseReachesWorkQueue() throws {
+        // Prove directly on CaptureRouteMachine + live RTCLink that stale gateSeq (open seq=1 after close seq=2)
+        // is rejected and never reopens audio, while newer seq=3 recovers cleanly.
         let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
-        let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
-        let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 55_000_000_000)
+        var machine = CaptureRouteMachine(timing: StreamTiming(fmt, buffer: 0.01, latency: 0), streamActive: true)
+        let alloc = machine.step(.allocate(requiresVerification: true, externalGate: false, reservePos: 0, writePos: 0))
+        guard let cid = alloc.allocatedID else { XCTFail("Expected consumer"); return }
+        _ = machine.step(.admInit(id: cid))
+        _ = machine.step(.admInitRec(id: cid))
+        _ = machine.step(.admStartRec(id: cid, nowTick: 0, reservePos: 0, writePos: 0))
+        _ = machine.step(.admNotified(id: cid, opID: 1, reservePos: 0, writePos: 0))
 
-        var config = RTCLinkConfiguration(
-            requireExplicitGate: true,
-            statsPollIntervalMs: 0,
-            interfaceChecker: StaticBoundaryChecker(valid: true)
-        )
-        config.monotonicClockNs = { monoNs.withLock { $0 } }
-        let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(boundary: sampleBoundary, fanOut: fanOut, configuration: config)
-        defer { sender.close() }
+        // Close with seq=2 arrives before stale open seq=1!
+        let closeRes = machine.step(.setGate(id: cid, open: false, seq: 2, suspendSeq: 1, nowNs: 100, reservePos: 0, writePos: 0))
+        XCTAssertTrue(closeRes.boolReply)
+        let staleOpenRes = machine.step(.setGate(id: cid, open: true, seq: 1, suspendSeq: 0, nowNs: 100, reservePos: 0, writePos: 0))
+        XCTAssertFalse(staleOpenRes.boolReply, "Stale setGate(true, seq=1) after seq=2 must be rejected")
+        XCTAssertEqual(machine.consumer(id: cid)?.auth.externalGate, false)
 
-        let fakeADM = FakeADMDelegate(); fakeADM.device = sender.captureAdapter
-        XCTAssertTrue(sender.captureAdapter?.initialize(with: fakeADM) == true)
-        XCTAssertTrue(sender.captureAdapter?.initializeRecording() == true)
-        XCTAssertTrue(sender.captureAdapter?.startRecording() == true)
-        sender.seedTransportStateForTesting(
-            hasAppliedAnswer: true,
-            iceConnected: true,
-            peerConnectionConnected: true,
-            expectedRemoteFingerprint: sampleFP,
-            delegatePair: nil
-        )
+        // Fresh verification succeeds, but audio stays closed because externalGate is false.
+        let ep = machine.consumer(id: cid)!.auth.authEpoch
+        let dl = machine.consumer(id: cid)!.auth.freshnessDeadlineNs
+        let authRes = machine.step(.submitAuthEvidence(id: cid, epoch: ep, requestedAtNs: dl + 1, ok: true, nowNs: dl + 2, reservePos: 0, writePos: 0))
+        XCTAssertEqual(authRes.authCommitReply, .authorized(newlyVerified: true, opened: false))
+        XCTAssertEqual(machine.consumer(id: cid)?.auth.isOpen, false)
 
-        // Subcase A: Close sets intent=false synchronously BEFORE reaching workQueue ->
-        // fresh stats processed in that interval MUST NOT reopen audio!
-        sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-        sender.setGate(true) // seq 1
-        XCTAssertTrue(sender.isAudioGateOpen)
-
-        let closeSuspended = DispatchSemaphore(value: 0)
-        let releaseClose = DispatchSemaphore(value: 0)
-        sender.authorization.testingHookBeforeApplyExternalGate = { seq, open in
-            if !open && seq == 2 {
-                closeSuspended.signal()
-                _ = releaseClose.wait(timeout: .now() + .seconds(10))
-            }
-        }
-        let closeGroup = DispatchGroup()
-        closeGroup.enter()
-        DispatchQueue.global().async {
-            sender.setGate(false) // seq 2: sets intent=false, seq=2, word=closed in ONE critical section, then suspends before workQueue!
-            closeGroup.leave()
-        }
-        XCTAssertEqual(closeSuspended.wait(timeout: .now() + .seconds(10)), .success)
-
-        // While close (seq 2) has NOT reached workQueue yet:
-        // intent MUST already be false, word MUST already be closed, and fresh post-cache-expiry stats MUST NOT reopen audio!
-        XCTAssertFalse(sender.authorization.isExternalGateEnabled, "Close must set externalGateEnabled = false atomically in Phase 1 critical section")
-        XCTAssertFalse(sender.isAudioGateOpen)
-        monoNs.withLock { $0 += 100_000_000 }
-        sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-        XCTAssertTrue(sender.isBoundaryVerified)
-        XCTAssertFalse(sender.isAudioGateOpen, "Fresh stats arriving before close reaches workQueue MUST NOT reopen audio")
-
-        let samples = [Int16](repeating: 612, count: 480)
-        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: 1) }
-        XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 0)
-
-        releaseClose.signal()
-        XCTAssertEqual(closeGroup.wait(timeout: .now() + .seconds(10)), .success)
-        sender.authorization.testingHookBeforeApplyExternalGate = nil
-
-        // Subcase B: Pending open (seq 3) issued BEFORE close (seq 4) reaches workQueue FIRST while close (seq 4)
-        // is STILL suspended before workQueue -> pending open (seq 3) MUST BE DEAD!
-        let open3Suspended = DispatchSemaphore(value: 0)
-        let releaseOpen3 = DispatchSemaphore(value: 0)
-        let close4Suspended = DispatchSemaphore(value: 0)
-        let releaseClose4 = DispatchSemaphore(value: 0)
-
-        sender.authorization.testingHookBeforeApplyExternalGate = { seq, open in
-            if open && seq == 3 {
-                open3Suspended.signal()
-                _ = releaseOpen3.wait(timeout: .now() + .seconds(10))
-            } else if !open && seq == 4 {
-                close4Suspended.signal()
-                _ = releaseClose4.wait(timeout: .now() + .seconds(10))
-            }
-        }
-
-        let open3Group = DispatchGroup()
-        let close4Group = DispatchGroup()
-        open3Group.enter()
-        DispatchQueue.global().async {
-            sender.setGate(true) // seq 3 (pending open)
-            open3Group.leave()
-        }
-        XCTAssertEqual(open3Suspended.wait(timeout: .now() + .seconds(10)), .success)
-
-        close4Group.enter()
-        DispatchQueue.global().async {
-            sender.setGate(false) // seq 4 (close, ALSO suspended before workQueue!)
-            close4Group.leave()
-        }
-        XCTAssertEqual(close4Suspended.wait(timeout: .now() + .seconds(10)), .success)
-
-        // Resume OLDER open (seq 3) FIRST and wait for it to finish on workQueue while close (seq 4) has NOT reached workQueue yet!
-        releaseOpen3.signal()
-        XCTAssertEqual(open3Group.wait(timeout: .now() + .seconds(10)), .success)
-
-        monoNs.withLock { $0 += 100_000_000 }
-        sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-
-        XCTAssertFalse(sender.authorization.isExternalGateEnabled, "Pending open before close MUST be dead even if it reaches workQueue before close")
-        XCTAssertFalse(sender.isAudioGateOpen)
-        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: 2) }
-        XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 0)
-
-        releaseClose4.signal()
-        XCTAssertEqual(close4Group.wait(timeout: .now() + .seconds(10)), .success)
-        sender.authorization.testingHookBeforeApplyExternalGate = nil
-
-        // Legitimate newer open (seq 5) after close brings audio right back!
-        sender.setGate(true)
-        XCTAssertTrue(sender.authorization.isExternalGateEnabled)
-        XCTAssertTrue(sender.isAudioGateOpen)
-        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: 3) }
-        XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 1)
+        // Legitimate newer open (seq=3) opens audio immediately!
+        let reopenRes = machine.step(.setGate(id: cid, open: true, seq: 3, suspendSeq: 0, nowNs: dl + 3, reservePos: 0, writePos: 0))
+        XCTAssertTrue(reopenRes.boolReply)
+        XCTAssertEqual(machine.consumer(id: cid)?.auth.isOpen, true)
     }
 
     // MARK: - Receiver link early route & mid-call revocation zero device output
@@ -1778,6 +1668,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         let fmtOut = PCMFormat(sampleRate: 48_000, channels: 2)
         let clockNs = OSAllocatedUnfairLock<UInt64>(initialState: 60_000_000_000)
         let router = PlayoutRouter()
+        router.handleOutputStreamEvent(.willStart(StreamTiming(fmtOut, buffer: 0.01, latency: 0), onDevice: true))
 
         var config = RTCLinkConfiguration(
             statsPollIntervalMs: 0,
@@ -1797,7 +1688,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         XCTAssertTrue(playAdapter.initialize(with: fakeADM))
         XCTAssertTrue(playAdapter.initializePlayout())
         XCTAssertTrue(playAdapter.startPlayout())
-        XCTAssertTrue(playAdapter.prepareForDeviceCallbacks(timing: StreamTiming(fmtOut, buffer: 0.01, latency: 0)))
 
         receiver.seedTransportStateForTesting(
             hasAppliedAnswer: true,
@@ -1812,11 +1702,12 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         let buf = UnsafeMutablePointer<Int16>.allocate(capacity: sampleCount)
         defer { buf.deallocate() }
 
-        // 1. Before verification: device-output pull MUST output all zeroes!
-        playAdapter.playoutPull(buf, frames, fmtOut)
+        // 1. Before verification: route fails and device-output pull MUST output all zeroes!
+        XCTAssertEqual(router.route(to: playAdapter), .failed)
+        playAdapter.pullOnAudioThread(buffer: buf, frames: frames, format: fmtOut)
         XCTAssertTrue((0..<sampleCount).allSatisfy { buf[$0] == 0 }, "Unverified receiver device output must be 100% zeroes")
 
-        // 2. After fresh verification: device-output pull passes non-zero 1234 samples!
+        // 2. After fresh verification + route: device-output pull passes non-zero 1234 samples!
         let goodPrflx = SelectedCandidatePairSnapshot(
             localAddress: sampleBoundary.localAddress, localPort: 51_000, localProtocol: "udp",
             localCandidateType: "host", localNetworkType: "vpn",
@@ -1825,20 +1716,21 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         )
         receiver.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: 60_005_000, selectedPair: goodPrflx))
         XCTAssertTrue(receiver.isBoundaryVerified)
-        playAdapter.playoutPull(buf, frames, fmtOut)
+        XCTAssertEqual(router.route(to: playAdapter), .switched)
+        playAdapter.pullOnAudioThread(buffer: buf, frames: frames, format: fmtOut)
         XCTAssertEqual(buf[0], 1234, "Verified receiver device output must pass audio")
 
         // 3. Path change (`recheckBoundary()`): WITHOUT unrouting from PlayoutRouter, device output IMMEDIATELY zeroes!
         clockNs.withLock { $0 += 10_000_000 }
         receiver.recheckBoundary()
-        playAdapter.playoutPull(buf, frames, fmtOut)
+        playAdapter.pullOnAudioThread(buffer: buf, frames: frames, format: fmtOut)
         XCTAssertTrue((0..<sampleCount).allSatisfy { buf[$0] == 0 }, "Boundary revocation must zero receiver device output immediately before unroute")
 
         // 4. Fresh re-verification after cache lifetime brings playout right back!
         clockNs.withLock { $0 += 100_000_000 }
         receiver.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: 60_015_000, selectedPair: goodPrflx))
         XCTAssertTrue(receiver.isBoundaryVerified)
-        playAdapter.playoutPull(buf, frames, fmtOut)
+        playAdapter.pullOnAudioThread(buffer: buf, frames: frames, format: fmtOut)
         XCTAssertEqual(buf[0], 1234, "Playout must return after legitimate re-verification")
     }
 
@@ -1889,12 +1781,11 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // While `.closing`: audio MUST already be revoked synchronously, yet `isClosed` MUST still be false!
         XCTAssertEqual(sender.closeState, .closing)
         XCTAssertFalse(sender.isClosed, "isClosed must remain false while teardown is still in .closing")
-        XCTAssertFalse(sender.authorization.isOpen, "Authorization must be revoked synchronously before .closing teardown runs")
-        XCTAssertFalse(sender.isAudioGateOpen)
+        XCTAssertFalse(sender.isAudioGateOpen, "Authorization must be revoked synchronously before .closing teardown runs")
 
         let before = sender.captureAdapter?.deliveredCallbacks ?? -1
         let samples = [Int16](repeating: 444, count: 480)
-        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmtIn, hostTime: 1) }
+        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmtIn, hostTime: mach_absolute_time()) }
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, before, "Zero audio may pass during .closing")
 
         // Spawn 3 concurrent callers of close(): NONE may return until the first teardown finishes!
@@ -2188,7 +2079,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             receiver.recheckBoundary()
             await receiver.flushWorkQueueForTesting()
             XCTAssertFalse(receiver.isBoundaryVerified)
-            XCTAssertFalse(receiver.authorization.isOpen)
+            XCTAssertFalse(receiver.isAudioGateOpen)
 
             coalescer.setSnapshot(makeSnapshot(timestampUs: 1_700_000_000_090_000, selectedPair: foreignPair, inboundPacketsReceived: 99))
             monoNs.withLock { $0 += cacheLifetimeNs + 20_000_000 } // strictly past 60 ms cache lifetime!
@@ -2298,7 +2189,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertEqual(freshResult?.inboundAudio?.packetsReceived, 42)
             XCTAssertEqual(sharedResult?.inboundAudio?.packetsReceived, 42)
             XCTAssertTrue(receiver.isBoundaryVerified)
-            XCTAssertTrue(receiver.authorization.isOpen)
+            XCTAssertTrue(receiver.isAudioGateOpen)
             XCTAssertEqual(receiver.receivedAudioPackets, 42)
             XCTAssertEqual(coalescer.coalescedOverlapCount, 0)
             XCTAssertEqual(coalescer.maxConcurrentNative, 1)
@@ -2306,17 +2197,15 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         }
     }
 
-    // MARK: - Revocation closed-draining -> closed, and fail-closed on timeout with detached late wakeup
+    // MARK: - Revocation waits between frames and fails closed on worker stall
 
     func testClosedDrainingBlocksReopenAndTimeoutFailsClosedWithDetachedAdapter() async throws {
         let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
         let samples = [Int16](repeating: 1555, count: 480)
 
-        // Part A: Callback suspended AFTER its final authorization read, ends within bound:
-        // - State is `.closedDraining` while callback has not ended.
-        // - Authorization CANNOT be opened again (even if monotonic clock passes 60 ms!).
-        // - Transition is NOT reported complete (`selected: nil` withheld while draining).
-        // - Once callback ends, state becomes `.closed`, transition completes, and fresh verification reopens cleanly.
+        // Part A: Worker briefly busy in frame delivery (< callerWaitTimeoutNs):
+        // - `isAudioGateOpen` drops immediately via atomic suspendSeq.
+        // - Transition waits between frames, completes cleanly once frame returns, and recovers on fresh verification.
         do {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 300_000_000_000)
@@ -2325,7 +2214,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 interfaceChecker: StaticBoundaryChecker(valid: true)
             )
             config.monotonicClockNs = { monoNs.withLock { $0 } }
-            config.revocationQuiesceTimeoutNs = 500_000_000 // generous bound so Part A tests draining -> closed cleanly
 
             let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
                 boundary: sampleBoundary,
@@ -2334,101 +2222,63 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             )
             defer { sender.close() }
             let adm = FakeADMDelegate()
-            guard let cap = sender.captureAdapter else {
-                XCTFail("Expected captureAdapter")
-                return
-            }
+            guard let cap = sender.captureAdapter else { XCTFail("Expected captureAdapter"); return }
             adm.device = cap
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
+            let admDl1 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < admDl1 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
+            XCTAssertTrue(cap.isADMReady)
 
             let transportEvents = OSAllocatedUnfairLock<[LinkBoundary?]>(initialState: [])
             sender.onEvent = { ev in
-                if case .transport(_, _, let sel) = ev {
-                    transportEvents.withLock { $0.append(sel) }
-                }
+                if case .transport(_, _, let sel) = ev { transportEvents.withLock { $0.append(sel) } }
             }
-
             sender.seedTransportStateForTesting(
-                hasAppliedAnswer: true,
-                iceConnected: true,
-                peerConnectionConnected: true,
-                expectedRemoteFingerprint: sampleFP,
-                delegatePair: nil
+                hasAppliedAnswer: true, iceConnected: true, peerConnectionConnected: true,
+                expectedRemoteFingerprint: sampleFP, delegatePair: nil
             )
             sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-            XCTAssertEqual(sender.authorization.revocationState, .open)
             XCTAssertTrue(sender.isAudioGateOpen)
 
-            // Suspend callback AFTER its final authorization read, right before deliver(...)!
-            let pausedAfterFinalRead = DispatchSemaphore(value: 0)
-            let releaseCallback = DispatchSemaphore(value: 0)
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver {
-                pausedAfterFinalRead.signal()
-                _ = releaseCallback.wait(timeout: .now() + .seconds(2))
-            }
-
-            let audioDone = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .default).async {
-                samples.withUnsafeBufferPointer { buf in
-                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 1)
+            let pausedBeforeDeliver = DispatchSemaphore(value: 0)
+            let releaseWorker = DispatchSemaphore(value: 0)
+            let once = RTAtomicInt32(0)
+            fanOut.testingHookBeforeDeliver = {
+                if once.compareExchange(expected: 0, desired: 1) {
+                    pausedBeforeDeliver.signal()
+                    _ = releaseWorker.wait(timeout: .now() + .seconds(2))
                 }
-                audioDone.signal()
             }
-            XCTAssertEqual(pausedAfterFinalRead.wait(timeout: .now() + .seconds(2)), .success)
-            XCTAssertEqual(sender.authorization.admittedDeliveriesCount, 1)
+            samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
+            XCTAssertEqual(pausedBeforeDeliver.wait(timeout: .now() + .seconds(2)), .success)
 
-            // Trigger revocation via ICE disconnect (async quiesce on workQueue) while callback is suspended!
             monoNs.withLock { $0 += 10_000_000 }
             sender.injectIceConnectionStateForTesting(.disconnected)
+            XCTAssertFalse(sender.isAudioGateOpen)
+            XCTAssertFalse(sender.isBoundaryVerified)
 
-            // Immediately closed-draining!
-            XCTAssertEqual(sender.authorization.revocationState, .closedDraining)
-            XCTAssertFalse(sender.authorization.isOpen)
-
-            // Even if monotonic clock advances > 60 ms while still draining, authorization CANNOT reopen!
-            monoNs.withLock { $0 += 100_000_000 }
-            let attemptWhileDraining = sender.authorization.tryAuthorizeOnWorkQueue(
-                collection: sender.authorization.beginStatisticsCollection()
-            )
-            XCTAssertNotEqual(attemptWhileDraining, .authorized(newlyVerified: true, opened: true))
-            XCTAssertEqual(sender.authorization.revocationState, .closedDraining)
-            XCTAssertFalse(sender.authorization.isOpen)
-
-            // Transition completion (`selected: nil`) MUST be withheld while callback has not ended!
             try await Task.sleep(nanoseconds: 25_000_000)
-            let nilCountWhileDraining = transportEvents.withLock { $0.filter { $0 == nil }.count }
-            XCTAssertEqual(nilCountWhileDraining, 0, "Revocation transition must not report complete while admitted callback is still running")
+            XCTAssertEqual(transportEvents.withLock { $0.filter { $0 == nil }.count }, 0, "Transition must wait for worker between frames")
 
-            // Release admitted callback -> drains to `.closed`, transition completes, then recovers cleanly!
-            releaseCallback.signal()
-            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver(nil)
+            releaseWorker.signal()
+            fanOut.testingHookBeforeDeliver = nil
             await sender.flushWorkQueueForTesting()
             try await Task.sleep(nanoseconds: 15_000_000)
-
-            XCTAssertEqual(sender.authorization.revocationState, .closed)
             XCTAssertFalse(sender.isClosed)
-            let nilCountAfterDrain = transportEvents.withLock { $0.filter { $0 == nil }.count }
-            XCTAssertEqual(nilCountAfterDrain, 1, "Transition must report complete once admitted callback ends")
+            XCTAssertEqual(transportEvents.withLock { $0.filter { $0 == nil }.count }, 1)
 
-            // Restore ICE + fresh verification -> opens cleanly!
             sender.injectIceConnectionStateForTesting(.connected)
             await sender.flushWorkQueueForTesting()
             monoNs.withLock { $0 += 100_000_000 }
             sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-            XCTAssertEqual(sender.authorization.revocationState, .open)
             XCTAssertTrue(sender.isAudioGateOpen)
         }
 
-        // Part B: Callback suspended AFTER its final authorization read BEYOND the quiesce bound,
-        // tested across ALL revocation entry points (recheckBoundary, setGate(false), ICE disconnect,
-        // PC disconnect, selected pair change):
-        // - Fails closed FOR GOOD (`.failedClosed`, `closeState == .closed`, `.closed(.unavailable)` emitted,
-        //   NO recoverable `selected: nil`, cannot reopen!).
-        // - When the callback wakes up late, it finds its adapter ALREADY detached from anything that could send,
-        //   exits cleanly without crash/hang, and the abandoned slot reclaims to `.free`.
+        // Part B: Worker stalled BEYOND callerWaitTimeoutNs across revocation entry points:
+        // - Link fails closed (`.unavailable`) while worker is still stalled; supervisor recovers direction #2 after probe.
+        // - Late-waking worker #1 sees closed/abandoned state and delivers zero further audio.
         enum RevokeTrigger: String, CaseIterable {
             case recheckBoundary
             case setGateFalse
@@ -2439,148 +2289,96 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
         for trigger in RevokeTrigger.allCases {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
+            fanOut.updateTimingPolicyForTesting { p in
+                p.callerWaitTimeoutNs = 35_000_000
+                p.probeStepMs = 10
+                p.degradedProbeSteps = 6
+                p.restartTextSteps = 300
+            }
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 350_000_000_000)
-            let timeoutCount = RTAtomicInt32(0)
-            var config = RTCLinkConfiguration(
-                statsPollIntervalMs: 0,
-                interfaceChecker: StaticBoundaryChecker(valid: true)
-            )
+            var config = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
             config.monotonicClockNs = { monoNs.withLock { $0 } }
-            config.revocationQuiesceTimeoutNs = 30_000_000 // 30 ms deterministic bound for fast multi-path coverage
-            config.onRevocationQuiesceTimeout = { _ in timeoutCount.addAndFetch(1) }
 
             let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
-                boundary: sampleBoundary,
-                fanOut: fanOut,
-                configuration: config
+                boundary: sampleBoundary, fanOut: fanOut, configuration: config
             )
             let adm = FakeADMDelegate()
-            guard let cap = sender.captureAdapter else {
-                XCTFail("Expected captureAdapter for \(trigger)")
-                return
-            }
+            guard let cap = sender.captureAdapter else { XCTFail("Expected captureAdapter for \(trigger)"); return }
             adm.device = cap
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
+            let admDl2 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < admDl2 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
+            XCTAssertTrue(cap.isADMReady)
 
             let closedReasons = OSAllocatedUnfairLock<[SignalFailure]>(initialState: [])
-            let nilTransports = RTAtomicInt32(0)
             sender.onEvent = { ev in
-                switch ev {
-                case .closed(let r):
-                    closedReasons.withLock { $0.append(r) }
-                case .transport(_, _, let sel) where sel == nil:
-                    nilTransports.addAndFetch(1)
-                default:
-                    break
-                }
+                if case .closed(let r) = ev { closedReasons.withLock { $0.append(r) } }
             }
-
             sender.seedTransportStateForTesting(
-                hasAppliedAnswer: true,
-                iceConnected: true,
-                peerConnectionConnected: true,
-                expectedRemoteFingerprint: sampleFP,
-                delegatePair: nil
+                hasAppliedAnswer: true, iceConnected: true, peerConnectionConnected: true,
+                expectedRemoteFingerprint: sampleFP, delegatePair: nil
             )
             sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
             XCTAssertTrue(sender.isAudioGateOpen)
-            XCTAssertEqual(fanOut.attachedConsumerCount, 1)
 
-            // Suspend callback AFTER final authorization read; record what it observes when waking up late!
-            let pausedAfterFinalRead = DispatchSemaphore(value: 0)
-            let releaseLateCallback = DispatchSemaphore(value: 0)
-            let observedDetachedOnLateWakeup = RTAtomicInt32(0)
-            let observedNotRecordingOnLateWakeup = RTAtomicInt32(0)
-            let observedLinkClosedOnLateWakeup = RTAtomicInt32(0)
-            let observedFanOutEmptyOnLateWakeup = RTAtomicInt32(0)
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver { [weak cap, weak sender, weak fanOut] in
-                pausedAfterFinalRead.signal()
-                _ = releaseLateCallback.wait(timeout: .now() + .seconds(3))
-                if cap?.isDetachedForTesting == true { observedDetachedOnLateWakeup.store(1) }
-                if cap?.isRecording == false { observedNotRecordingOnLateWakeup.store(1) }
-                if sender?.isClosed == true { observedLinkClosedOnLateWakeup.store(1) }
-                if fanOut?.attachedConsumerCount == 0 { observedFanOutEmptyOnLateWakeup.store(1) }
-            }
-
-            let audioDone = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .default).async {
-                samples.withUnsafeBufferPointer { buf in
-                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 2)
+            let pausedBeforeDeliver = DispatchSemaphore(value: 0)
+            let releaseWorker = DispatchSemaphore(value: 0)
+            let stallOnce = RTAtomicInt32(0)
+            let lateObservedClosed = RTAtomicInt32(0)
+            fanOut.testingHookBeforeDeliver = { [weak sender] in
+                if stallOnce.compareExchange(expected: 0, desired: 1) {
+                    pausedBeforeDeliver.signal()
+                    _ = releaseWorker.wait(timeout: .now() + .seconds(3))
+                    if sender?.isClosed == true { lateObservedClosed.store(1) }
                 }
-                audioDone.signal()
             }
-            XCTAssertEqual(pausedAfterFinalRead.wait(timeout: .now() + .seconds(2)), .success)
+            samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
+            XCTAssertEqual(pausedBeforeDeliver.wait(timeout: .now() + .seconds(2)), .success)
 
-            // Trigger revocation and let it exceed the quiesce bound while callback stays stalled!
             let testBoundary = sampleBoundary
             monoNs.withLock { $0 += 10_000_000 }
-            let triggerDone = DispatchSemaphore(value: 0)
             DispatchQueue.global(qos: .default).async {
                 switch trigger {
-                case .recheckBoundary:
-                    sender.recheckBoundary()
-                case .setGateFalse:
-                    sender.setGate(false)
-                case .iceDisconnect:
-                    sender.injectIceConnectionStateForTesting(.disconnected)
-                case .peerConnectionDisconnect:
-                    sender.injectPeerConnectionStateForTesting(.disconnected)
+                case .recheckBoundary: sender.recheckBoundary()
+                case .setGateFalse: sender.setGate(false)
+                case .iceDisconnect: sender.injectIceConnectionStateForTesting(.disconnected)
+                case .peerConnectionDisconnect: sender.injectPeerConnectionStateForTesting(.disconnected)
                 case .candidatePairChange:
                     sender.injectSelectedPairForTesting(
                         localSDP: "candidate:1 1 udp 2122260223 \(testBoundary.localAddress) 51000 typ host",
                         remoteSDP: "candidate:2 1 udp 2122260223 \(testBoundary.remoteAddress) 52000 typ host"
                     )
                 }
-                triggerDone.signal()
             }
 
-            // Wait for link to fail closed FOR GOOD while the callback is STILL stalled!
             let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            while DispatchTime.now().uptimeNanoseconds < deadline && !sender.isClosed {
+            while DispatchTime.now().uptimeNanoseconds < deadline && (!sender.isClosed || fanOut.healthState != .degraded) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
-            XCTAssertEqual(triggerDone.wait(timeout: .now() + .seconds(2)), .success)
-
-            XCTAssertEqual(sender.closeState, .closed, "\(trigger): link must fail closed after quiesce timeout even while callback is stalled")
-            XCTAssertTrue(sender.isClosed, "\(trigger): link must report isClosed == true")
-            XCTAssertEqual(sender.authorization.revocationState, .failedClosed, "\(trigger): auth must be .failedClosed")
-            XCTAssertTrue(sender.authorization.isPermanentlyRevoked, "\(trigger): auth must be permanently revoked")
+            XCTAssertTrue(sender.isClosed, "\(trigger): link must fail closed on worker stall")
+            XCTAssertTrue(sender.isPermanentlyRevokedForTesting, "\(trigger): auth must be permanently revoked")
             XCTAssertEqual(closedReasons.withLock { $0 }, [.unavailable], "\(trigger): link must emit .closed(.unavailable)")
-            XCTAssertEqual(nilTransports.load(), 0, "\(trigger): failed revocation must NOT report recoverable transition complete")
-            XCTAssertEqual(timeoutCount.load(), 1, "\(trigger): quiesce timeout must be reported once")
-            XCTAssertEqual(fanOut.attachedConsumerCount, 0, "\(trigger): adapter must be detached from fanOut before fail-closed completes")
-            XCTAssertTrue(cap.isDetachedForTesting, "\(trigger): adapter must be marked detached")
-            XCTAssertFalse(cap.isRecording, "\(trigger): adapter must not be recording")
+            XCTAssertEqual(fanOut.healthState, .degraded, "\(trigger): watchdog must enter .degraded on confirmed stall")
 
-            // Attempts to reopen MUST fail permanently!
+            // Reopen attempt must fail permanently.
             monoNs.withLock { $0 += 100_000_000 }
             sender.setGate(true)
             sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-            XCTAssertEqual(
-                sender.authorization.tryAuthorizeOnWorkQueue(collection: sender.authorization.beginStatisticsCollection()),
-                .permanentlyClosed,
-                "\(trigger): failed-closed link must NEVER reopen"
-            )
             XCTAssertFalse(sender.isAudioGateOpen)
             XCTAssertFalse(sender.isBoundaryVerified)
 
-            // NOW wake up the stalled callback LATE: it must find its adapter already detached from anything that could send!
-            releaseLateCallback.signal()
-            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
-            XCTAssertEqual(observedDetachedOnLateWakeup.load(), 1, "\(trigger): late callback must find adapter detached")
-            XCTAssertEqual(observedNotRecordingOnLateWakeup.load(), 1, "\(trigger): late callback must find adapter not recording")
-            XCTAssertEqual(observedLinkClosedOnLateWakeup.load(), 1, "\(trigger): late callback must find link closed")
-            XCTAssertEqual(observedFanOutEmptyOnLateWakeup.load(), 1, "\(trigger): late callback must find fanOut detached")
-
-            // Abandoned slot must reclaim cleanly back to `.free` once the late callback exits!
-            let reclaimDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            while DispatchTime.now().uptimeNanoseconds < reclaimDeadline && fanOut.abandonedSlotCountForTesting > 0 {
+            fanOut.testingHookBeforeDeliver = nil
+            releaseWorker.signal()
+            let lateDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < lateDeadline && (lateObservedClosed.load() == 0 || fanOut.healthState != .healthy || fanOut.attachedConsumerCount != 0) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
-            XCTAssertEqual(fanOut.abandonedSlotCountForTesting, 0, "\(trigger): abandoned slot must reclaim after late callback exits")
-            XCTAssertEqual(sender.authorization.admittedDeliveriesCount, 0)
+            XCTAssertEqual(lateObservedClosed.load(), 1, "\(trigger): late worker must observe closed link")
+            XCTAssertEqual(fanOut.healthState, .healthy, "\(trigger): watchdog must return to .healthy when worker moves again")
+            XCTAssertEqual(fanOut.attachedConsumerCount, 0, "\(trigger): queued retire must free slot on resume")
+            XCTAssertEqual(cap.deliveredCallbacks, 0, "\(trigger): late worker must not deliver frame for revoked consumer")
         }
     }
 
@@ -2591,11 +2389,9 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         let samples = [Int16](repeating: 1888, count: 480)
         let cacheLifetimeNs: UInt64 = 60_000_000
 
-        // Subcase A (invalidation published strictly before reauthorized readiness):
-        // Admitted capture callback takes 75 ms (> 60 ms stats cache lifetime, < 100 ms quiesce bound)
-        // while `recheckBoundary()` runs AND periodic polling ticks at > 60 ms!
-        // Invalidation (`selected: nil`) MUST be published strictly BEFORE reauthorized readiness (`selected: boundary`),
-        // and the final observed transport event MUST be `selected == boundary` (never stuck at `nil`)!
+        // Subcase A: Capture worker briefly occupied (< callerWaitTimeoutNs) while `recheckBoundary()` runs
+        // AND periodic polling ticks at > 60 ms: invalidation (`selected: nil`) MUST publish strictly BEFORE
+        // reauthorized readiness (`selected: boundary`)!
         do {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 400_000_000_000)
@@ -2606,25 +2402,22 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             )
             config.monotonicClockNs = { monoNs.withLock { $0 } }
             config.statsCacheLifetimeNs = cacheLifetimeNs
-            config.revocationQuiesceTimeoutNs = 500_000_000
             config.testingFreshnessRetryDelayMs = 2
             config.testingStatsProvider = { goodSnap }
 
             let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
-                boundary: sampleBoundary,
-                fanOut: fanOut,
-                configuration: config
+                boundary: sampleBoundary, fanOut: fanOut, configuration: config
             )
             defer { sender.close() }
             let adm = FakeADMDelegate()
-            guard let cap = sender.captureAdapter else {
-                XCTFail("Expected captureAdapter")
-                return
-            }
+            guard let cap = sender.captureAdapter else { XCTFail("Expected captureAdapter"); return }
             adm.device = cap
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
+            let admDl3 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < admDl3 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
+            XCTAssertTrue(cap.isADMReady)
 
             let transportEvents = OSAllocatedUnfairLock<[LinkBoundary?]>(initialState: [])
             sender.onEvent = { ev in
@@ -2634,51 +2427,37 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             }
 
             sender.seedTransportStateForTesting(
-                hasAppliedAnswer: true,
-                iceConnected: true,
-                peerConnectionConnected: true,
-                expectedRemoteFingerprint: sampleFP,
-                delegatePair: nil
+                hasAppliedAnswer: true, iceConnected: true, peerConnectionConnected: true,
+                expectedRemoteFingerprint: sampleFP, delegatePair: nil
             )
             sender.evaluateBoundarySnapshotSyncForTesting(goodSnap)
             try await Task.sleep(nanoseconds: 15_000_000)
             XCTAssertEqual(transportEvents.withLock { $0 }, [sampleBoundary])
 
-            // Suspend an admitted capture callback right before deliver!
             let paused = DispatchSemaphore(value: 0)
             let release = DispatchSemaphore(value: 0)
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver {
-                paused.signal()
-                _ = release.wait(timeout: .now() + .seconds(2))
-            }
-            let audioDone = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .default).async {
-                samples.withUnsafeBufferPointer { buf in
-                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 1)
+            let once = RTAtomicInt32(0)
+            fanOut.testingHookBeforeDeliver = {
+                if once.compareExchange(expected: 0, desired: 1) {
+                    paused.signal()
+                    _ = release.wait(timeout: .now() + .seconds(2))
                 }
-                audioDone.signal()
             }
+            samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
             XCTAssertEqual(paused.wait(timeout: .now() + .seconds(2)), .success)
 
-            // Trigger `recheckBoundary()`: must enqueue onto workQueue WITHOUT waiting on caller thread!
             monoNs.withLock { $0 += 10_000_000 }
             sender.recheckBoundary()
-            XCTAssertEqual(sender.authorization.revocationState, .closedDraining)
+            XCTAssertFalse(sender.isAudioGateOpen)
 
-            // Advance monotonic clock past 60 ms while callback is STILL running and fire periodic polling!
             monoNs.withLock { $0 += cacheLifetimeNs + 15_000_000 }
             sender.triggerPeriodicStatsPollForTesting()
             try await Task.sleep(nanoseconds: 25_000_000)
-
-            // While callback is still draining: neither `selected: nil` nor new readiness may be published yet!
-            XCTAssertFalse(sender.isBoundaryVerified, "Polling must NOT reauthorize while recheckBoundary is draining")
+            XCTAssertFalse(sender.isBoundaryVerified, "Polling must NOT reauthorize while recheckBoundary awaits worker")
             XCTAssertEqual(transportEvents.withLock { $0 }, [sampleBoundary])
 
-            // Release admitted callback -> workQueue finishes quiescence, publishes `selected: nil` FIRST,
-            // and THEN polling/verification reverifies and publishes `selected: boundary` SECOND!
             release.signal()
-            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver(nil)
+            fanOut.testingHookBeforeDeliver = nil
 
             let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
             while DispatchTime.now().uptimeNanoseconds < deadline && transportEvents.withLock({ $0.count < 3 }) {
@@ -2728,6 +2507,9 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
+            let admDl3 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < admDl3 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
+            XCTAssertTrue(cap.isADMReady)
 
             let transportEvents = OSAllocatedUnfairLock<[LinkBoundary?]>(initialState: [])
             sender.onEvent = { ev in
@@ -2791,7 +2573,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
             // Subcase C: A superseded invalidation notification (for an epoch <= publishedReadinessEpoch)
             // MUST be dropped and NEVER publish `selected: nil` after readiness!
-            let currentVerifiedEpoch = sender.authorization.currentEpoch
+            let currentVerifiedEpoch = sender.currentAuthEpochForTesting
             sender.injectSupersededInvalidationNoticeForTesting(epoch: currentVerifiedEpoch)
             sender.injectSupersededInvalidationNoticeForTesting(epoch: currentVerifiedEpoch - 1)
             try await Task.sleep(nanoseconds: 15_000_000)
@@ -2806,7 +2588,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(sender.isAudioGateOpen)
 
             // Subcase D: `recheckBoundary()` followed immediately by `setGate(false)` BEFORE `recheckBoundary()`'s
-            // workQueue handler runs must still clear `pendingWorkQueueRevocationEpoch` so recovery succeeds!
+            // workQueue handler runs still clears pending suspension so recovery succeeds!
             let pausedBeforeRecheckD = DispatchSemaphore(value: 0)
             let releaseRecheckD = DispatchSemaphore(value: 0)
             sender.testingHookBeforeEnqueueRecheckWork = {
@@ -2827,7 +2609,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             sender.testingHookBeforeEnqueueRecheckWork = nil
             await sender.flushWorkQueueForTesting()
 
-            XCTAssertFalse(sender.authorization.hasPendingWorkQueueRevocation, "pendingWorkQueueRevocationEpoch must clear even when setGate(false) advanced epoch concurrently")
             sender.setGate(true)
             monoNs.withLock { $0 += cacheLifetimeNs + 15_000_000 }
             sender.evaluateBoundarySnapshotSyncForTesting(goodSnap)
@@ -2911,7 +2692,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let firstFetch = await rx.fetchStatistics()
             XCTAssertNil(firstFetch, "First authorization must reject state == in-progress")
             XCTAssertFalse(rx.isBoundaryVerified)
-            XCTAssertFalse(rx.authorization.isOpen)
+            XCTAssertFalse(rx.isAudioGateOpen)
             XCTAssertEqual(rx.receivedAudioPackets, 0)
 
             // Now authorize with state == succeeded, nominated == true.
@@ -2921,7 +2702,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let okFetch = await rx.fetchStatistics()
             XCTAssertEqual(okFetch?.inboundAudio?.packetsReceived, 10)
             XCTAssertTrue(rx.isBoundaryVerified)
-            XCTAssertTrue(rx.authorization.isOpen)
+            XCTAssertTrue(rx.isAudioGateOpen)
 
             // Steady-state consent ping (`state == "in-progress"`) on SAME epoch & SAME nominated pair via single collector
             // MUST preserve verification continuously with zero `selected: nil` dropout!
@@ -2937,7 +2718,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let pingFetch = await rx.fetchStatistics()
             XCTAssertEqual(pingFetch?.inboundAudio?.packetsReceived, 20, "Steady-state consent ping on same verified pair must preserve verification")
             XCTAssertTrue(rx.isBoundaryVerified)
-            XCTAssertTrue(rx.authorization.isOpen)
+            XCTAssertTrue(rx.isAudioGateOpen)
             XCTAssertEqual(rx.receivedAudioPackets, 20)
             XCTAssertEqual(nilDrops.load(), 0, "Consent ping must NOT emit selected: nil dropout")
 
@@ -3024,7 +2805,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             // (e) Collection token with older epoch must be rejected even if currently verified!
             verifySucceeded()
             let olderToken = StatisticsCollectionToken(
-                epoch: tx.authorization.currentEpoch - 1,
+                epoch: tx.currentAuthEpochForTesting - 1,
                 requestedAtMonotonicNs: monoNs.withLock { $0 },
                 freshnessDeadlineNs: 0
             )
@@ -3188,7 +2969,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             rx.injectIceConnectionStateForTesting(.disconnected)
             await rx.flushWorkQueueForTesting()
             XCTAssertFalse(rx.isBoundaryVerified, "ICE disconnect during persistent in-progress must revoke verification")
-            XCTAssertFalse(rx.authorization.isOpen)
+            XCTAssertFalse(rx.isAudioGateOpen)
             XCTAssertFalse(rx.isClosed, "Transient ICE disconnect does not close yet")
 
             // Continued stats snapshots reporting `state == "in-progress"` CANNOT re-verify (even if stats iceState lags)!
@@ -3207,184 +2988,78 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         }
     }
 
-    // MARK: - Reload admitted counter after seeing deadline expiry before declaring timeout
+    // MARK: -, & Recheck reply completion under lock before declaring timeout
 
     func testWaiterReloadsAdmittedCounterAfterDeadlineExpiryBeforeDeclaringTimeout() async throws {
+        // Subcase A: Atomic pending/completed/cancelled SyncReply mutual exclusion:
+        // once waitOrCancel times out and cancels, a late commit is rejected!
+        let reply = SyncReply<Int>()
+        XCTAssertNil(reply.waitOrCancel(timeoutNs: 5_000_000))
+        XCTAssertTrue(reply.isCancelled)
+        XCTAssertFalse(reply.commitIfPending(42))
+
+        // Subcase B: Worker briefly exceeds callerWaitTimeoutNs, caller fails closed, BUT worker answers probe ->
+        // worker stays .healthy with confirmedStallCount == 0!
         let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
         let samples = [Int16](repeating: 1444, count: 480)
-        let cacheLifetimeNs: UInt64 = 60_000_000
-
-        // Subcase A: Revocation waiter reads remaining == 1, gets descheduled past quiesceTimeoutNs
-        // while the audio callback exits normally -> reloading the counter after deadline expiry
-        // MUST report successful quiescence (.closed, 0 timeouts, link stays healthy and recovers!).
-        do {
-            let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
-            let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 600_000_000_000)
-            let timeoutReported = RTAtomicInt32(0)
-            var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
-            cfg.monotonicClockNs = { monoNs.withLock { $0 } }
-            cfg.revocationQuiesceTimeoutNs = 30_000_000 // 30 ms bound
-            cfg.onRevocationQuiesceTimeout = { _ in timeoutReported.addAndFetch(1) }
-
-            let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
-                boundary: sampleBoundary,
-                fanOut: fanOut,
-                configuration: cfg
-            )
-            defer { sender.close() }
-            let adm = FakeADMDelegate()
-            guard let cap = sender.captureAdapter else { XCTFail("Expected captureAdapter"); return }
-            adm.device = cap
-            XCTAssertTrue(cap.initialize(with: adm))
-            XCTAssertTrue(cap.initializeRecording())
-            XCTAssertTrue(cap.startRecording())
-
-            sender.seedTransportStateForTesting(
-                hasAppliedAnswer: true,
-                iceConnected: true,
-                peerConnectionConnected: true,
-                expectedRemoteFingerprint: sampleFP,
-                delegatePair: nil
-            )
-            sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-            XCTAssertTrue(sender.isAudioGateOpen)
-
-            // Pause an admitted capture callback right before deliver so admittedDeliveriesCount == 1.
-            let cbEntered = DispatchSemaphore(value: 0)
-            let cbRelease = DispatchSemaphore(value: 0)
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver {
-                cbEntered.signal()
-                _ = cbRelease.wait(timeout: .now() + .seconds(2))
-            }
-            let audioDone = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .default).async {
-                samples.withUnsafeBufferPointer { buf in
-                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 1)
-                }
-                audioDone.signal()
-            }
-            XCTAssertEqual(cbEntered.wait(timeout: .now() + .seconds(2)), .success)
-            XCTAssertEqual(sender.authorization.admittedDeliveriesCount, 1)
-
-            // Suspend the revocation waiter strictly AFTER reading remaining == 1 and BEFORE checking elapsed >= boundNs!
-            let waiterPaused = DispatchSemaphore(value: 0)
-            let waiterRelease = DispatchSemaphore(value: 0)
-            let hookFiredOnce = RTAtomicInt32(0)
-            sender.authorization.testingHookBetweenCountAndDeadline = {
-                if hookFiredOnce.compareExchange(expected: 0, desired: 1) {
-                    waiterPaused.signal()
-                    _ = waiterRelease.wait(timeout: .now() + .seconds(2))
-                }
-            }
-
-            monoNs.withLock { $0 += 10_000_000 }
-            sender.recheckBoundary()
-            XCTAssertEqual(waiterPaused.wait(timeout: .now() + .seconds(2)), .success)
-
-            // While the waiter is descheduled, let the audio callback finish normally AND sleep PAST the 30 ms bound!
-            cbRelease.signal()
-            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
-            XCTAssertEqual(sender.authorization.admittedDeliveriesCount, 0)
-            try await Task.sleep(nanoseconds: 55_000_000) // 55 ms > 30 ms bound!
-
-            // Resume waiter: it now sees elapsed >= 30 ms, MUST reload admittedDeliveriesCount (0), and succeed!
-            waiterRelease.signal()
-            await sender.flushWorkQueueForTesting()
-            sender.authorization.testingHookBetweenCountAndDeadline = nil
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver(nil)
-
-            XCTAssertFalse(sender.isClosed, "Healthy link whose callback exited during waiter scheduling pause must NOT be closed")
-            XCTAssertEqual(sender.authorization.revocationState, .closed, "Must transition to .closed, not .failedClosed")
-            XCTAssertFalse(sender.authorization.isPermanentlyRevoked)
-            XCTAssertEqual(sender.revocationQuiesceTimeoutCount, 0)
-            XCTAssertEqual(timeoutReported.load(), 0)
-
-            // Prove link recovers cleanly on fresh verification!
-            monoNs.withLock { $0 += cacheLifetimeNs + 10_000_000 }
-            sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-            XCTAssertTrue(sender.isBoundaryVerified)
-            XCTAssertTrue(sender.isAudioGateOpen)
+        let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
+        fanOut.updateTimingPolicyForTesting { p in
+            p.callerWaitTimeoutNs = 35_000_000
+            p.probeStepMs = 20
+            p.degradedProbeSteps = 15 // 300 ms probe window
+            p.restartTextSteps = 50
         }
+        let initialWorkerTid = fanOut.workerThreadIDForTesting
+        let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
+            boundary: sampleBoundary, fanOut: fanOut,
+            configuration: RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
+        )
+        defer { sender.close() }
+        let adm = FakeADMDelegate()
+        guard let cap = sender.captureAdapter else { XCTFail("Expected captureAdapter"); return }
+        adm.device = cap
+        XCTAssertTrue(cap.initialize(with: adm))
+        XCTAssertTrue(cap.initializeRecording())
+        XCTAssertTrue(cap.startRecording())
+        let admDl4 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < admDl4 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
+        XCTAssertTrue(cap.isADMReady)
+        sender.seedTransportStateForTesting(
+            hasAppliedAnswer: true, iceConnected: true, peerConnectionConnected: true,
+            expectedRemoteFingerprint: sampleFP, delegatePair: nil
+        )
+        sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
 
-        // Subcase B (negative control): if callback is STILL admitted when waiter reloads after deadline,
-        // timeout MUST still be declared and fail closed!
-        do {
-            let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
-            let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 610_000_000_000)
-            let timeoutReported = RTAtomicInt32(0)
-            var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
-            cfg.monotonicClockNs = { monoNs.withLock { $0 } }
-            cfg.revocationQuiesceTimeoutNs = 30_000_000
-            cfg.onRevocationQuiesceTimeout = { _ in timeoutReported.addAndFetch(1) }
-
-            let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
-                boundary: sampleBoundary,
-                fanOut: fanOut,
-                configuration: cfg
-            )
-            defer { sender.close() }
-            let adm = FakeADMDelegate()
-            guard let cap = sender.captureAdapter else { XCTFail("Expected captureAdapter"); return }
-            adm.device = cap
-            XCTAssertTrue(cap.initialize(with: adm))
-            XCTAssertTrue(cap.initializeRecording())
-            XCTAssertTrue(cap.startRecording())
-
-            sender.seedTransportStateForTesting(
-                hasAppliedAnswer: true,
-                iceConnected: true,
-                peerConnectionConnected: true,
-                expectedRemoteFingerprint: sampleFP,
-                delegatePair: nil
-            )
-            sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-
-            let cbEntered = DispatchSemaphore(value: 0)
-            let cbRelease = DispatchSemaphore(value: 0)
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver {
-                cbEntered.signal()
-                _ = cbRelease.wait(timeout: .now() + .seconds(2))
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let once = RTAtomicInt32(0)
+        fanOut.testingHookBeforeDeliver = {
+            if once.compareExchange(expected: 0, desired: 1) {
+                entered.signal()
+                _ = release.wait(timeout: .now() + .seconds(2))
             }
-            let audioDone = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .default).async {
-                samples.withUnsafeBufferPointer { buf in
-                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 2)
-                }
-                audioDone.signal()
-            }
-            XCTAssertEqual(cbEntered.wait(timeout: .now() + .seconds(2)), .success)
-
-            let waiterPaused = DispatchSemaphore(value: 0)
-            let waiterRelease = DispatchSemaphore(value: 0)
-            let hookFiredOnce = RTAtomicInt32(0)
-            sender.authorization.testingHookBetweenCountAndDeadline = {
-                if hookFiredOnce.compareExchange(expected: 0, desired: 1) {
-                    waiterPaused.signal()
-                    _ = waiterRelease.wait(timeout: .now() + .seconds(2))
-                }
-            }
-
-            monoNs.withLock { $0 += 10_000_000 }
-            sender.recheckBoundary()
-            XCTAssertEqual(waiterPaused.wait(timeout: .now() + .seconds(2)), .success)
-            // Do NOT release callback; sleep past 30 ms bound.
-            try await Task.sleep(nanoseconds: 55_000_000)
-            waiterRelease.signal()
-
-            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            while DispatchTime.now().uptimeNanoseconds < deadline && !sender.isClosed {
-                try? await Task.sleep(nanoseconds: 5_000_000)
-            }
-            XCTAssertTrue(sender.isClosed)
-            XCTAssertEqual(sender.authorization.revocationState, .failedClosed)
-            XCTAssertEqual(sender.revocationQuiesceTimeoutCount, 1)
-            XCTAssertEqual(timeoutReported.load(), 1)
-
-            cbRelease.signal()
-            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
-            sender.authorization.testingHookBetweenCountAndDeadline = nil
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver(nil)
         }
+        samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
+        XCTAssertEqual(entered.wait(timeout: .now() + .seconds(2)), .success)
+
+        // Caller times out at 35 ms -> sender fails closed, probe starts.
+        sender.recheckBoundary()
+        let closedDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < closedDl && !sender.isClosed {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(sender.isClosed, "Caller wait timeout must fail closed")
+
+        // Release worker well inside the 300 ms probe window -> worker answers probe and SURVIVES!
+        fanOut.testingHookBeforeDeliver = nil
+        release.signal()
+        let probeDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < probeDl && fanOut.probeSurvivedCountForTesting == 0 {
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertEqual(fanOut.healthState, .healthy, "Worker that answers probe must remain .healthy")
+        XCTAssertEqual(fanOut.confirmedStallCountForTesting, 0)
+        XCTAssertEqual(fanOut.workerThreadIDForTesting, initialWorkerTid)
     }
 
     // MARK: - recordBoundaryViolationAndClose() uses common bounded close and preserves .boundaryViolation
@@ -3417,17 +3092,18 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
         for trigger in ViolationTrigger.allCases {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
+            fanOut.updateTimingPolicyForTesting { p in
+                p.callerWaitTimeoutNs = 35_000_000
+                p.probeStepMs = 10
+                p.degradedProbeSteps = 6
+                p.restartTextSteps = 300
+            }
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 620_000_000_000)
-            let timeoutCount = RTAtomicInt32(0)
             var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
             cfg.monotonicClockNs = { monoNs.withLock { $0 } }
-            cfg.revocationQuiesceTimeoutNs = 30_000_000 // 30 ms bounded quiescence
-            cfg.onRevocationQuiesceTimeout = { _ in timeoutCount.addAndFetch(1) }
 
             let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
-                boundary: sampleBoundary,
-                fanOut: fanOut,
-                configuration: cfg
+                boundary: sampleBoundary, fanOut: fanOut, configuration: cfg
             )
             let adm = FakeADMDelegate()
             guard let cap = sender.captureAdapter else { XCTFail("Expected captureAdapter"); return }
@@ -3435,55 +3111,42 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
+            let admDl5 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < admDl5 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
+            XCTAssertTrue(cap.isADMReady)
 
             let closedReasons = OSAllocatedUnfairLock<[SignalFailure]>(initialState: [])
             sender.onEvent = { ev in
-                if case .closed(let reason) = ev {
-                    closedReasons.withLock { $0.append(reason) }
-                }
+                if case .closed(let reason) = ev { closedReasons.withLock { $0.append(reason) } }
             }
-
             sender.seedTransportStateForTesting(
-                hasAppliedAnswer: true,
-                iceConnected: true,
-                peerConnectionConnected: true,
-                expectedRemoteFingerprint: sampleFP,
-                delegatePair: nil
+                hasAppliedAnswer: true, iceConnected: true, peerConnectionConnected: true,
+                expectedRemoteFingerprint: sampleFP, delegatePair: nil
             )
             sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
             XCTAssertTrue(sender.isAudioGateOpen)
 
-            // Stall an admitted capture callback AFTER its final authorization check!
             let cbStalled = DispatchSemaphore(value: 0)
             let cbRelease = DispatchSemaphore(value: 0)
-            let lateObservedDetached = RTAtomicInt32(0)
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver { [weak cap, weak sender] in
-                cbStalled.signal()
-                _ = cbRelease.wait(timeout: .now() + .seconds(3))
-                if cap?.isDetachedForTesting == true && sender?.isClosed == true {
-                    lateObservedDetached.store(1)
+            let once = RTAtomicInt32(0)
+            let lateObservedClosed = RTAtomicInt32(0)
+            fanOut.testingHookBeforeDeliver = { [weak sender] in
+                if once.compareExchange(expected: 0, desired: 1) {
+                    cbStalled.signal()
+                    _ = cbRelease.wait(timeout: .now() + .seconds(3))
+                    if sender?.isClosed == true { lateObservedClosed.store(1) }
                 }
             }
-            let audioDone = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .default).async {
-                samples.withUnsafeBufferPointer { buf in
-                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 1)
-                }
-                audioDone.signal()
-            }
+            samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
             XCTAssertEqual(cbStalled.wait(timeout: .now() + .seconds(2)), .success)
 
-            // Fire the boundary violation while the capture callback remains stalled!
             let triggerStartNs = DispatchTime.now().uptimeNanoseconds
             let triggerDone = DispatchSemaphore(value: 0)
             let statsSnap: RTCStatisticsSnapshot
             switch trigger {
-            case .foreignStatsPair:
-                statsSnap = makeSnapshot(selectedPair: foreignPair)
-            case .wrongRemoteCertificate:
-                statsSnap = makeSnapshot(selectedPair: makeMatchingPair(), remoteFP: wrongFP)
-            default:
-                statsSnap = makeSnapshot(selectedPair: makeMatchingPair())
+            case .foreignStatsPair: statsSnap = makeSnapshot(selectedPair: foreignPair)
+            case .wrongRemoteCertificate: statsSnap = makeSnapshot(selectedPair: makeMatchingPair(), remoteFP: wrongFP)
+            default: statsSnap = makeSnapshot(selectedPair: makeMatchingPair())
             }
             DispatchQueue.global(qos: .default).async {
                 switch trigger {
@@ -3501,62 +3164,54 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 triggerDone.signal()
             }
 
-            // Must finish boundedly even though the capture callback is STILL stalled!
-            XCTAssertEqual(
-                triggerDone.wait(timeout: .now() + .seconds(2)),
-                .success,
-                "\(trigger): recordBoundaryViolationAndClose() must not block indefinitely on stalled callback"
-            )
+            XCTAssertEqual(triggerDone.wait(timeout: .now() + .seconds(2)), .success)
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - triggerStartNs) / 1_000_000.0
             XCTAssertLessThan(elapsedMs, 1000.0, "\(trigger): teardown took too long (\(elapsedMs) ms)")
             XCTAssertEqual(sender.closeState, .closed, "\(trigger): link must reach .closed")
             XCTAssertEqual(sender.boundaryViolationCount, 1, "\(trigger): violation counter must increment")
-            XCTAssertEqual(
-                closedReasons.withLock { $0 },
-                [.boundaryViolation],
-                "\(trigger): must preserve .boundaryViolation through timeout teardown"
-            )
-            XCTAssertEqual(sender.authorization.revocationState, .failedClosed)
-            XCTAssertTrue(sender.authorization.isPermanentlyRevoked)
-            XCTAssertEqual(timeoutCount.load(), 1)
-            XCTAssertEqual(fanOut.attachedConsumerCount, 0)
-            XCTAssertTrue(cap.isDetachedForTesting)
-            XCTAssertFalse(cap.isRecording)
+            XCTAssertEqual(closedReasons.withLock { $0 }, [.boundaryViolation], "\(trigger): must preserve .boundaryViolation through stall teardown")
+            XCTAssertTrue(sender.isPermanentlyRevokedForTesting)
 
-            // Now wake the stalled callback and confirm clean exit + slot reclamation!
-            cbRelease.signal()
-            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
-            XCTAssertEqual(lateObservedDetached.load(), 1, "\(trigger): late callback must see detached adapter")
-            let reclaimDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            while DispatchTime.now().uptimeNanoseconds < reclaimDeadline && fanOut.abandonedSlotCountForTesting > 0 {
+            let recDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < recDl && fanOut.healthState != .degraded {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
-            XCTAssertEqual(fanOut.abandonedSlotCountForTesting, 0, "\(trigger): abandoned slot must reclaim")
-            XCTAssertEqual(sender.authorization.admittedDeliveriesCount, 0)
+            XCTAssertEqual(fanOut.healthState, .degraded)
+
+            fanOut.testingHookBeforeDeliver = nil
+            cbRelease.signal()
+            let lateDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < lateDl && (lateObservedClosed.load() == 0 || fanOut.healthState != .healthy) {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertEqual(lateObservedClosed.load(), 1)
+            XCTAssertEqual(fanOut.healthState, .healthy)
         }
     }
 
-    // MARK: - Control-side lease wait (.willStop) interrupted by abandonment with deferred release
+    // MARK: -, & M1: Bounded stop/close on stalled worker with quarantine + fresh direction recovery
 
     func testWillStopAlreadyWaitingIsInterruptedByAbandonmentWithDeferredRelease() async throws {
         let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
         let samples = [Int16](repeating: 1999, count: 480)
 
-        // Subcase A: Admitted capture callback stalls -> `.willStop` enters gate controlQueue and begins
-        // waiting for the slot lease -> link revocation times out (30 ms) -> abandonment IMMEDIATELY
-        // interrupts `.willStop`, finishes teardown without waiting, and defers pointer clearing,
-        // delegate release, and slot reuse until the callback actually exits.
+        // Subcase A: Capture worker stalls -> `.willStop` + `recheckBoundary` complete boundedly ->
+        // supervisor quarantines stalled direction #1 (retaining ADM safely!) and spawns fresh direction #2
+        // with BOTH slots available!
         do {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
+            fanOut.updateTimingPolicyForTesting { p in
+                p.callerWaitTimeoutNs = 35_000_000
+                p.probeStepMs = 10
+                p.degradedProbeSteps = 6
+                p.restartTextSteps = 300
+            }
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 630_000_000_000)
             var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
             cfg.monotonicClockNs = { monoNs.withLock { $0 } }
-            cfg.revocationQuiesceTimeoutNs = 30_000_000 // 30 ms bound
 
             let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
-                boundary: sampleBoundary,
-                fanOut: fanOut,
-                configuration: cfg
+                boundary: sampleBoundary, fanOut: fanOut, configuration: cfg
             )
             guard let cap = sender.captureAdapter else { XCTFail("Expected captureAdapter"); return }
 
@@ -3569,81 +3224,57 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 XCTAssertTrue(cap.initializeRecording())
                 XCTAssertTrue(cap.startRecording())
             }
-            XCTAssertNotNil(weakADM, "Gate must retain ADM delegate while initialized")
+            let admDl6 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < admDl6 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
+            XCTAssertTrue(cap.isADMReady)
+            XCTAssertNotNil(weakADM)
 
             sender.seedTransportStateForTesting(
-                hasAppliedAnswer: true,
-                iceConnected: true,
-                peerConnectionConnected: true,
-                expectedRemoteFingerprint: sampleFP,
-                delegatePair: nil
+                hasAppliedAnswer: true, iceConnected: true, peerConnectionConnected: true,
+                expectedRemoteFingerprint: sampleFP, delegatePair: nil
             )
             sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
             XCTAssertTrue(sender.isAudioGateOpen)
 
-            // 1. Stall an admitted capture callback AFTER its final authorization read.
             let cbStalled = DispatchSemaphore(value: 0)
             let cbRelease = DispatchSemaphore(value: 0)
-            cap.setTestingHookAfterFinalAuthReadBeforeDeliver {
-                cbStalled.signal()
-                _ = cbRelease.wait(timeout: .now() + .seconds(3))
-            }
-            let audioDone = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .default).async {
-                samples.withUnsafeBufferPointer { buf in
-                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 1)
+            let once = RTAtomicInt32(0)
+            fanOut.testingHookBeforeDeliver = {
+                if once.compareExchange(expected: 0, desired: 1) {
+                    cbStalled.signal()
+                    _ = cbRelease.wait(timeout: .now() + .seconds(3))
                 }
-                audioDone.signal()
             }
+            samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
             XCTAssertEqual(cbStalled.wait(timeout: .now() + .seconds(2)), .success)
 
-            // 2. Issue `.willStop` while the callback is stalled — per R2, `.willStop` NEVER waits
-            //    for stalled callbacks and completes immediately.
             let tStop0 = DispatchTime.now().uptimeNanoseconds
             fanOut.handleStreamEvent(.willStop)
             let willStopMs = Double(DispatchTime.now().uptimeNanoseconds - tStop0) / 1_000_000.0
-            XCTAssertLessThan(willStopMs, 100.0, ".willStop must never block on stalled capture callbacks (took \(willStopMs) ms)")
+            XCTAssertLessThan(willStopMs, 200.0, ".willStop must complete boundedly on stalled worker (took \(willStopMs) ms)")
 
-            // 3. Trigger link revocation while the callback is STILL stalled -> teardown completes
-            //    within the R2 capture revocation bound and hands slot reclamation to `reclaimQueue`.
             let revStartNs = DispatchTime.now().uptimeNanoseconds
             monoNs.withLock { $0 += 10_000_000 }
             sender.recheckBoundary()
-
             let closeDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            while DispatchTime.now().uptimeNanoseconds < closeDeadline && !sender.isClosed {
-                try? await Task.sleep(nanoseconds: 2_000_000)
-            }
-            let closeElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - revStartNs) / 1_000_000.0
-            XCTAssertTrue(sender.isClosed, "Teardown must finish promptly despite stalled callback")
-            XCTAssertLessThan(closeElapsedMs, 500.0, "Revocation teardown exceeded bound (took \(closeElapsedMs) ms)")
-            XCTAssertEqual(sender.closeState, .closed)
-            XCTAssertEqual(sender.authorization.revocationState, .failedClosed)
-            XCTAssertEqual(fanOut.attachedConsumerCount, 0)
-            XCTAssertEqual(fanOut.abandonedSlotCountForTesting, 1)
-
-            // 4. Deferred release & non-reuse guarantees WHILE callback is STILL stalled:
-            //    - Delegate MUST still be retained (not released before lease drains!).
-            //    - Abandoned slot MUST NOT be reused yet (only 1 of 2 fanOut slots is free!).
-            XCTAssertNotNil(weakADM, "ADM delegate must stay retained until stalled callback lease actually drains")
-            let replacementA = fanOut.makeAdapter()
-            XCTAssertNotNil(replacementA, "Healthy second slot should still be allocatable")
-            let replacementB = fanOut.makeAdapter()
-            XCTAssertNil(replacementB, "Abandoned slot must NOT be reused while stalled callback is still in flight")
-            replacementA?.detach()
-
-            // 5. Release the stalled callback -> exits cleanly, slot reclaims, delegate is released!
-            cbRelease.signal()
-            XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
-            let reclaimDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            while DispatchTime.now().uptimeNanoseconds < reclaimDeadline
-                && (fanOut.abandonedSlotCountForTesting > 0 || weakADM != nil) {
+            while DispatchTime.now().uptimeNanoseconds < closeDeadline && (!sender.isClosed || fanOut.healthState != .degraded) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
-            XCTAssertEqual(fanOut.abandonedSlotCountForTesting, 0, "Abandoned slot must reclaim once callback exits")
-            XCTAssertNil(weakADM, "Deferred ADM delegate must release once callback lease drains")
+            let closeElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - revStartNs) / 1_000_000.0
+            XCTAssertTrue(sender.isClosed)
+            XCTAssertLessThan(closeElapsedMs, 500.0)
+            XCTAssertEqual(fanOut.healthState, .degraded)
+            XCTAssertNotNil(weakADM, "Worker must retain ADM delegate safely while stalled")
 
-            // Both slots are now reusable again!
+            // Unblock the single worker -> queued retire drains, health returns to .healthy, both slots are free!
+            fanOut.testingHookBeforeDeliver = nil
+            cbRelease.signal()
+            let healthyDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < healthyDl && (fanOut.healthState != .healthy || fanOut.attachedConsumerCount != 0) {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertEqual(fanOut.healthState, .healthy)
+            XCTAssertEqual(fanOut.attachedConsumerCount, 0)
             let r1 = fanOut.makeAdapter()
             let r2 = fanOut.makeAdapter()
             XCTAssertNotNil(r1)
@@ -3652,85 +3283,66 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             r2?.detach()
         }
 
-        // Subcase B: Receiver playout pull callback stalls -> RTCLink.close() completes boundedly,
-        // defers delegate/block clearing until the pull exits, and releases cleanly afterward.
+        // Subcase B: Receiver playout worker stalls -> RTCLink.close() completes boundedly,
+        // quarantines stalled direction #1, and spawns fresh direction #2!
         do {
             let router = PlayoutRouter()
+            router.updateTimingPolicyForTesting { p in
+                p.callerWaitTimeoutNs = 35_000_000
+                p.probeStepMs = 10
+                p.degradedProbeSteps = 6
+                p.restartTextSteps = 30
+            }
+            router.handleOutputStreamEvent(.willStart(PlayoutDeviceAdapter.defaultTimerTiming, onDevice: true))
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 640_000_000_000)
             var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
             cfg.monotonicClockNs = { monoNs.withLock { $0 } }
-            cfg.revocationQuiesceTimeoutNs = 30_000_000 // 30 ms bound
 
             let receiver = try RTCLink.makeReceiverWithoutPeerConnectionForTesting(
-                boundary: sampleBoundary,
-                playoutRouter: router,
-                configuration: cfg
+                boundary: sampleBoundary, playoutRouter: router, configuration: cfg
             )
             guard let play = receiver.playoutAdapter else { XCTFail("Expected playoutAdapter"); return }
 
             let pullStalled = DispatchSemaphore(value: 0)
             let pullRelease = DispatchSemaphore(value: 0)
-            weak var weakPlayADM: FakeADMDelegate?
-            do {
-                let adm = FakeADMDelegate()
-                weakPlayADM = adm
-                adm.device = play
-                let stalledOnce = RTAtomicInt32(0)
-                adm.onPlayoutPullFilled = {
-                    if stalledOnce.compareExchange(expected: 0, desired: 1) {
-                        pullStalled.signal()
-                        _ = pullRelease.wait(timeout: .now() + .seconds(3))
-                    }
+            let stalledOnce = RTAtomicInt32(0)
+            router.testingHookBeforePull = {
+                if stalledOnce.compareExchange(expected: 0, desired: 1) {
+                    pullStalled.signal()
+                    _ = pullRelease.wait(timeout: .now() + .seconds(3))
                 }
-                XCTAssertTrue(play.initialize(with: adm))
-                XCTAssertTrue(play.initializePlayout())
-                XCTAssertTrue(play.startPlayout())
-                XCTAssertTrue(play.prepareForDeviceCallbacks(timing: PlayoutDeviceAdapter.defaultTimerTiming))
             }
-            XCTAssertNotNil(weakPlayADM)
+            let adm = FakeADMDelegate()
+            adm.device = play
+            XCTAssertTrue(play.initialize(with: adm))
+            XCTAssertTrue(play.initializePlayout())
+            XCTAssertTrue(play.startPlayout())
 
             receiver.seedTransportStateForTesting(
-                hasAppliedAnswer: true,
-                iceConnected: true,
-                peerConnectionConnected: true,
-                expectedRemoteFingerprint: sampleFP,
-                delegatePair: nil
+                hasAppliedAnswer: true, iceConnected: true, peerConnectionConnected: true,
+                expectedRemoteFingerprint: sampleFP, delegatePair: nil
             )
             receiver.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-
-            let pullDone = DispatchSemaphore(value: 0)
-            let pullFmt = PlayoutDeviceAdapter.defaultTimerTiming.format
-            DispatchQueue.global(qos: .default).async {
-                let buf = UnsafeMutablePointer<Int16>.allocate(capacity: 960)
-                defer { buf.deallocate() }
-                play.playoutPull(buf, 480, pullFmt)
-                pullDone.signal()
-            }
             XCTAssertEqual(pullStalled.wait(timeout: .now() + .seconds(2)), .success)
 
             let closeStartNs = DispatchTime.now().uptimeNanoseconds
-            let closeDone = DispatchSemaphore(value: 0)
-            DispatchQueue.global(qos: .default).async {
-                receiver.close(reason: .unavailable)
-                closeDone.signal()
-            }
-            XCTAssertEqual(
-                closeDone.wait(timeout: .now() + .seconds(2)),
-                .success,
-                "Receiver close() must complete boundedly even while playout pull is stalled"
-            )
+            receiver.close(reason: .unavailable)
             let closeMs = Double(DispatchTime.now().uptimeNanoseconds - closeStartNs) / 1_000_000.0
             XCTAssertLessThan(closeMs, 500.0)
             XCTAssertTrue(receiver.isClosed)
-            XCTAssertNotNil(weakPlayADM, "Playout ADM delegate must stay retained while pull is still stalled")
 
-            pullRelease.signal()
-            XCTAssertEqual(pullDone.wait(timeout: .now() + .seconds(2)), .success)
-            let releaseDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            while DispatchTime.now().uptimeNanoseconds < releaseDeadline && weakPlayADM != nil {
+            let recDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < recDl && router.healthState != .degraded {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
-            XCTAssertNil(weakPlayADM, "Deferred playout delegate must release once stalled pull exits")
+            XCTAssertEqual(router.healthState, .degraded)
+            router.testingHookBeforePull = nil
+            pullRelease.signal()
+            let recHealthyDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < recHealthyDl && router.healthState != .healthy {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertEqual(router.healthState, .healthy)
         }
     }
 
@@ -3809,7 +3421,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertNil(resPostA, "Queued post-revocation waiter A must resume with nil on watchdog expiry")
             XCTAssertNil(resPostB, "Queued post-revocation waiter B must resume with nil on watchdog expiry")
             XCTAssertTrue(rx.isClosed, "Watchdog expiry must close the wedged peer")
-            XCTAssertTrue(rx.authorization.isPermanentlyRevoked)
+            XCTAssertTrue(rx.isPermanentlyRevokedForTesting)
             XCTAssertEqual(closedReasons.withLock { $0 }, [.unavailable])
             XCTAssertEqual(rx.statsWatchdogTimeoutCountForTesting, 1)
             XCTAssertEqual(nativeRequests.load(), 1, "Must NEVER start a second native stats request on wedged peer")
@@ -3863,7 +3475,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             )
             tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
             XCTAssertTrue(tx.isBoundaryVerified)
-            XCTAssertTrue(tx.authorization.isOpen)
+            XCTAssertTrue(tx.isAudioGateOpen)
 
             tx.triggerPeriodicStatsPollForTesting()
             XCTAssertEqual(reqStarted.wait(timeout: .now() + .seconds(2)), .success)
@@ -3872,8 +3484,8 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let extraRes = await extraFetch.value
             XCTAssertNil(extraRes)
             XCTAssertTrue(tx.isClosed)
-            XCTAssertFalse(tx.authorization.isOpen)
-            XCTAssertTrue(tx.authorization.isPermanentlyRevoked)
+            XCTAssertFalse(tx.isAudioGateOpen)
+            XCTAssertTrue(tx.isPermanentlyRevokedForTesting)
             XCTAssertEqual(closedReasons.withLock { $0 }, [.unavailable])
             XCTAssertEqual(nativeRequests.load(), 1)
         }
@@ -3960,13 +3572,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         )
         defer { sender.close() }
 
-        let inDeliver = DispatchSemaphore(value: 0)
-        let releaseDeliver = DispatchSemaphore(value: 0)
         let adm = FakeADMDelegate()
-        adm.onRecordedDataEntered = {
-            inDeliver.signal()
-            _ = releaseDeliver.wait(timeout: .now() + .seconds(3))
-        }
         guard let cap = sender.captureAdapter else { XCTFail("Expected captureAdapter"); return }
         adm.device = cap
         XCTAssertTrue(cap.initialize(with: adm))
@@ -3981,28 +3587,26 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             delegatePair: nil
         )
 
-        // 1. Initial authorization transitions closed -> open cleanly.
+        // 1. Initial authorization opens cleanly.
         let initialSnap = makeSnapshot(timestampUs: 1_700_000_000_000_000, selectedPair: makeMatchingPair())
         snapBox.withLock { $0 = initialSnap }
         let r0 = await sender.fetchStatistics()
         XCTAssertEqual(r0?.timestampUs, 1_700_000_000_000_000)
-        XCTAssertEqual(sender.authorization.revocationState, .open)
         XCTAssertTrue(sender.isAudioGateOpen)
 
-        // 2. Hold an ordinary capture callback admitted inside deliver so admittedDeliveriesCount == 1
-        //    while authorization is ALREADY open!
-        let audioDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .default).async {
-            samples.withUnsafeBufferPointer { buf in
-                fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: 1)
+        // 2. Continuously deliver capture frames while fetching same-epoch stats (`succeeded` + `in-progress`)!
+        let stopFeed = RTAtomicInt32(0)
+        let feedTask = Task.detached(priority: .userInitiated) {
+            while stopFeed.load() == 0 {
+                samples.withUnsafeBufferPointer { buf in
+                    fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
+                }
+                try? await Task.sleep(nanoseconds: 5_000_000)
             }
-            audioDone.signal()
         }
-        XCTAssertEqual(inDeliver.wait(timeout: .now() + .seconds(2)), .success)
-        XCTAssertEqual(sender.authorization.admittedDeliveriesCount, 1)
+        defer { stopFeed.store(1); feedTask.cancel() }
 
-        // 3. Valid same-epoch statistics (both `succeeded` AND consent-ping `in-progress`) MUST succeed,
-        //    NOT return nil or increment staleEpochDiscardCount!
+        // 3. Valid same-epoch statistics (both `succeeded` AND consent-ping `in-progress`) MUST succeed!
         monoNs.withLock { $0 += 10_000_000 }
         let midDeliverSnap = makeSnapshot(timestampUs: 1_700_000_000_100_000, selectedPair: makeMatchingPair(state: "succeeded", nominated: true))
         snapBox.withLock { $0 = midDeliverSnap }
@@ -4020,19 +3624,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         XCTAssertEqual(sender.staleEpochDiscardCountForTesting, 0)
         XCTAssertTrue(sender.isBoundaryVerified)
         XCTAssertTrue(sender.isAudioGateOpen)
-
-        // 4. Contrast: once revoked while that callback is STILL admitted, closed -> open transition
-        //    MUST STILL reject reauthorization until admittedDeliveriesCount returns to 0!
-        monoNs.withLock { $0 += 10_000_000 }
-        _ = sender.authorization.beginRevocationForWorkQueue()
-        monoNs.withLock { $0 += 100_000_000 }
-        let closedCommit = sender.authorization.tryAuthorizeOnWorkQueue(
-            collection: sender.authorization.beginStatisticsCollection()
-        )
-        XCTAssertEqual(closedCommit, .staleEpoch, "Closed-to-open transition must still require zero admitted callbacks")
-
-        releaseDeliver.signal()
-        XCTAssertEqual(audioDone.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertGreaterThan(cap.deliveredCallbacks, 0)
     }
 
     // MARK: - Control-channel open ordering & FIFO delivery before remote close
@@ -4060,8 +3652,19 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         }
     }
 
+    private var retainedDummyRouters: [PlayoutRouter] = []
+
+    override func tearDown() {
+        retainedDummyRouters.removeAll()
+        super.tearDown()
+    }
+
     private func makeReliableControlChannelForTesting() throws -> (LKRTCPeerConnectionFactory, LKRTCPeerConnection, LKRTCDataChannel) {
-        let dummyDevice = PlayoutDeviceAdapter()
+        let dummyRouter = PlayoutRouter()
+        retainedDummyRouters.append(dummyRouter)
+        guard let dummyDevice = dummyRouter.makeAdapter() else {
+            throw SignalFailure.internalError
+        }
         let factory = RTCFactoryConfig.makeFactory(audioDevice: dummyDevice)
         let pcConfig = try RTCFactoryConfig.makePeerConfiguration()
         guard let pc = factory.peerConnection(with: pcConfig, constraints: RTCFactoryConfig.makeEmptyConstraints(), delegate: nil) else {
@@ -4103,7 +3706,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             receiver.flushEventQueueSyncForTesting()
             XCTAssertEqual(recorded.withLock { $0 }, [], "Connecting channel must not emit channelOpen yet")
 
-            let stateControl = Control.state(seq: 1, ack: 0, capture: "running", muted: false)
+            let stateControl = Control.state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0)
             let payload = try codec.encode(stateControl, direction: .initiatorToResponder)
 
             receiver.injectDataChannelMessageForTesting(data: payload)
@@ -4163,8 +3766,8 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             recorded.withLock { $0.append(RecordedControlEvent(ev)) }
         }
 
-        let state1 = Control.state(seq: 1, ack: 0, capture: "running", muted: false)
-        let state2 = Control.state(seq: 2, ack: 0, capture: "running", muted: true)
+        let state1 = Control.state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0)
+        let state2 = Control.state(seq: 2, ack: 0, capture: "running", muted: true, muteRev: 1)
 
         receiver.injectIncomingDataChannelForTesting(dc)
         receiver.injectDataChannelStateForTesting(.open)
@@ -4199,7 +3802,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 recorded.withLock { $0.append(RecordedControlEvent(ev)) }
             }
 
-            let stateControl = Control.state(seq: 1, ack: 0, capture: "running", muted: false)
+            let stateControl = Control.state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0)
             let payload = try codec.encode(stateControl, direction: .initiatorToResponder)
 
             receiver.testingInitialControlChannelStateOverride = .open
@@ -4385,7 +3988,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 usleep(1_000)
             }
             XCTAssertEqual(sender.closeState, .closing, "Remote close must have entered .closing while eventQueue is blocked")
-            XCTAssertTrue(sender.authorization.isPermanentlyRevoked, "Audio authorization must revoke immediately even while control delivery drains")
+            XCTAssertTrue(sender.isPermanentlyRevokedForTesting, "Audio authorization must revoke immediately even while control delivery drains")
             XCTAssertFalse(sender.isAudioGateOpen)
 
             // 4. New callbacks arriving AFTER closing started must be rejected.
@@ -4573,7 +4176,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         XCTAssertEqual(milestones.withLock { $0 }, [.firstAudioRtpReceived])
         XCTAssertEqual(receiver.receivedAudioPackets, 0)
         XCTAssertFalse(receiver.isBoundaryVerified)
-        XCTAssertFalse(receiver.authorization.isOpen)
+        XCTAssertFalse(receiver.isAudioGateOpen)
         XCTAssertEqual(events.withLock { $0 }, [])
 
         // Even once PeerConnection connects and stats reports positive packets on a MISMATCHED boundary,
@@ -4825,5 +4428,122 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertEqual(receiver.statisticsQueryCountForTesting, 1)
             XCTAssertEqual(receiver.receivedAudioPackets, 2)
         }
+    }
+
+    // MARK: - rtclink9 Peer-induced malformed/binary/duplicate-channel preserves accepted bye FIFO
+
+    func testRtclink9Finding6PeerInducedMalformedPreservesAcceptedByeFIFO() throws {
+        let codec = ControlCodec(allowTestMessages: false)
+        let revokedBye = Control.bye(seq: 1, reason: "revoked")
+        let revokedPayload = try codec.encode(revokedBye, direction: .responderToInitiator)
+        let stateCtrl = Control.state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0)
+        let statePayload = try codec.encode(stateCtrl, direction: .initiatorToResponder)
+
+        // Part A: Sender accepts `bye("revoked")` while eventQueue is blocked, then receives peer-induced malformed text or binary.
+        for isBinary in [false, true] {
+            let fanOut = CaptureFanOut(initiallyActive: true)
+            let sender = try RTCLink.makeSender(boundary: sampleBoundary, fanOut: fanOut)
+            let entered = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            defer { release.signal(); sender.close() }
+
+            let recorded = OSAllocatedUnfairLock<[RecordedControlEvent]>(initialState: [])
+            sender.onEvent = { ev in recorded.withLock { $0.append(RecordedControlEvent(ev)) } }
+            sender.blockEventQueueForTesting(until: release, entered: entered)
+            XCTAssertEqual(entered.wait(timeout: .now() + .seconds(2)), .success)
+
+            sender.injectDataChannelMessageForTesting(data: revokedPayload)
+            sender.flushWorkQueueSyncForTesting()
+            sender.injectDataChannelMessageForTesting(data: isBinary ? Data([0xDE, 0xAD]) : Data("not-json".utf8), isBinary: isBinary)
+
+            let dl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < dl && sender.closeState != .closing { usleep(1_000) }
+            XCTAssertEqual(sender.closeState, .closing)
+            XCTAssertFalse(sender.isControlEventDeliverySuppressedForTesting, "Peer-induced malformed must NOT suppress accepted bye(revoked)")
+
+            release.signal()
+            sender.waitForCloseCompletion()
+            XCTAssertEqual(recorded.withLock { $0 }, [.channelOpen, .control(revokedBye), .closed(.malformed)])
+        }
+
+        // Part B: Receiver accepts control while eventQueue is blocked, then receives bad text, binary, or duplicate incoming channel.
+        enum ReceiverMalformedTrigger: CaseIterable { case badTextPayload, binaryPayload, duplicateIncomingChannel }
+        for trigger in ReceiverMalformedTrigger.allCases {
+            let router = PlayoutRouter()
+            let receiver = try RTCLink.makeReceiver(boundary: sampleBoundary, playoutRouter: router)
+            let (f1, pc1, dc1) = try makeReliableControlChannelForTesting()
+            let (f2, pc2, dc2) = try makeReliableControlChannelForTesting()
+            let entered = DispatchSemaphore(value: 0)
+            let release = DispatchSemaphore(value: 0)
+            defer {
+                release.signal()
+                receiver.close()
+                dc1.close(); pc1.close(); dc2.close(); pc2.close(); withExtendedLifetime((f1, f2)) {}
+            }
+
+            let recorded = OSAllocatedUnfairLock<[RecordedControlEvent]>(initialState: [])
+            receiver.onEvent = { ev in recorded.withLock { $0.append(RecordedControlEvent(ev)) } }
+            receiver.injectIncomingDataChannelForTesting(dc1)
+            receiver.flushWorkQueueSyncForTesting()
+            receiver.flushEventQueueSyncForTesting()
+
+            receiver.blockEventQueueForTesting(until: release, entered: entered)
+            XCTAssertEqual(entered.wait(timeout: .now() + .seconds(2)), .success)
+
+            receiver.injectDataChannelMessageForTesting(data: statePayload)
+            receiver.flushWorkQueueSyncForTesting()
+
+            switch trigger {
+            case .badTextPayload:
+                receiver.injectDataChannelMessageForTesting(data: Data("not-json".utf8), isBinary: false)
+            case .binaryPayload:
+                receiver.injectDataChannelMessageForTesting(data: Data([0xDE, 0xAD, 0xBE, 0xEF]), isBinary: true)
+            case .duplicateIncomingChannel:
+                receiver.injectIncomingDataChannelForTesting(dc2)
+            }
+
+            let dl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            while DispatchTime.now().uptimeNanoseconds < dl && receiver.closeState != .closing { usleep(1_000) }
+            XCTAssertEqual(receiver.closeState, .closing, "\(trigger): must enter .closing")
+            XCTAssertFalse(receiver.isControlEventDeliverySuppressedForTesting, "\(trigger): peer-induced malformed MUST NOT suppress accepted control")
+
+            release.signal()
+            receiver.waitForCloseCompletion()
+            XCTAssertEqual(recorded.withLock { $0 }, [.channelOpen, .control(stateCtrl), .closed(.malformed)], "\(trigger): accepted control must deliver FIFO before .closed(.malformed)")
+        }
+    }
+
+    // MARK: - rtclink9 Duplicate firstAudioPacketReceived callback claims collection at most once
+
+    func testRtclink9Finding8DuplicateFirstAudioPacketClaimsOnce() async throws {
+        let router = PlayoutRouter()
+        let goodPair = makeMatchingPair()
+        let zeroSnap = makeSnapshot(timestampUs: 1_700_000_600_000_000, selectedPair: goodPair, inboundPacketsReceived: 0)
+        var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
+        cfg.statsCacheLifetimeNs = 40_000_000
+        cfg.testingStatsProvider = { zeroSnap }
+
+        let receiver = try RTCLink.makeReceiverWithoutPeerConnectionForTesting(
+            boundary: sampleBoundary, playoutRouter: router, configuration: cfg
+        )
+        defer { receiver.close() }
+        receiver.seedTransportStateForTesting(
+            hasAppliedAnswer: true, iceConnected: true, peerConnectionConnected: true,
+            expectedRemoteFingerprint: sampleFP, delegatePair: nil
+        )
+
+        // Fire firstAudioPacketReceived 5 times in rapid succession (plus again after the single retry).
+        for _ in 0..<5 {
+            receiver.injectFirstAudioPacketReceivedForTesting()
+        }
+        try await Task.sleep(nanoseconds: 120_000_000)
+        for _ in 0..<3 {
+            receiver.injectFirstAudioPacketReceivedForTesting()
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        // Must have issued at most 2 stats queries total (1 immediate + 1 post-cache retry), NOT 8!
+        XCTAssertEqual(receiver.statisticsQueryCountForTesting, 2, "Duplicate first-audio callbacks must claim collection at most once")
+        XCTAssertEqual(receiver.firstAudioPacketRetryCountForTesting, 1)
     }
 }

@@ -985,7 +985,7 @@ final class TwoMachineSimulatorBase<S: InspectableSender, R: InspectableReceiver
         {
             var firstStateAck: UInt64? = nil
             for eff in effects {
-                if case let .link(_, effLinkID, .send(.state(_, ack, _, _))) = eff, effLinkID == eval.linkID {
+                if case let .link(_, effLinkID, .send(.state(_, ack, _, _, _))) = eff, effLinkID == eval.linkID {
                     firstStateAck = ack
                     break
                 }
@@ -1039,6 +1039,11 @@ final class TwoMachineSimulatorBase<S: InspectableSender, R: InspectableReceiver
                             reachedEffectiveRevokeAt = entry.receivedAtMs
                         }
                         break
+                    case let .muteRequest(seq, reqID, _, _):
+                        if seq == 0 || reqID == 0 { break }
+                        if seq <= simSeen { continue }
+                        simSeen = seq
+                        continue
                     case let .pong(seq, _):
                         if seq == 0 { break }
                         if seq <= simSeen { continue }
@@ -2553,7 +2558,7 @@ final class TwoMachineSimulatorBase<S: InspectableSender, R: InspectableReceiver
             if let rID {
                 for item in ready {
                     guard linksBySenderID[senderLinkID]?.receiverOpen == true else { break }
-                    if config.recordPacketTimelines, case let .state(seq, _, _, _) = item.control {
+                    if config.recordPacketTimelines, case let .state(seq, _, _, _, _) = item.control {
                         receiverStateDeliveryLog.append((nowMs, item.index, seq))
                     }
                     stepReceiver(.link(epoch: rEpoch, id: rID, .control(item.control)))

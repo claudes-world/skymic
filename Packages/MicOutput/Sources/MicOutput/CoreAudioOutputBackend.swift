@@ -9,7 +9,8 @@ import os
 
 // Core Audio HAL + AUHAL backend for BlackHole 2ch output only.
 // Strictly binds by exact device UID, reads back the bound device before starting,
-// never reads or modifies system routing selections, and never writes device buffer frame size.
+// never reads or modifies system routing selections, and requests a per-process 256-frame
+// buffer on our own AUHAL (leaving other processes' device buffer size unchanged).
 
 private struct PropertyListenerRegistration: @unchecked Sendable {
     let objectID: AudioObjectID
@@ -122,6 +123,20 @@ private enum CoreAudioQuery {
 
         let streamLatency = getUInt32(firstStream, selector: kAudioStreamPropertyLatency) ?? 0
         return (valid, streamLatency)
+    }
+
+    static func readDeviceBufferFrameSizeRange(for deviceID: AudioObjectID) -> AudioValueRange? {
+        for scope in [kAudioObjectPropertyScopeOutput, kAudioObjectPropertyScopeGlobal] {
+            var addr = address(kAudioDevicePropertyBufferFrameSizeRange, scope: scope)
+            guard AudioObjectHasProperty(deviceID, &addr) else { continue }
+            var range = AudioValueRange(mMinimum: 0, mMaximum: 0)
+            var size = UInt32(MemoryLayout<AudioValueRange>.size)
+            if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &range) == noErr,
+               range.mMinimum > 0, range.mMaximum >= range.mMinimum {
+                return range
+            }
+        }
+        return nil
     }
 
     static func readDeviceBufferFrameSize(for deviceID: AudioObjectID) -> UInt32 {
@@ -320,14 +335,28 @@ final class CoreAudioOutputBackend: OutputBackend, @unchecked Sendable {
     }
 
     func findDevice(exactUID: String) -> AudioDeviceDescriptor? {
+        findDevice(orderedUIDs: [exactUID])
+    }
+
+    func findDevice(orderedUIDs: [String]) -> AudioDeviceDescriptor? {
+        let matched = Self.queryDescriptors(orderedUIDs: orderedUIDs)
+        return KnownOutputDevices.selectPreferred(from: matched, orderedUIDs: orderedUIDs)
+    }
+
+    /// Strictly read-only descriptor enumeration for `orderedUIDs` shared by both
+    /// `CoreAudioOutputBackend` and `KnownOutputDevices.preferredUsableDevice(orderedUIDs:)`.
+    internal static func queryDescriptors(orderedUIDs: [String]) -> [AudioDeviceDescriptor] {
+        guard !orderedUIDs.isEmpty else { return [] }
+        let wanted = Set(orderedUIDs)
         let deviceIDs = CoreAudioQuery.getObjectIDs(
             CoreAudioQuery.systemObject,
             selector: kAudioHardwarePropertyDevices
         )
 
+        var matched: [AudioDeviceDescriptor] = []
         for id in deviceIDs {
             guard let uid = CoreAudioQuery.getString(id, selector: kAudioDevicePropertyDeviceUID),
-                  uid == exactUID else {
+                  wanted.contains(uid) else {
                 continue
             }
 
@@ -347,7 +376,7 @@ final class CoreAudioOutputBackend: OutputBackend, @unchecked Sendable {
                 scope: kAudioObjectPropertyScopeOutput
             ) ?? 0
 
-            return AudioDeviceDescriptor(
+            matched.append(AudioDeviceDescriptor(
                 deviceID: id,
                 uid: uid,
                 isAlive: isAlive,
@@ -358,10 +387,10 @@ final class CoreAudioOutputBackend: OutputBackend, @unchecked Sendable {
                 deviceLatencyFrames: deviceLatency,
                 safetyOffsetFrames: safetyOffset,
                 streamLatencyFrames: streamInfo.streamLatencyFrames
-            )
+            ))
         }
 
-        return nil
+        return matched
     }
 
     func isDeviceAlive(deviceID: AudioObjectID) -> Bool {
@@ -501,9 +530,49 @@ final class CoreAudioOutputBackend: OutputBackend, @unchecked Sendable {
             )
         }
 
-        // Configure AUHAL MaximumFramesPerSlice (unit-internal only; NEVER write device buffer size).
+        // Request a 256-frame buffer on OUR OWN AUHAL for this process only (Point 7).
+        // Core Audio HAL applies kAudioDevicePropertyBufferFrameSize per client process without
+        // altering other applications' buffer frame size or firing notifications in other processes.
+        let desiredFrames: UInt32 = 256
+        var targetFrames = desiredFrames
+        if let range = CoreAudioQuery.readDeviceBufferFrameSizeRange(for: device.deviceID) {
+            let minF = UInt32(ceil(range.mMinimum))
+            let maxF = UInt32(floor(range.mMaximum))
+            if maxF >= minF {
+                targetFrames = min(max(desiredFrames, minF), maxF)
+            }
+        }
+        var requestFrames = targetFrames
+        _ = AudioUnitSetProperty(
+            unit,
+            kAudioDevicePropertyBufferFrameSize,
+            kAudioUnitScope_Global,
+            0,
+            &requestFrames,
+            UInt32(MemoryLayout<UInt32>.size)
+        )
+        var actualBufferFrames = device.bufferFrameSize
+        var actualBufferSize = UInt32(MemoryLayout<UInt32>.size)
+        var unitReadBackFrames: UInt32 = 0
+        if AudioUnitGetProperty(
+            unit,
+            kAudioDevicePropertyBufferFrameSize,
+            kAudioUnitScope_Global,
+            0,
+            &unitReadBackFrames,
+            &actualBufferSize
+        ) == noErr, unitReadBackFrames > 0 {
+            actualBufferFrames = unitReadBackFrames
+        } else {
+            let queried = CoreAudioQuery.readDeviceBufferFrameSize(for: device.deviceID)
+            if queried > 0 {
+                actualBufferFrames = queried
+            }
+        }
+
+        // Configure AUHAL MaximumFramesPerSlice (unit-internal ceiling covering any runtime resize).
         let rateRatio = max(1.0, clientFormat.sampleRate / max(device.sampleRate, 8_000.0))
-        let scaledFrames = UInt32(ceil(Double(max(device.bufferFrameSize, 512)) * rateRatio)) + 256
+        let scaledFrames = UInt32(ceil(Double(max(max(device.bufferFrameSize, actualBufferFrames), 512)) * rateRatio)) + 256
         var maxFramesPerSlice = max(UInt32(4096), scaledFrames)
         let maxFramesStatus = AudioUnitSetProperty(
             unit,
@@ -615,7 +684,7 @@ final class CoreAudioOutputBackend: OutputBackend, @unchecked Sendable {
         }
 
         let effectiveRate = deviceSideFormat.mSampleRate > 0 ? deviceSideFormat.mSampleRate : device.sampleRate
-        let ioBufferSeconds = effectiveRate > 0 ? Double(device.bufferFrameSize) / effectiveRate : 0
+        let ioBufferSeconds = effectiveRate > 0 ? Double(actualBufferFrames) / effectiveRate : 0
         let totalLatencyFrames = UInt64(device.deviceLatencyFrames)
             + UInt64(device.safetyOffsetFrames)
             + UInt64(device.streamLatencyFrames)
@@ -633,7 +702,7 @@ final class CoreAudioOutputBackend: OutputBackend, @unchecked Sendable {
             deviceUID: device.uid,
             requiredUID: requiredUID,
             deviceSampleRate: effectiveRate,
-            deviceBufferFrames: device.bufferFrameSize,
+            deviceBufferFrames: actualBufferFrames,
             timing: timing
         )
     }

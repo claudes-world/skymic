@@ -301,6 +301,9 @@ public struct CoreServerCallbacks: Sendable {
         _ sdp: Data
     ) -> Void)?
     public var onTicketCancelled: (@Sendable (_ linkID: UUID, _ ticket: UUID) -> Void)?
+    /// remote mute: invoked when a session `Hello` is refused for protocol version mismatch
+    /// so the Mac UI displays `"Update SkyMic on both devices"`.
+    public var onVersionMismatch: (@Sendable () -> Void)?
 
     public init(
         onCodeExpired: (@Sendable (UInt64) -> Void)? = nil,
@@ -314,7 +317,8 @@ public struct CoreServerCallbacks: Sendable {
         onPeerEvicted: (@Sendable (String) -> Void)? = nil,
         onStopped: (@Sendable () -> Void)? = nil,
         onOffer: (@Sendable (UUID, UUID, DeviceID, UUID, UUID, LinkBoundary, Data) -> Void)? = nil,
-        onTicketCancelled: (@Sendable (UUID, UUID) -> Void)? = nil
+        onTicketCancelled: (@Sendable (UUID, UUID) -> Void)? = nil,
+        onVersionMismatch: (@Sendable () -> Void)? = nil
     ) {
         self.onCodeExpired = onCodeExpired
         self.onCodeVoided = onCodeVoided
@@ -328,6 +332,7 @@ public struct CoreServerCallbacks: Sendable {
         self.onStopped = onStopped
         self.onOffer = onOffer
         self.onTicketCancelled = onTicketCancelled
+        self.onVersionMismatch = onVersionMismatch
     }
 }
 
@@ -1751,7 +1756,10 @@ public actor CoreCredentialExecutor: SignalingAdmissionAuthority {
                 return .close
             }
             return .sendAndContinue(outbound, wait: wait)
-        case .rejectPlain(_, let frameBytes):
+        case .rejectPlain(let reason, let frameBytes):
+            if reason == .version {
+                callbacks.onVersionMismatch?()
+            }
             cleanupUnauthorizedSessionExchange(exchangeID: exchangeID, token: token)
             guard let outbound = CoreAdapterHelpers.decodeOutboundFrame(frameBytes) else {
                 return .close
@@ -1883,7 +1891,10 @@ public actor CoreCredentialExecutor: SignalingAdmissionAuthority {
                 )
             )
 
-        case .rejectPlain(_, let frameBytes):
+        case .rejectPlain(let reason, let frameBytes):
+            if reason == .version {
+                callbacks.onVersionMismatch?()
+            }
             cleanupUnauthorizedSessionExchange(exchangeID: exchangeID, token: token)
             guard let outbound = CoreAdapterHelpers.decodeOutboundFrame(frameBytes) else {
                 return .close

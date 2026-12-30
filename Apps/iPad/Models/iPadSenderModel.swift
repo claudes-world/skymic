@@ -517,6 +517,9 @@ public struct iPadSenderModel: Equatable, Sendable {
     public let wanted: Bool
     public let foreground: Bool
     public let muted: Bool
+    public let captureStarted: Bool
+    public let isAudioInterrupted: Bool
+    public let confirmedCaptureMuted: Bool
     public let captureEpoch: UInt64
     public let muteOrder: UInt64
     public let everConnected: Bool
@@ -527,6 +530,7 @@ public struct iPadSenderModel: Equatable, Sendable {
     public let recoveryReason: RecoveryReason?
     public let haltReason: HaltReason?
     public let storeErrorMessage: String?
+    public let routeRestartNotice: String?
     public let credentialMetadataUnavailable: Bool
     public let networkQuality: NetworkQualityMetrics
     public let settings: CaptureSettings
@@ -537,6 +541,9 @@ public struct iPadSenderModel: Equatable, Sendable {
         wanted: Bool = false,
         foreground: Bool = true,
         muted: Bool = false,
+        captureStarted: Bool? = nil,
+        isAudioInterrupted: Bool = false,
+        confirmedCaptureMuted: Bool? = nil,
         captureEpoch: UInt64 = 0,
         muteOrder: UInt64 = 0,
         everConnected: Bool = false,
@@ -547,6 +554,7 @@ public struct iPadSenderModel: Equatable, Sendable {
         recoveryReason: RecoveryReason? = nil,
         haltReason: HaltReason? = nil,
         storeErrorMessage: String? = nil,
+        routeRestartNotice: String? = nil,
         credentialMetadataUnavailable: Bool = false,
         networkQuality: NetworkQualityMetrics = .empty,
         settings: CaptureSettings = CaptureSettings(),
@@ -556,6 +564,14 @@ public struct iPadSenderModel: Equatable, Sendable {
         self.wanted = wanted
         self.foreground = foreground
         self.muted = muted
+        self.captureStarted = captureStarted ?? (
+            wanted
+                && capture != .off
+                && connectionPhase != .waitingForPermission
+                && connectionPhase != .waitingForActivation
+        )
+        self.isAudioInterrupted = isAudioInterrupted
+        self.confirmedCaptureMuted = confirmedCaptureMuted ?? muted
         self.captureEpoch = captureEpoch
         self.muteOrder = muteOrder
         self.everConnected = everConnected
@@ -566,6 +582,7 @@ public struct iPadSenderModel: Equatable, Sendable {
         self.recoveryReason = recoveryReason
         self.haltReason = haltReason
         self.storeErrorMessage = storeErrorMessage
+        self.routeRestartNotice = routeRestartNotice
         self.credentialMetadataUnavailable = credentialMetadataUnavailable
         self.networkQuality = networkQuality
         self.settings = settings
@@ -578,6 +595,9 @@ public struct iPadSenderModel: Equatable, Sendable {
             wanted: wanted,
             foreground: foreground,
             muted: muted,
+            captureStarted: captureStarted,
+            isAudioInterrupted: isAudioInterrupted,
+            confirmedCaptureMuted: confirmedCaptureMuted,
             captureEpoch: captureEpoch,
             muteOrder: muteOrder,
             everConnected: everConnected,
@@ -588,6 +608,7 @@ public struct iPadSenderModel: Equatable, Sendable {
             recoveryReason: recoveryReason,
             haltReason: haltReason,
             storeErrorMessage: storeErrorMessage,
+            routeRestartNotice: routeRestartNotice,
             credentialMetadataUnavailable: credentialMetadataUnavailable,
             networkQuality: networkQuality,
             settings: settings,
@@ -604,9 +625,12 @@ public struct iPadSenderModel: Equatable, Sendable {
         settings: CaptureSettings,
         nowMs: UInt64,
         muteOrder: UInt64 = 0,
+        isAudioInterrupted: Bool = false,
+        confirmedCaptureMuted: Bool? = nil,
         recoveryReason: RecoveryReason? = nil,
         haltReason: HaltReason? = nil,
         storeErrorMessage: String? = nil,
+        routeRestartNotice: String? = nil,
         credentialMetadataUnavailable: Bool = false
     ) -> iPadSenderModel {
         let mappedLink: ActiveLinkSnapshot?
@@ -666,6 +690,9 @@ public struct iPadSenderModel: Equatable, Sendable {
             wanted: machineState.wanted,
             foreground: machineState.foreground,
             muted: machineState.muted,
+            captureStarted: machineState.captureStarted,
+            isAudioInterrupted: isAudioInterrupted,
+            confirmedCaptureMuted: confirmedCaptureMuted ?? machineState.muted,
             captureEpoch: machineState.epoch,
             muteOrder: muteOrder,
             everConnected: machineState.everConnected,
@@ -676,6 +703,7 @@ public struct iPadSenderModel: Equatable, Sendable {
             recoveryReason: machineState.wanted ? recoveryReason : nil,
             haltReason: machineState.wanted ? nil : haltReason,
             storeErrorMessage: storeErrorMessage,
+            routeRestartNotice: routeRestartNotice,
             credentialMetadataUnavailable: credentialMetadataUnavailable,
             networkQuality: effectiveQuality,
             settings: settings
@@ -739,6 +767,109 @@ public struct iPadSenderModel: Equatable, Sendable {
 
     public var canStop: Bool {
         wanted
+    }
+
+    /// Single shared rule for whether unmuting while running (`wanted == true`) is accepted now
+    /// by `SenderEffectRunner`, used directly by the runner, the app view model, and `LiveActivityManager`.
+    public static func canUnmuteWhileRunning(
+        wanted: Bool,
+        captureStarted: Bool,
+        capture: CaptureState,
+        isAudioInterrupted: Bool,
+        muted: Bool,
+        confirmedCaptureMuted: Bool
+    ) -> Bool {
+        wanted
+            && captureStarted
+            && capture == .running
+            && !isAudioInterrupted
+            && muted
+            && confirmedCaptureMuted
+    }
+
+    /// Single shared rule for whether the main app's Unmute button is accepted now by `SenderEffectRunner`.
+    /// Deliberate unmute while stopped (`!wanted`) remains allowed; while started (`wanted`), delegates
+    /// to `canUnmuteWhileRunning`.
+    public static func canUnmuteInApp(
+        wanted: Bool,
+        captureStarted: Bool,
+        capture: CaptureState,
+        isAudioInterrupted: Bool,
+        muted: Bool,
+        confirmedCaptureMuted: Bool
+    ) -> Bool {
+        guard muted else { return false }
+        if !wanted {
+            return true
+        }
+        return canUnmuteWhileRunning(
+            wanted: wanted,
+            captureStarted: captureStarted,
+            capture: capture,
+            isAudioInterrupted: isAudioInterrupted,
+            muted: muted,
+            confirmedCaptureMuted: confirmedCaptureMuted
+        )
+    }
+
+    /// True when the main app's Mute/Unmute button is enabled.
+    /// Mute (`!muted`) is unconditional; Unmute (`muted`) matches the runner's exact acceptance rule.
+    public var canToggleMuteInApp: Bool {
+        if !muted {
+            return true
+        }
+        return Self.canUnmuteInApp(
+            wanted: wanted,
+            captureStarted: captureStarted,
+            capture: capture,
+            isAudioInterrupted: isAudioInterrupted,
+            muted: muted,
+            confirmedCaptureMuted: confirmedCaptureMuted
+        )
+    }
+
+    /// Short plain reason shown when the main app's Unmute button is disabled (`nil` when enabled).
+    public var unmuteDisabledReason: String? {
+        guard muted, !canToggleMuteInApp else { return nil }
+        if isAudioInterrupted && capture == .running {
+            return "Microphone is paused by an interruption"
+        }
+        if !captureStarted {
+            switch connectionPhase {
+            case .waitingForPermission:
+                return "Allow microphone access to unmute"
+            case .waitingForActivation:
+                return "Open SkyMic to resume microphone"
+            default:
+                return "Starting microphone"
+            }
+        }
+        switch capture {
+        case .starting:
+            return "Starting microphone"
+        case .recovering:
+            return "Restarting microphone"
+        case .interrupted(let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowered = trimmed.lowercased()
+            let isSpecific = !trimmed.isEmpty
+                && lowered != "system interruption"
+                && lowered != "interrupted"
+                && lowered != "unknown"
+                && lowered != "audio route disconnected"
+            return isSpecific ? "Paused by \(trimmed)" : "Microphone is paused"
+        case .noInputAvailable:
+            return "No microphone available"
+        case .microphoneCoveredOrMuted(let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Microphone is covered or muted" : trimmed
+        case .needsForeground:
+            return "Open SkyMic to resume microphone"
+        case .off, .permissionDenied, .needsUserStart, .hardwareFailure:
+            return "Microphone is not running"
+        case .running:
+            return "Waiting for microphone state"
+        }
     }
 
     // MARK: - Input Level Presentation
@@ -864,13 +995,13 @@ public struct iPadSenderModel: Equatable, Sendable {
         return IndicatorReading(label: "Sending", value: "Not Sending", tone: .neutral, symbolName: "waveform")
     }
 
-    /// Indicator 4: Mac BlackHole 2ch output availability reported via control health messages.
+    /// Indicator 4: Mac audio device output availability reported via control health messages.
     public var macOutputIndicator: IndicatorReading {
         guard wanted, let link = activeLink, link.hasHealthReport else {
             return IndicatorReading(label: "Mac Output", value: "—", tone: .neutral, symbolName: "hifispeaker")
         }
         if link.macOutputAvailable {
-            return IndicatorReading(label: "Mac Output", value: "BlackHole 2ch", tone: .live, symbolName: "hifispeaker.fill")
+            return IndicatorReading(label: "Mac Output", value: "Ready", tone: .live, symbolName: "hifispeaker.fill")
         }
         return IndicatorReading(label: "Mac Output", value: "Unavailable", tone: .critical, symbolName: "speaker.slash.fill")
     }
@@ -1047,7 +1178,7 @@ public struct iPadSenderModel: Equatable, Sendable {
         }
 
         if isSending {
-            return "\(macName) is receiving audio into BlackHole 2ch."
+            return "\(macName) is receiving audio on the Mac's audio device."
         }
         if muted && connectionPhase == .connected {
             return "Connected to \(macName). Silence is sent while muted so unmuting is immediate."
@@ -1069,7 +1200,7 @@ public struct iPadSenderModel: Equatable, Sendable {
             return "Keeping the session active while reconnecting to \(macName)."
         case .connected:
             if activeLink?.macOutputAvailable == false {
-                return "Connected to \(macName), but BlackHole 2ch is unavailable."
+                return "Connected to \(macName), but the Mac's audio device is unavailable."
             }
             if !isCaptureKnownPause {
                 return "Connected to \(macName), waiting for it to report new audio packets."
@@ -1083,6 +1214,15 @@ public struct iPadSenderModel: Equatable, Sendable {
     /// Plain-language guidance banner when user attention, recovery context, or a halt explanation is needed.
     public var guidanceBanner: GuidanceBanner? {
         let macName = pairedMac?.name ?? "your Mac"
+
+        if let restartNotice = routeRestartNotice, !restartNotice.isEmpty {
+            return GuidanceBanner(
+                title: "Audio Stalled",
+                message: restartNotice,
+                tone: .warning,
+                symbolName: "exclamationmark.triangle.fill"
+            )
+        }
 
         if credentialMetadataUnavailable {
             return GuidanceBanner(
@@ -1154,8 +1294,8 @@ public struct iPadSenderModel: Equatable, Sendable {
         if connectionPhase == .connected, let link = activeLink {
             if !link.macOutputAvailable {
                 return GuidanceBanner(
-                    title: "BlackHole 2ch Unavailable on \(macName)",
-                    message: "\(macName) cannot play audio into BlackHole 2ch right now. Open SkyMic on your Mac to check BlackHole 2ch.",
+                    title: "Audio Device Unavailable on \(macName)",
+                    message: "\(macName) cannot play audio into the Mac's audio device right now. Open SkyMic on your Mac to check its audio device.",
                     tone: .critical,
                     symbolName: "speaker.slash.fill"
                 )
@@ -1183,10 +1323,19 @@ public struct iPadSenderModel: Equatable, Sendable {
                 symbolName: "arrow.triangle.2.circlepath"
             )
         case .interrupted(let detail):
-            let source = detail.isEmpty ? "a call, Siri, or another app" : detail
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowered = trimmed.lowercased()
+            let isSpecific = !trimmed.isEmpty
+                && lowered != "system interruption"
+                && lowered != "interrupted"
+                && lowered != "unknown"
+                && lowered != "audio route disconnected"
+            let message = isSpecific
+                ? "Interrupted by \(trimmed). Sending resumes automatically when the interruption ends."
+                : "Microphone capture is paused. Sending resumes automatically when it resumes."
             return GuidanceBanner(
                 title: "Microphone Paused",
-                message: "Interrupted by \(source). Sending resumes automatically when the interruption ends.",
+                message: message,
                 tone: .warning,
                 symbolName: "pause.circle.fill"
             )

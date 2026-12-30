@@ -58,6 +58,8 @@ public struct RenderedMuteButtonBinding {
     public let renderedMuted: Bool
     public let targetMuted: Bool
     public let renderedRequest: MuteButtonRequest
+    public let isEnabled: Bool
+    public let disabledReason: String?
     public let title: String
     public let systemImage: String
     public let handlePressChanged: @MainActor (Bool) -> Void
@@ -68,6 +70,8 @@ public struct RenderedMuteButtonBinding {
         captureEpoch: UInt64 = 0,
         muteOrder: UInt64 = 0,
         wasRunning: Bool = false,
+        isEnabled: Bool = true,
+        disabledReason: String? = nil,
         tracker: MuteButtonPressTracker,
         setMute: @escaping @MainActor (MuteButtonRequest) -> Void
     ) {
@@ -81,10 +85,13 @@ public struct RenderedMuteButtonBinding {
         self.renderedMuted = renderedMuted
         self.targetMuted = target
         self.renderedRequest = request
+        self.isEnabled = isEnabled
+        self.disabledReason = disabledReason
         self.title = renderedMuted ? "Unmute" : "Mute"
         self.systemImage = renderedMuted ? "mic.slash.fill" : "mic.slash"
         self.handlePressChanged = { isPressed in
             if isPressed {
+                guard isEnabled else { return }
                 tracker.beginPress(renderedRequest: request)
             } else {
                 tracker.endPressDeferred()
@@ -97,27 +104,32 @@ public struct RenderedMuteButtonBinding {
     }
 }
 
-private struct PressCapturingMuteButtonStyle: ButtonStyle {
+struct PressCapturingMuteButtonStyle: ButtonStyle {
     let isProminent: Bool
     let tint: Color?
+    var isEnabled: Bool = true
     let onPressChanged: (Bool) -> Void
 
     func makeBody(configuration: Configuration) -> some View {
         let effectiveColor = tint ?? .accentColor
+        let foreground: Color = isEnabled
+            ? (isProminent ? Color.white : effectiveColor)
+            : Color.secondary
+        let background: Color = isEnabled
+            ? (isProminent
+                ? effectiveColor.opacity(configuration.isPressed ? 0.78 : 1.0)
+                : effectiveColor.opacity(configuration.isPressed ? 0.28 : 0.15))
+            : Color.secondary.opacity(0.14)
         configuration.label
             .font(.body)
             .padding(.vertical, 7)
             .padding(.horizontal, 12)
-            .foregroundStyle(isProminent ? Color.white : effectiveColor)
+            .foregroundStyle(foreground)
             .background(
                 Capsule(style: .continuous)
-                    .fill(
-                        isProminent
-                            ? effectiveColor.opacity(configuration.isPressed ? 0.78 : 1.0)
-                            : effectiveColor.opacity(configuration.isPressed ? 0.28 : 0.15)
-                    )
+                    .fill(background)
             )
-            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1.0) : 0.72)
             .onChange(of: configuration.isPressed) { _, isPressed in
                 onPressChanged(isPressed)
             }
@@ -160,6 +172,8 @@ public struct LinkedSenderView: View {
             captureEpoch: model.captureEpoch,
             muteOrder: model.muteOrder,
             wasRunning: model.wanted,
+            isEnabled: model.canToggleMuteInApp,
+            disabledReason: model.unmuteDisabledReason,
             tracker: tracker,
             setMute: onSetMute
         )
@@ -221,6 +235,19 @@ public struct LinkedSenderView: View {
             primaryButtonsRow
                 .padding(.vertical, 4)
                 .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+
+            if let disabledReason = model.unmuteDisabledReason {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text("Unmute unavailable: \(disabledReason)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
 
             InputLevelView(model: model)
         }
@@ -319,9 +346,17 @@ public struct LinkedSenderView: View {
             PressCapturingMuteButtonStyle(
                 isProminent: muteBinding.renderedMuted,
                 tint: muteBinding.renderedMuted ? .orange : nil,
+                isEnabled: muteBinding.isEnabled,
                 onPressChanged: muteBinding.handlePressChanged
             )
         )
+        .disabled(!muteBinding.isEnabled)
+        .accessibilityLabel(
+            muteBinding.isEnabled
+                ? muteBinding.title
+                : "\(muteBinding.title) — \(muteBinding.disabledReason ?? "Unavailable")"
+        )
+        .accessibilityHint(muteBinding.disabledReason ?? "")
     }
 
     // MARK: - Section 1b: Optional Floating Control (Picture in Picture)

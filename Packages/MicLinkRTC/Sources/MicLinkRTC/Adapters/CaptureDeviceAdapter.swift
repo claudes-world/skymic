@@ -1,230 +1,124 @@
 // SPDX-License-Identifier: MIT
 
-import AudioToolbox
+import CMicLinkRT
 import Foundation
 import LiveKitWebRTC
 import MicLinkCore
 import os
 
-/// Isolated per-link sender `LKRTCAudioDevice` backed by one preallocated slot of `CaptureFanOut`
-/// and controlled by one `CaptureAudioGate` (R1–R3).
-public final class CaptureDeviceAdapter: NSObject, LKRTCAudioDevice, @unchecked Sendable {
-    public let gate: CaptureAudioGate
+public final class CaptureDeviceAdapter: NSObject, LKRTCAudioDevice, RouteAudioAuthorizing, @unchecked Sendable {
+    internal let consumerID: RouteConsumerID
     private weak var fanOut: CaptureFanOut?
+    private let worker: CaptureWorker
+    internal let handle: RouteConsumerHandle
+    /// Tracks the `LKRTCAudioDevice` protocol init lifecycle independently of consumer retirement so
+    /// WebRTC's `ObjCAudioDevice::Terminate()` always invokes `terminateDevice()` and releases us.
+    private let admInitialized = CMicAtomicBool(false)
 
-    internal init(
-        fanOut: CaptureFanOut,
-        initialTiming: StreamTiming = StreamTiming(PCMFormat(sampleRate: 48_000, channels: 1), buffer: 0.01, latency: 0)
-    ) {
-        self.fanOut = fanOut
-        self.gate = CaptureAudioGate(
-            requiresBoundaryVerification: false,
-            externalGateEnabled: false,
-            initialTiming: initialTiming
-        )
+    internal init(fanOut: CaptureFanOut, worker: CaptureWorker, handle: RouteConsumerHandle) {
+        self.consumerID = handle.id; self.fanOut = fanOut; self.worker = worker; self.handle = handle
         super.init()
     }
+    deinit { _ = retireAndDetach(retainUntilReleased: nil) }
 
-    deinit {
-        retireAndDetach(synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
+    internal var isRevokedAtomically: Bool { handle.revoked.load() }
+    internal var isPermanentlyRevoked: Bool { handle.revoked.load() || handle.leafLock.withLock { $0.permanentlyRevoked } }
+    internal var isBoundaryVerified: Bool { !handle.revoked.load() && handle.leafLock.withLock { $0.isVerified && $0.appliedSuspendSeq == handle.suspendSeq.load() } }
+    internal var isAudioAuthorized: Bool { !handle.revoked.load() && handle.leafLock.withLock { $0.isOpen && $0.appliedSuspendSeq == handle.suspendSeq.load() } }
+    internal var currentAuthEpoch: UInt64 { handle.leafLock.withLock { $0.authEpoch } }
+    internal var freshnessDeadlineNs: UInt64 { handle.leafLock.withLock { $0.freshnessDeadlineNs } }
+
+    @discardableResult internal func configureLinkAuthorization(requiresVerification: Bool, externalGate: Bool, cacheLifetimeNs: UInt64, onWorkerUnavailable: @escaping @Sendable () -> Void) -> Bool {
+        handle.metaLock.withLockUnchecked { $0.onWorkerUnavailable = onWorkerUnavailable }
+        return fanOut?.callSync { worker.enqueue(.configureAuth(id: self.consumerID, requiresVerification: requiresVerification, externalGate: externalGate, cacheLifetimeNs: cacheLifetimeNs, reply: $0)) } ?? false
     }
-
-    internal func bindToFanOutSlot(
-        index: Int,
-        slot: CaptureFanOutSlot,
-        ownershipGeneration: UInt64,
-        timing: StreamTiming,
-        streamActive: Bool,
-        streamVersion: UInt64 = 1
-    ) {
-        gate.bindSlot(
-            index: index,
-            slot: slot,
-            ownershipGeneration: ownershipGeneration,
-            timing: timing,
-            streamActive: streamActive,
-            streamVersion: streamVersion
-        )
+    internal func beginStatisticsCollection(nowNs: UInt64) -> StatisticsCollectionToken {
+        let s = handle.leafLock.withLock { ($0.authEpoch, $0.freshnessDeadlineNs) }
+        return StatisticsCollectionToken(epoch: s.0, requestedAtMonotonicNs: nowNs, freshnessDeadlineNs: s.1)
     }
-
-    @discardableResult
-    internal func reconcileStreamSnapshot(
-        timing: StreamTiming,
-        streamActive: Bool,
-        streamVersion: UInt64
-    ) -> Bool {
-        let phase1 = gate.reconcileStreamSnapshotPhase1(
-            timing: timing,
-            streamActive: streamActive,
-            streamVersion: streamVersion
-        )
-        switch phase1.status {
-        case .stalled:
-            return false
-        case .staleOrRetired:
-            return true
-        case .prepared:
-            guard streamActive, let rawDelegate = phase1.delegate else { return true }
-            notifyInputTransitionSynchronously(delegate: rawDelegate)
-            gate.reconcileStreamSnapshotPhase2(
-                timing: timing,
-                restartGeneration: phase1.restartGeneration,
-                streamVersion: streamVersion
-            )
-            return true
-        }
+    internal func remainingFreshnessWaitNs(nowNs: UInt64) -> UInt64 {
+        let dl = handle.leafLock.withLock { $0.freshnessDeadlineNs }
+        return nowNs > dl ? 0 : ((dl - nowNs) == UInt64.max ? UInt64.max : (dl - nowNs + 1))
     }
-
-    internal var isDetachedForTesting: Bool { gate.isDetachedForTesting }
-    internal var hasInFlightAudioCallbacks: Bool { gate.hasInFlightCallbacks }
-    internal var wantsCaptureSink: Bool { gate.wantsCaptureSink }
-
-    internal func setTestingHookAfterFinalAuthReadBeforeDeliver(_ hook: (@Sendable () -> Void)?) {
-        gate.setTestingHookAfterFinalAuthReadBeforeDeliver(hook)
-    }
-
-    internal func setTestingHookBeforeDeliveryRecheck(_ hook: (@Sendable () -> Void)?) {
-        gate.setTestingHookBeforeDeliveryRecheck(hook)
-    }
-
-    internal func bindLinkAuthorization(
-        _ authorization: LinkAudioAuthorization,
-        onExternalGate: @escaping @Sendable (Bool) -> Void
-    ) {
-        gate.bindLinkAuthorization(authorization, onExternalGate: onExternalGate)
-    }
-
-    /// Single R1/R2 retirement & detach path: atomic retire + handoff to `CaptureFanOut.reclaimQueue`.
-    internal func retireAndDetach(
-        synchronouslyReconcileSink: Bool = true,
-        retainUntilReclaimed: AnyObject? = nil
-    ) {
-        if let owner = fanOut {
-            owner.retire(
-                self,
-                synchronouslyReconcileSink: synchronouslyReconcileSink,
-                retainUntilReclaimed: retainUntilReclaimed
-            )
-            return
-        }
-        gate.retireSynchronously()
-        let extraBox = RTUncheckedSendable(retainUntilReclaimed)
-        DispatchQueue.global(qos: .utility).async { [gate] in
-            if let slot = gate.currentSlot {
-                _ = slot.lease.deactivateAndQuiesce(timeoutNs: nil, isInterrupted: nil)
+    @discardableResult internal func setExternalGateSyncOutcome(_ open: Bool, nowNs: UInt64) -> Bool? {
+        guard let fanOut else { return nil }
+        return fanOut.callSync { reply in
+            handle.controlSeqLock.withLock { _ in
+                let seq = handle.gateSeq.addAndFetch(1), sSeq: UInt64 = open ? 0 : handle.suspendSeq.addAndFetch(1)
+                worker.enqueue(.setGate(id: self.consumerID, open: open, seq: seq, suspendSeq: sSeq, nowNs: nowNs, reply: reply))
             }
-            gate.finishReclamationAfterDrain()
-            withExtendedLifetime(extraBox.value) {}
         }
     }
-
-    private func notifyInputTransitionSynchronously(delegate: any LKRTCAudioDeviceDelegate) {
-        let delegateBox = RTUncheckedSendable(delegate)
-        delegate.dispatchSync { [weak self] in
-            guard let self, self.gate.isActiveForADMNotification else { return }
-            delegateBox.value.notifyAudioInputInterrupted()
-            delegateBox.value.notifyAudioInputParametersChange()
-            self.gate.recordADMNotifications()
+    @discardableResult internal func setExternalGateSync(_ open: Bool, nowNs: UInt64) -> Bool {
+        setExternalGateSyncOutcome(open, nowNs: nowNs) ?? false
+    }
+    @discardableResult internal func requestSuspendAuthAsync(nowNs: UInt64) -> UInt64 {
+        handle.controlSeqLock.withLock { _ in
+            let sSeq = handle.suspendSeq.addAndFetch(1)
+            worker.enqueue(.suspendAuth(id: self.consumerID, suspendSeq: sSeq, nowNs: nowNs, reply: nil))
+            return sSeq
         }
     }
-
-    // MARK: - Public gate & lifecycle API (unchanged)
-
-    public var isGateOpen: Bool { gate.isEffectivelyOpenForAudio }
-    public var deliveredCallbacks: Int64 { gate.deliveredCallbacks }
-    public var deliveredFrames: Int64 { gate.deliveredFrames }
-    public var formatMismatchCallbacks: Int64 { gate.formatMismatchCallbacks }
-    public var notificationCounts: (interrupted: Int, parametersChanged: Int) { gate.notificationCounts }
-
-    public func setGate(_ open: Bool) {
-        gate.setExternalGate(open)
+    internal func completeSuspendAuthSync(suspendSeq: UInt64, nowNs: UInt64) -> (epoch: UInt64, freshnessDeadlineNs: UInt64)? {
+        guard !handle.revoked.load() else { return nil }
+        let res: (UInt64, UInt64)? = fanOut?.callSync { worker.enqueue(.suspendAuth(id: self.consumerID, suspendSeq: suspendSeq, nowNs: nowNs, reply: $0)) }
+        return res.map { (epoch: $0.0, freshnessDeadlineNs: $0.1) }
+    }
+    internal func submitAuthEvidenceSync(collection: StatisticsCollectionToken, ok: Bool, nowNs: UInt64) -> AuthCommitResult {
+        guard !handle.revoked.load() else { return .permanentlyClosed }
+        return fanOut?.callSync { worker.enqueue(.submitAuthEvidence(id: self.consumerID, epoch: collection.epoch, requestedAtNs: collection.requestedAtMonotonicNs, ok: ok, nowNs: nowNs, reply: $0)) } ?? .permanentlyClosed
+    }
+    internal func revokeAtomically() { handle.revoked.store(true) }
+    @discardableResult internal func retireAndDetach(retainUntilReleased: AnyObject?) -> Bool {
+        handle.revoked.store(true)
+        if let retainUntilReleased { handle.retainUntilReleased(retainUntilReleased) }
+        guard let fanOut else { worker.enqueue(.retire(id: consumerID, nowNs: cmic_monotonic_now_ns(), reply: nil)); return false }
+        return fanOut.callSync({ worker.enqueue(.retire(id: self.consumerID, nowNs: cmic_monotonic_now_ns(), reply: $0)) }) == nil
     }
 
-    public func detach() {
-        retireAndDetach(synchronouslyReconcileSink: true, retainUntilReclaimed: nil)
-    }
+    public var isGateOpen: Bool { !handle.revoked.load() && handle.leafLock.withLock { $0.isReadyForAudio } }
+    public var isADMReady: Bool { handle.leafLock.withLock { $0.isADMReady } }
+    public var deliveredCallbacks: Int64 { handle.audioCallbacks.load() }
+    public var deliveredFrames: Int64 { handle.audioFrames.load() }
+    public var formatMismatchCallbacks: Int64 { fanOut?.formatMismatchCallbacks ?? 0 }
+    public var notificationCounts: (interrupted: Int, parametersChanged: Int) { handle.leafLock.withLock { ($0.interruptionNotifications, $0.parameterNotifications) } }
+    public func setGate(_ open: Bool) { _ = setExternalGateSync(open, nowNs: cmic_monotonic_now_ns()) }
+    public func detach() { _ = retireAndDetach(retainUntilReleased: nil) }
 
-    // MARK: - StreamEvent callbacks from CaptureFanOut
-
-    internal func handleStreamWillStop(streamVersion: UInt64 = UInt64.max) {
-        gate.handleStreamWillStop(streamVersion: streamVersion)
-    }
-
-    internal func prepareForStreamWillStart(
-        timing: StreamTiming,
-        streamVersion: UInt64 = UInt64.max
-    ) -> (status: StreamPrepareStatus, restartGeneration: UInt64) {
-        let prep = gate.prepareForStreamWillStart(timing: timing, streamVersion: streamVersion)
-        guard prep.status == .prepared else { return (prep.status, prep.restartGeneration) }
-        if let rawDelegate = prep.delegate {
-            notifyInputTransitionSynchronously(delegate: rawDelegate)
-        }
-        return (.prepared, prep.restartGeneration)
-    }
-
-    internal func completeStreamDidStart(
-        timing: StreamTiming,
-        restartGeneration: UInt64,
-        streamVersion: UInt64 = UInt64.max
-    ) {
-        gate.completeStreamDidStart(
-            timing: timing,
-            restartGeneration: restartGeneration,
-            streamVersion: streamVersion
-        )
-    }
-
-    // MARK: - LKRTCAudioDevice conformance (ADM thread — R3: never enters fanOut synchronously)
-
-    public var deviceInputSampleRate: Double { gate.currentTiming.format.sampleRate }
-    public var inputIOBufferDuration: TimeInterval { gate.currentTiming.ioBufferSeconds }
-    public var inputNumberOfChannels: Int { gate.currentTiming.format.channels }
-    public var inputLatency: TimeInterval { gate.currentTiming.latencySeconds }
-
+    public var deviceInputSampleRate: Double { handle.leafLock.withLock { $0.timing.format.sampleRate } }
+    public var inputIOBufferDuration: TimeInterval { handle.leafLock.withLock { $0.timing.ioBufferSeconds } }
+    public var inputNumberOfChannels: Int { handle.leafLock.withLock { $0.timing.format.channels } }
+    public var inputLatency: TimeInterval { handle.leafLock.withLock { $0.timing.latencySeconds } }
     public var deviceOutputSampleRate: Double { 48_000 }
     public var outputIOBufferDuration: TimeInterval { 0.01 }
     public var outputNumberOfChannels: Int { 1 }
     public var outputLatency: TimeInterval { 0 }
 
-    public var isInitialized: Bool { gate.isInitialized }
-
+    public var isInitialized: Bool { admInitialized.load() }
     public func initialize(with delegate: any LKRTCAudioDeviceDelegate) -> Bool {
-        gate.initializeDevice(with: delegate)
+        guard !handle.revoked.load() else { return false }
+        let box = SendableBox(delegate)
+        let ok = fanOut?.callSync { worker.enqueue(.admInit(id: self.consumerID, delegate: box, reply: $0)) } ?? false
+        if ok { admInitialized.store(true) }
+        return ok
     }
-
     public func terminateDevice() -> Bool {
-        // R1 + R3: atomic retire + async handoff to fan-out reclaimer (never enters fan-out synchronously).
-        gate.retireSynchronously()
-        if let owner = fanOut {
-            owner.retireAsync(self)
-        } else {
-            retireAndDetach(synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
+        admInitialized.store(false)
+        handle.revoked.store(true)
+        guard let fanOut else {
+            worker.enqueue(.retire(id: consumerID, nowNs: cmic_monotonic_now_ns(), reply: nil))
+            return true
         }
-        return true
+        return fanOut.callSync { worker.enqueue(.admTerminate(id: self.consumerID, nowNs: cmic_monotonic_now_ns(), reply: $0)) } ?? true
     }
-
     public var isPlayoutInitialized: Bool { false }
     public func initializePlayout() -> Bool { true }
     public var isPlaying: Bool { false }
     public func startPlayout() -> Bool { true }
     public func stopPlayout() -> Bool { true }
-
-    public var isRecordingInitialized: Bool { gate.isRecordingInitialized }
-    public func initializeRecording() -> Bool { gate.initializeRecording() }
-    public var isRecording: Bool { gate.isRecording }
-
-    public func startRecording() -> Bool {
-        let prep = gate.beginStartRecording()
-        guard prep.ok, let rawDelegate = prep.delegate else { return false }
-        notifyInputTransitionSynchronously(delegate: rawDelegate)
-        gate.commitStartRecording(startGeneration: prep.startGeneration)
-        fanOut?.reconcileSinkAsync()
-        return true
-    }
-
-    public func stopRecording() -> Bool {
-        gate.stopRecording()
-        fanOut?.reconcileSinkAsync()
-        return true
-    }
+    public var isRecordingInitialized: Bool { handle.leafLock.withLock { $0.ioInitialized } }
+    public func initializeRecording() -> Bool { guard !handle.revoked.load() else { return false }; return fanOut?.callSync { worker.enqueue(.admInitRec(id: self.consumerID, reply: $0)) } ?? false }
+    public var isRecording: Bool { handle.leafLock.withLock { $0.active } }
+    public func startRecording() -> Bool { guard !handle.revoked.load() else { return false }; return fanOut?.callSync { worker.enqueue(.admStartRec(id: self.consumerID, reply: $0)) } ?? false }
+    public func stopRecording() -> Bool { fanOut?.callSync { worker.enqueue(.admStopRec(id: self.consumerID, reply: $0)) } ?? false }
 }

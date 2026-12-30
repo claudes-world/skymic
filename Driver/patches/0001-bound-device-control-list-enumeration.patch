@@ -1,0 +1,143 @@
+Subject: Bound kAudioObjectPropertyControlList sizing and enumeration
+What: Share one bounded helper (copy_device_control_list) for both
+      device_control_list_size and kAudioObjectPropertyControlList retrieval,
+      filtering by device object list, requested scope, and pitch-control state.
+Why:  device_control_list_size previously counted kObjectID_Pitch_Adjust even
+      when gPitch_Adjust_Enabled was false (the default). The retrieval loop
+      skipped pitch adjust without an upper bound on index i, reading past the
+      end of kDevice_ObjectList inside coreaudiod. It also ignored mScope and
+      indexed kDevice_ObjectList when enumerating kObjectID_Device2.
+Date: 2026-12-30
+Upstream: ExistentialAudio/BlackHole v0.7.3 (commit fd80bb03a7e64de91f95698acff67168d28ab195)
+
+--- a/BlackHole/BlackHole.c
++++ b/BlackHole/BlackHole.c
+@@ -561,39 +561,59 @@
+ 
+ }
+ 
+-static UInt32 device_control_list_size(AudioObjectPropertyScope scope, AudioObjectID objectID) {
+-    
++static UInt32 copy_device_control_list(AudioObjectPropertyScope scope, AudioObjectID objectID, bool pitchAdjustEnabled, AudioObjectID* outControls, UInt32 maxControls) {
++    const struct ObjectInfo* objectList = NULL;
++    UInt32 objectListSize = 0;
++
+     switch (objectID) {
+         case kObjectID_Device:
+-        {
+-            
+-            UInt32 count = 0;
+-            for (UInt32 i = 0; i < kDevice_ObjectListSize; i++)
+-            {
+-                count += (kDevice_ObjectList[i].type == kObjectType_Control && (kDevice_ObjectList[i].scope == scope || scope == kAudioObjectPropertyScopeGlobal));
+-            }
+-
+-            return count;
+-        }
++            objectList = kDevice_ObjectList;
++            objectListSize = kDevice_ObjectListSize;
+             break;
++
+         case kObjectID_Device2:
++            objectList = kDevice2_ObjectList;
++            objectListSize = kDevice2_ObjectListSize;
++            break;
++
++        default:
++            return 0;
++    }
++
++    UInt32 count = 0;
++    for (UInt32 i = 0; i < objectListSize; i++)
++    {
++        if (objectList[i].type != kObjectType_Control)
+         {
+-            
+-            UInt32 count = 0;
+-            for (UInt32 i = 0; i < kDevice2_ObjectListSize; i++)
++            continue;
++        }
++        if (scope != kAudioObjectPropertyScopeGlobal && objectList[i].scope != scope)
++        {
++            continue;
++        }
++        if (!pitchAdjustEnabled && objectList[i].id == kObjectID_Pitch_Adjust)
++        {
++            continue;
++        }
++        if (outControls != NULL)
++        {
++            if (count >= maxControls)
+             {
+-                count += (kDevice2_ObjectList[i].type == kObjectType_Control && (kDevice2_ObjectList[i].scope == scope || scope == kAudioObjectPropertyScopeGlobal));
++                break;
+             }
+-
+-            return count;
++            outControls[count] = objectList[i].id;
+         }
+-            break;
+-            
+-        default:
+-            return 0;
+-            break;
++        count++;
+     }
+ 
++    return count;
++}
++
++static UInt32 device_control_list_size(AudioObjectPropertyScope scope, AudioObjectID objectID) {
++    pthread_mutex_lock(&gPlugIn_StateMutex);
++    bool pitchAdjustEnabled = gPitch_Adjust_Enabled;
++    pthread_mutex_unlock(&gPlugIn_StateMutex);
++    return copy_device_control_list(scope, objectID, pitchAdjustEnabled, NULL, 0);
+ }
+ 
+ static UInt32 minimum(UInt32 a, UInt32 b) {
+@@ -2726,37 +2746,15 @@
+ 			//	Calculate the number of items that have been requested. Note that this
+ 			//	number is allowed to be smaller than the actual size of the list. In such
+ 			//	case, only that number of items will be returned
++			{
++				pthread_mutex_lock(&gPlugIn_StateMutex);
++				bool pitchAdjustEnabled = gPitch_Adjust_Enabled;
++				pthread_mutex_unlock(&gPlugIn_StateMutex);
+ 
+-            theNumberItemsToFetch = minimum(inDataSize / sizeof(AudioObjectID), device_control_list_size(inAddress->mScope, inObjectID));
+-
+-            //    fill out the list with as many objects as requested
+-            switch (inObjectID) {
+-                case kObjectID_Device:
+-                    pthread_mutex_lock(&gPlugIn_StateMutex);
+-                    for (UInt32 i = 0, k = 0; k < theNumberItemsToFetch; i++)
+-                    {
+-                        // TODO remove hack! There must be a better way than looking for a fixed i
+-                        if ((kDevice_ObjectList[i].type == kObjectType_Control) && !(!gPitch_Adjust_Enabled && kDevice_ObjectList[i].id==kObjectID_Pitch_Adjust))
+-                        {
+-                            ((AudioObjectID*)outData)[k++] = kDevice_ObjectList[i].id;
+-                        }
+-                    }
+-                    pthread_mutex_unlock(&gPlugIn_StateMutex);
+-                    break;
+-
+-                case kObjectID_Device2:
+-                    for (UInt32 i = 0, k = 0; k < theNumberItemsToFetch; i++)
+-                    {
+-                        if ((kDevice_ObjectList[i].type == kObjectType_Control) && !(!gPitch_Adjust_Enabled && kDevice_ObjectList[i].id==kObjectID_Pitch_Adjust))
+-                        {
+-                            ((AudioObjectID*)outData)[k++] = kDevice2_ObjectList[i].id;
+-                        }
+-                    }
+-                    break;
+-            }
+-
+-			//	report how much we wrote
+-			*outDataSize = theNumberItemsToFetch * sizeof(AudioObjectID);
++				UInt32 maxItems = inDataSize / sizeof(AudioObjectID);
++				theNumberItemsToFetch = copy_device_control_list(inAddress->mScope, inObjectID, pitchAdjustEnabled, (AudioObjectID*)outData, maxItems);
++				*outDataSize = theNumberItemsToFetch * sizeof(AudioObjectID);
++			}
+ 			break;
+ 
+ 		case kAudioDevicePropertySafetyOffset:

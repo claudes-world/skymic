@@ -1,845 +1,402 @@
 // SPDX-License-Identifier: MIT
 
 import AudioToolbox
+import CMicLinkRT
 import Darwin
 import Foundation
 import LiveKitWebRTC
 import MicLinkCore
 import os
 
-/// Preallocated real-time consumer slot inside `CaptureFanOut` (R1–R3).
-///
-/// Lifecycle: `.free` (reclaimed) -> `.installed` -> `.retired` (one atomic step, no lock/queue)
-/// -> `.free` (cleared by `CaptureFanOut.reclaimQueue` strictly after `lease.inFlightCount == 0`).
-final class CaptureFanOutSlot: @unchecked Sendable {
-    private static let timestampFlags = AudioTimeStampFlags(
-        rawValue: AudioTimeStampFlags.hostTimeValid.rawValue | AudioTimeStampFlags.sampleTimeValid.rawValue
-    )
-
-    let lease = RTQuiescableLease()
-    let deliveredCallbacks = RTAtomicInt64(0)
-    let deliveredFrames = RTAtomicInt64(0)
-    let formatMismatchCallbacks = RTAtomicInt64(0)
-    private let sampleTimeCounter = RTAtomicInt64(0)
-    /// Atomic retired generation token (0 = not retired). Set without any lock or queue (R1).
-    private let retiredGeneration = RTAtomicInt64(0)
+internal enum CaptureWorkItem: Sendable {
+    case allocate(requiresVerification: Bool, externalGate: Bool, reply: SyncReply<RouteConsumerHandle?>)
+    case configureAuth(id: RouteConsumerID, requiresVerification: Bool, externalGate: Bool, cacheLifetimeNs: UInt64, reply: SyncReply<Bool>)
+    case admInit(id: RouteConsumerID, delegate: SendableBox<any LKRTCAudioDeviceDelegate>, reply: SyncReply<Bool>)
+    case admInitRec(id: RouteConsumerID, reply: SyncReply<Bool>), admStartRec(id: RouteConsumerID, reply: SyncReply<Bool>)
+    case admStopRec(id: RouteConsumerID, reply: SyncReply<Bool>), admTerminate(id: RouteConsumerID, nowNs: UInt64, reply: SyncReply<Bool>)
+    case retire(id: RouteConsumerID, nowNs: UInt64, reply: SyncReply<Bool>?)
+    case setGate(id: RouteConsumerID, open: Bool, seq: UInt64, suspendSeq: UInt64, nowNs: UInt64, reply: SyncReply<Bool>)
+    case suspendAuth(id: RouteConsumerID, suspendSeq: UInt64, nowNs: UInt64, reply: SyncReply<(UInt64, UInt64)>?)
+    case submitAuthEvidence(id: RouteConsumerID, epoch: UInt64, requestedAtNs: UInt64, ok: Bool, nowNs: UInt64, reply: SyncReply<AuthCommitResult>)
+    case streamWillStop(reply: SyncReply<Bool>), streamWillStart(timing: StreamTiming, reply: SyncReply<Bool>)
+    case admNotified(id: RouteConsumerID, opID: UInt64), probe(SyncReply<Bool>), shutdown
     #if DEBUG
-    private let debugDeliveryAccounting: CaptureDebugDeliveryAccounting
+    case debugHold(entered: DispatchSemaphore, release: DispatchSemaphore)
     #endif
-    /// Short leaf lock protecting non-RT slot field mutations ONLY while `lease.inFlightCount == 0`.
-    /// NEVER held across any wait.
-    private let ownershipLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+}
+
+internal final class CaptureWorker: RouteWatchdogTarget, @unchecked Sendable {
+    private static let tsFlags = AudioTimeStampFlags(rawValue: AudioTimeStampFlags.hostTimeValid.rawValue | AudioTimeStampFlags.sampleTimeValid.rawValue)
+
+    private struct Runtime {
+        let id: RouteConsumerID, handle: RouteConsumerHandle
+        var delegate: (any LKRTCAudioDeviceDelegate)?, deliverBlock: LKRTCAudioDeviceDeliverRecordedDataBlock?
+        var sampleTime: Int64 = 0, interruptCount = 0, paramCount = 0
+    }
+
+    let ringBox: CaptureRingBox
+    let watchdog: RouteWatchdog
+    private let mailbox = RouteMailbox<CaptureWorkItem>()
+    private let shutdownFlag = CMicAtomicBool(false), progressCounter = CMicAtomicUInt64(0), activeCountAtomic = CMicAtomicInt32(0)
+    private let processClock: ProcessRunClock, pcmScratch: UnsafeMutablePointer<Int16>
+    private let physicalLock: OSAllocatedUnfairLock<(timing: StreamTiming, active: Bool)>
+
+    private var machine: CaptureRouteMachine
+    private var runtimes = Fixed2Slots<Runtime>(), mailboxScratch: [CaptureWorkItem] = []
+    private var clockLeased = false, lastTick: UInt64 = 0
+    private var workerThread: RouteWorkerThread!
 
     #if DEBUG
-    init(debugDeliveryAccounting: CaptureDebugDeliveryAccounting = CaptureDebugDeliveryAccounting.shared) {
-        self.debugDeliveryAccounting = debugDeliveryAccounting
-    }
-    #else
-    init() {}
+    private let hasBeforeHook = CMicAtomicBool(false), beforeHookLock = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+    private let hasHostTimeHook = CMicAtomicBool(false), hostTimeHookLock = OSAllocatedUnfairLock<(@Sendable (UInt64) -> Void)?>(initialState: nil)
+    var testingHookBeforeDeliver: (@Sendable () -> Void)? { get { beforeHookLock.withLock { $0 } } set { beforeHookLock.withLock { $0 = newValue }; hasBeforeHook.store(newValue != nil) } }
+    var testingOnDeliveredHostTime: (@Sendable (UInt64) -> Void)? { get { hostTimeHookLock.withLock { $0 } } set { hostTimeHookLock.withLock { $0 = newValue }; hasHostTimeHook.store(newValue != nil) } }
+    var workerThreadIDForTesting: UInt64 { workerThread.threadID }
     #endif
 
-    // Mutated strictly under `ownershipLock` when `lease` is inactive and `lease.inFlightCount == 0`.
-    var deliverBlock: LKRTCAudioDeviceDeliverRecordedDataBlock?
-    var gateWordPointer: UnsafeMutablePointer<Int64>?
-    var gateAdmittedPointer: UnsafeMutablePointer<Int32>?
-    var linkAuthWordPointer: UnsafeMutablePointer<Int64>?
-    var linkAuthAdmittedPointer: UnsafeMutablePointer<Int32>?
-    var ownerDeliveredCallbacksPointer: UnsafeMutablePointer<Int64>?
-    var ownerDeliveredFramesPointer: UnsafeMutablePointer<Int64>?
-    var ownerFormatMismatchPointer: UnsafeMutablePointer<Int64>?
-    var retainedGateAtomics: [AnyObject] = []
-    var retainedLinkAuthAtomics: [AnyObject] = []
-    var expectedSampleRate: Double = 48_000
-    var expectedChannels: Int = 1
-    var testingHookBeforeDeliveryRecheck: (@Sendable () -> Void)?
-    var testingHookAfterFinalAuthReadBeforeDeliver: (@Sendable () -> Void)?
-
-    var hasInFlightCallbacks: Bool { lease.inFlightCount > 0 }
-
-    /// R1: One atomic retirement step (no lock, no queue, no wait).
-    /// Immediately stops all future audio-thread entries into this slot.
-    func retireAtomically(ownerGeneration: UInt64) {
-        lease.deactivate()
-        if ownerGeneration != 0 {
-            retiredGeneration.store(Int64(bitPattern: ownerGeneration))
+    init(initialTiming: StreamTiming, initiallyActive: Bool, cacheLifetimeNs: UInt64, admWaitTicks: UInt64, admProbeTicks: UInt64, policy: RouteTimingPolicy, processClock: ProcessRunClock) {
+        self.processClock = processClock; self.watchdog = RouteWatchdog(timingPolicy: policy)
+        self.physicalLock = OSAllocatedUnfairLock(initialState: (initialTiming, initiallyActive))
+        let sr = UInt32(max(8_000, Int(initialTiming.format.sampleRate.rounded()))), ch = UInt32(max(1, min(2, initialTiming.format.channels)))
+        self.ringBox = CaptureRingBox(sampleRate: sr, channels: ch)
+        self.machine = CaptureRouteMachine(timing: initialTiming, streamActive: initiallyActive, streamVersion: 1, cacheLifetimeNs: cacheLifetimeNs, admWaitTicks: admWaitTicks, admProbeTicks: admProbeTicks)
+        let scratch = UnsafeMutablePointer<Int16>.allocate(capacity: 4096 * 2); scratch.initialize(repeating: 0, count: 4096 * 2); self.pcmScratch = scratch
+        self.mailboxScratch.reserveCapacity(16)
+        let wd = self.watchdog, ringRef = self.ringBox
+        self.workerThread = RouteWorkerThread.spawn(name: "MicLinkRTC.CaptureWorker", simulateRefusal: policy.simulateRTSchedulingRefusal, onPolicyResult: { g, _ in wd.recordPolicyResult(g) }) { [weak self] in
+            withExtendedLifetime(ringRef) { self?.runLoop() }
         }
     }
 
-    func isRetired(ownerGeneration: UInt64) -> Bool {
-        ownerGeneration != 0 && UInt64(bitPattern: retiredGeneration.load()) == ownerGeneration
+    deinit { if clockLeased { processClock.release(); clockLeased = false }; pcmScratch.deinitialize(count: 4096 * 2); pcmScratch.deallocate() }
+
+    var ring: CMicCaptureRingRef { ringBox.raw }
+    var workerProgressCount: UInt64 { progressCounter.load() }
+    var activeConsumerCount: Int { Int(activeCountAtomic.load()) }
+    var currentPhysical: (timing: StreamTiming, active: Bool) { physicalLock.withLock { $0 } }
+
+    func enqueue(_ item: CaptureWorkItem) { mailbox.enqueue(item); cmic_capture_ring_notify_mailbox(ring) }
+    func enqueueProbe(_ reply: SyncReply<Bool>) { enqueue(.probe(reply)) }
+    func updatePhysical(active: Bool, timing: StreamTiming? = nil) { physicalLock.withLock { p in p.active = active; if let timing { p.timing = timing } } }
+    func shutdownAndJoin(timeoutNs: UInt64) {
+        watchdog.markShutDown(); shutdownFlag.store(true); cmic_capture_ring_set_accepting(ring, false); enqueue(.shutdown)
+        _ = workerThread.joinBounded(timeoutNs: timeoutNs)
     }
 
-    private func resetFieldsLocked() {
-        self.deliverBlock = nil
-        self.gateWordPointer = nil
-        self.gateAdmittedPointer = nil
-        self.linkAuthWordPointer = nil
-        self.linkAuthAdmittedPointer = nil
-        self.ownerDeliveredCallbacksPointer = nil
-        self.ownerDeliveredFramesPointer = nil
-        self.ownerFormatMismatchPointer = nil
-        self.retainedGateAtomics = []
-        self.retainedLinkAuthAtomics = []
-        self.testingHookBeforeDeliveryRecheck = nil
-        self.testingHookAfterFinalAuthReadBeforeDeliver = nil
-        retiredGeneration.store(0)
+    @inline(__always) private func recordProgress() {
+        _ = progressCounter.addAndFetch(1)
+        if watchdog.isStalledAtomic.load() { watchdog.markRecoveredFromWorker() }
     }
+    @inline(__always) private func runtimeSlot(for id: RouteConsumerID) -> Int? { runtimes.slot0?.id == id ? 0 : (runtimes.slot1?.id == id ? 1 : nil) }
 
-    /// Claims ownership of a free, already-drained slot and returns a fresh generation token.
-    /// Simplification 2: no unbounded wait during ownership claim; asserts the free-slot invariant.
-    func claimOwnership() -> UInt64 {
-        ownershipLock.withLock { gen in
-            lease.deactivate()
-            assert(lease.inFlightCount == 0, "Free CaptureFanOutSlot must be quiescent before claim")
-            resetFieldsLocked()
-            gen &+= 1
-            return gen
-        }
-    }
-
-    @discardableResult
-    func configureIfQuiescent(
-        ownerGeneration: UInt64,
-        deliverBlock: LKRTCAudioDeviceDeliverRecordedDataBlock?,
-        gateWordPointer: UnsafeMutablePointer<Int64>?,
-        gateAdmittedPointer: UnsafeMutablePointer<Int32>? = nil,
-        linkAuthWordPointer: UnsafeMutablePointer<Int64>? = nil,
-        linkAuthAdmittedPointer: UnsafeMutablePointer<Int32>? = nil,
-        deliveredCallbacksPointer: UnsafeMutablePointer<Int64>? = nil,
-        deliveredFramesPointer: UnsafeMutablePointer<Int64>? = nil,
-        formatMismatchPointer: UnsafeMutablePointer<Int64>? = nil,
-        retainedGateAtomics: [AnyObject] = [],
-        retainedLinkAuthAtomics: [AnyObject] = [],
-        format: PCMFormat
-    ) -> Bool {
-        ownershipLock.withLockUnchecked { gen in
-            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
-            lease.deactivate()
-            guard lease.inFlightCount == 0 else { return false }
-            self.deliverBlock = deliverBlock
-            self.gateWordPointer = gateWordPointer
-            self.gateAdmittedPointer = gateAdmittedPointer
-            self.linkAuthWordPointer = linkAuthWordPointer
-            self.linkAuthAdmittedPointer = linkAuthAdmittedPointer
-            self.ownerDeliveredCallbacksPointer = deliveredCallbacksPointer
-            self.ownerDeliveredFramesPointer = deliveredFramesPointer
-            self.ownerFormatMismatchPointer = formatMismatchPointer
-            self.retainedGateAtomics = retainedGateAtomics
-            self.retainedLinkAuthAtomics = retainedLinkAuthAtomics
-            self.expectedSampleRate = format.sampleRate
-            self.expectedChannels = format.channels
-            return true
-        }
-    }
-
-    @discardableResult
-    func setLinkAuthPointersIfQuiescent(
-        ownerGeneration: UInt64,
-        linkAuthWordPointer: UnsafeMutablePointer<Int64>?,
-        linkAuthAdmittedPointer: UnsafeMutablePointer<Int32>?,
-        retainedLinkAuthAtomics: [AnyObject] = []
-    ) -> Bool {
-        ownershipLock.withLockUnchecked { gen in
-            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
-            let wasActive = lease.isActive
-            lease.deactivate()
-            guard lease.inFlightCount == 0 else { return false }
-            self.linkAuthWordPointer = linkAuthWordPointer
-            self.linkAuthAdmittedPointer = linkAuthAdmittedPointer
-            self.retainedLinkAuthAtomics = retainedLinkAuthAtomics
-            if wasActive && !isRetired(ownerGeneration: ownerGeneration) {
-                lease.activate()
+    private func runLoop() {
+        defer { if clockLeased { processClock.release(); clockLeased = false } }
+        drainMailbox()
+        while !shutdownFlag.load() {
+            if cmic_capture_ring_clear_mailbox_pending(ring) { drainMailbox(); if shutdownFlag.load() { break } }
+            syncClockLease()
+            if machine.hasPendingADMNotification {
+                let tick = processClock.currentTick
+                if tick != lastTick {
+                    lastTick = tick
+                    applyResult(machine.step(.processRunTick(nowTick: tick, nowNs: cmic_monotonic_now_ns(), reservePos: cmic_capture_ring_reserve_pos(ring), writePos: cmic_capture_ring_write_pos(ring)), nowHostTime: mach_absolute_time()))
+                    recordProgress()
+                }
             }
-            return true
-        }
-    }
-
-    @discardableResult
-    func setTestingHookIfQuiescent(
-        ownerGeneration: UInt64,
-        beforeRecheck: Bool,
-        hook: (@Sendable () -> Void)?
-    ) -> Bool {
-        ownershipLock.withLockUnchecked { gen in
-            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
-            let wasActive = lease.isActive
-            lease.deactivate()
-            guard lease.inFlightCount == 0 else { return false }
-            if beforeRecheck {
-                self.testingHookBeforeDeliveryRecheck = hook
-            } else {
-                self.testingHookAfterFinalAuthReadBeforeDeliver = hook
+            if cmic_capture_ring_consume_overrun_pending(ring) {
+                applyResult(machine.step(.overrun(reservePos: cmic_capture_ring_reserve_pos(ring), writePos: cmic_capture_ring_write_pos(ring)), nowHostTime: mach_absolute_time()))
+                recordProgress(); continue
             }
-            if wasActive && !isRetired(ownerGeneration: ownerGeneration) {
-                lease.activate()
-            }
-            return true
+            let frameCount = UInt32(max(1, Int((machine.timing.format.sampleRate / 100.0).rounded()))), channels = UInt32(max(1, min(2, machine.timing.format.channels)))
+            if machine.captureAccepting {
+                var startPos: UInt64 = 0, hostTime: UInt64 = 0, minEp: UInt64 = 0
+                if cmic_capture_ring_pop(ring, pcmScratch, frameCount, channels, &startPos, &hostTime, &minEp) {
+                    runHotFrameTick(startPos: startPos, frameCount: frameCount, channels: Int(channels), hostTime: hostTime, minAuthEpoch: minEp)
+                    recordProgress(); continue
+                }
+            } else if cmic_capture_ring_available(ring) > 0 { cmic_capture_ring_discard_to(ring, cmic_capture_ring_write_pos(ring)) }
+            if shutdownFlag.load() { break }
+            recordProgress()
+            let waitNs: UInt64 = machine.hasPendingADMNotification ? 25_000_000 : (machine.captureAccepting ? 50_000_000 : 2_000_000_000)
+            cmic_capture_ring_wait(ring, machine.captureAccepting ? frameCount : 0, waitNs)
         }
     }
 
-    @discardableResult
-    func updateFormatIfQuiescent(ownerGeneration: UInt64, format: PCMFormat) -> Bool {
-        ownershipLock.withLock { gen in
-            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
-            lease.deactivate()
-            guard lease.inFlightCount == 0 else { return false }
-            self.expectedSampleRate = format.sampleRate
-            self.expectedChannels = format.channels
-            return true
+    private func runHotFrameTick(startPos: UInt64, frameCount: UInt32, channels: Int, hostTime: UInt64, minAuthEpoch: UInt64) {
+        var revMask: UInt8 = 0, suspMask: UInt8 = 0
+        if let rt = runtimes.slot0 {
+            if rt.handle.revoked.load() { revMask |= 1 }
+            else if let c = machine.slots.slot0, rt.handle.suspendSeq.load() != c.auth.appliedSuspendSeq { suspMask |= 1 }
         }
+        if let rt = runtimes.slot1 {
+            if rt.handle.revoked.load() { revMask |= 2 }
+            else if let c = machine.slots.slot1, rt.handle.suspendSeq.load() != c.auth.appliedSuspendSeq { suspMask |= 2 }
+        }
+        let act = machine.stepFrameTick(frameStartPos: startPos, frameCount: UInt64(frameCount), frameHostTime: hostTime, frameMinAuthEpoch: minAuthEpoch, nowHostTime: mach_absolute_time(), reservePos: cmic_capture_ring_reserve_pos(ring), writePos: cmic_capture_ring_write_pos(ring), revokedMask: revMask, suspendedMask: suspMask)
+        if act.bumpRingAuthEpoch { _ = cmic_capture_ring_bump_auth_epoch(ring) }
+        if let acc = act.setCaptureAccepting { cmic_capture_ring_set_accepting(ring, acc) }
+        if let disc = act.discardTo { cmic_capture_ring_discard_to(ring, disc) }
+        if (act.deliverMask & 1) != 0 { deliverSlot(0, frameCount: Int(frameCount), channels: channels, hostTime: hostTime) }
+        if (act.deliverMask & 2) != 0 { deliverSlot(1, frameCount: Int(frameCount), channels: channels, hostTime: hostTime) }
     }
 
-    @discardableResult
-    func activateLease(ownerGeneration: UInt64) -> Bool {
-        ownershipLock.withLock { gen in
-            guard gen == ownerGeneration, !isRetired(ownerGeneration: ownerGeneration) else { return false }
-            lease.activate()
-            return true
-        }
-    }
-
-    func deactivateLease(ownerGeneration: UInt64) {
-        ownershipLock.withLock { gen in
-            guard gen == ownerGeneration else { return }
-            lease.deactivate()
-        }
-    }
-
-    /// Single generation-checked, already-drained slot reset.
-    /// MUST be called ONLY after `lease.inFlightCount == 0` (waiting happens OUTSIDE `ownershipLock`
-    /// on `CaptureFanOut.reclaimQueue`).
-    @discardableResult
-    func clearAlreadyDrained(ownerGeneration: UInt64) -> Bool {
-        ownershipLock.withLock { gen in
-            guard gen == ownerGeneration, lease.inFlightCount == 0 else { return false }
-            lease.deactivate()
-            resetFieldsLocked()
-            gen &+= 1
-            return true
-        }
-    }
-
-    /// Real-time audio IO thread entry point.
-    /// Zero locks, zero heap allocations, zero logging, zero waiting, zero actor hops.
-    @inline(__always)
-    func tryDeliverOnAudioThread(
-        samples: UnsafePointer<Int16>,
-        frames: Int,
-        format: PCMFormat,
-        hostTime: UInt64
-    ) {
-        guard lease.tryEnter() else { return }
-        defer { lease.exit() }
-
-        guard let gatePtr = gateWordPointer else { return }
-        let gateWordBefore = OSAtomicAdd64Barrier(0, gatePtr)
-        guard (gateWordBefore & 1) != 0 else { return }
-
-        let authPtr = linkAuthWordPointer
-        let authWordBefore: Int64
-        if let authPtr {
-            authWordBefore = OSAtomicAdd64Barrier(0, authPtr)
-            guard (authWordBefore & 1) != 0 else { return }
-        } else {
-            authWordBefore = 1
-        }
-
-        guard let deliver = deliverBlock else { return }
-        guard format.channels == expectedChannels,
-              format.sampleRate == expectedSampleRate,
-              frames > 0,
-              format.channels > 0 else {
-            formatMismatchCallbacks.addAndFetch(1)
-            if let ptr = ownerFormatMismatchPointer {
-                OSAtomicAdd64Barrier(1, ptr)
-            }
-            return
-        }
-
-        let byteCount = frames &* format.channels &* MemoryLayout<Int16>.size
-        guard byteCount > 0, byteCount <= Int(UInt32.max) else { return }
-
-        var flags = AudioUnitRenderActionFlags()
-        var timestamp = AudioTimeStamp()
-        timestamp.mHostTime = hostTime
-        timestamp.mFlags = Self.timestampFlags
-
-        var bufferList = AudioBufferList(
-            mNumberBuffers: 1,
-            mBuffers: AudioBuffer(
-                mNumberChannels: UInt32(format.channels),
-                mDataByteSize: UInt32(byteCount),
-                mData: UnsafeMutableRawPointer(mutating: samples)
-            )
-        )
-
-        if let hook = testingHookBeforeDeliveryRecheck {
-            hook()
-        }
-
-        // Dekker ordering with control-side revocation: increment admitted counter before final word reads.
-        let gateAdmPtr = gateAdmittedPointer
-        let authAdmPtr = linkAuthAdmittedPointer
-        if let gateAdmPtr { OSAtomicAdd32Barrier(1, gateAdmPtr) }
-        if let authAdmPtr { OSAtomicAdd32Barrier(1, authAdmPtr) }
-        defer {
-            if let authAdmPtr { OSAtomicAdd32Barrier(-1, authAdmPtr) }
-            if let gateAdmPtr { OSAtomicAdd32Barrier(-1, gateAdmPtr) }
-        }
-
-        let gateWordAfter = OSAtomicAdd64Barrier(0, gatePtr)
-        guard gateWordAfter == gateWordBefore else { return }
-        if let authPtr {
-            let authWordAfter = OSAtomicAdd64Barrier(0, authPtr)
-            guard authWordAfter == authWordBefore else { return }
-        }
-
-        if let postAuthHook = testingHookAfterFinalAuthReadBeforeDeliver {
-            postAuthHook()
-        }
-
-        let samplePosition = sampleTimeCounter.addAndFetch(Int64(frames)) - Int64(frames)
-        timestamp.mSampleTime = Double(samplePosition)
-
-        _ = deliver(&flags, &timestamp, 0, UInt32(frames), &bufferList, nil, nil)
+    private func deliverSlot(_ slot: Int, frameCount: Int, channels: Int, hostTime: UInt64) {
+        guard let rt = runtimes[slot], let c = machine.slots[slot], let deliver = rt.deliverBlock else { return }
+        guard !rt.handle.revoked.load(), rt.handle.suspendSeq.load() == c.auth.appliedSuspendSeq else { return }
+        let bytes = frameCount &* channels &* MemoryLayout<Int16>.size
+        guard bytes > 0, bytes <= Int(UInt32.max) else { return }
         #if DEBUG
-        debugDeliveryAccounting.recordDeliveredMicPacket()
+        if hasBeforeHook.load() { beforeHookLock.withLock { $0 }?() }
+        guard !rt.handle.revoked.load(), rt.handle.suspendSeq.load() == c.auth.appliedSuspendSeq else { return }
         #endif
-        deliveredCallbacks.addAndFetch(1)
-        deliveredFrames.addAndFetch(Int64(frames))
-        if let cbPtr = ownerDeliveredCallbacksPointer {
-            OSAtomicAdd64Barrier(1, cbPtr)
+        var flags = AudioUnitRenderActionFlags(), ts = AudioTimeStamp()
+        ts.mHostTime = hostTime; ts.mSampleTime = Double(rt.sampleTime); ts.mFlags = Self.tsFlags
+        if slot == 0 { runtimes.slot0?.sampleTime &+= Int64(frameCount) } else { runtimes.slot1?.sampleTime &+= Int64(frameCount) }
+        var bl = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: UInt32(channels), mDataByteSize: UInt32(bytes), mData: UnsafeMutableRawPointer(pcmScratch)))
+        _ = deliver(&flags, &ts, 0, UInt32(frameCount), &bl, nil, nil)
+        #if DEBUG
+        CaptureFanOut.recordDebugDeliveredMicHostNs()
+        if hasHostTimeHook.load() { hostTimeHookLock.withLock { $0 }?(hostTime) }
+        #endif
+        _ = rt.handle.audioCallbacks.addAndFetch(1); _ = rt.handle.audioFrames.addAndFetch(Int64(frameCount))
+    }
+
+    private func syncClockLease() {
+        let need = machine.hasPendingADMNotification
+        if need && !clockLeased { processClock.acquire(); clockLeased = true; lastTick = processClock.currentTick }
+        else if !need && clockLeased { processClock.release(); clockLeased = false }
+    }
+
+    private func runCancellableBool(_ reply: SyncReply<Bool>, event: CaptureRouteMachine.Event, nowHostTime: UInt64) {
+        guard !reply.isCancelled else { return }
+        var cand = machine
+        let res = cand.step(event, nowHostTime: nowHostTime)
+        _ = reply.commitIfPending(res.boolReply) { self.machine = cand; self.applyResult(res) }
+    }
+
+    private func drainMailbox() {
+        mailbox.drain(into: &mailboxScratch)
+        var idx = 0
+        while idx < mailboxScratch.count {
+            let item = mailboxScratch[idx]; idx &+= 1
+            let rp = cmic_capture_ring_reserve_pos(ring), wp = cmic_capture_ring_write_pos(ring), nowHT = mach_absolute_time()
+            switch item {
+            case let .allocate(reqVer, extGate, reply):
+                guard !reply.isCancelled else { break }
+                var cand = machine
+                let res = cand.step(.allocate(requiresVerification: reqVer, externalGate: extGate, reservePos: rp, writePos: wp), nowHostTime: nowHT)
+                if let id = res.allocatedID, let s = cand.slotIndex(for: id) {
+                    let h = RouteConsumerHandle(id: id, initialTiming: cand.timing)
+                    _ = reply.commitIfPending(h) { self.machine = cand; self.runtimes[s] = Runtime(id: id, handle: h); self.activeCountAtomic.store(Int32(self.runtimes.count)); self.applyResult(res) }
+                } else { _ = reply.commitIfPending(nil) }
+            case let .configureAuth(id, reqVer, extGate, cacheNs, reply):
+                runCancellableBool(reply, event: .configureAuth(id: id, requiresVerification: reqVer, externalGate: extGate, cacheLifetimeNs: cacheNs, reservePos: rp, writePos: wp), nowHostTime: nowHT)
+            case let .admInit(id, delBox, reply):
+                guard !reply.isCancelled else { break }
+                var cand = machine
+                let res = cand.step(.admInit(id: id), nowHostTime: nowHT)
+                _ = reply.commitIfPending(res.boolReply) {
+                    self.machine = cand
+                    if let s = self.runtimeSlot(for: id) {
+                        if s == 0 { self.runtimes.slot0?.delegate = delBox.value; self.runtimes.slot0?.deliverBlock = delBox.value.deliverRecordedData }
+                        else { self.runtimes.slot1?.delegate = delBox.value; self.runtimes.slot1?.deliverBlock = delBox.value.deliverRecordedData }
+                    }
+                    self.applyResult(res)
+                }
+            case let .admInitRec(id, reply): runCancellableBool(reply, event: .admInitRec(id: id), nowHostTime: nowHT)
+            case let .admStartRec(id, reply): syncClockLease(); runCancellableBool(reply, event: .admStartRec(id: id, nowTick: processClock.currentTick, reservePos: rp, writePos: wp), nowHostTime: nowHT)
+            case let .admStopRec(id, reply):
+                applyResult(machine.step(.admStopRec(id: id, reservePos: rp, writePos: wp), nowHostTime: nowHT)); _ = reply.commitIfPending(true)
+            case let .admTerminate(id, nowNs, reply):
+                applyResult(machine.step(.admTerminate(id: id, nowNs: nowNs, reservePos: rp, writePos: wp), nowHostTime: nowHT)); _ = reply.commitIfPending(true)
+            case let .retire(id, nowNs, reply):
+                applyResult(machine.step(.retire(id: id, nowNs: nowNs, reservePos: rp, writePos: wp), nowHostTime: nowHT)); _ = reply?.commitIfPending(true)
+            case let .setGate(id, open, seq, sSeq, nowNs, reply):
+                if open { runCancellableBool(reply, event: .setGate(id: id, open: true, seq: seq, suspendSeq: sSeq, nowNs: nowNs, reservePos: rp, writePos: wp), nowHostTime: nowHT) }
+                else {
+                    let res = machine.step(.setGate(id: id, open: false, seq: seq, suspendSeq: sSeq, nowNs: nowNs, reservePos: rp, writePos: wp), nowHostTime: nowHT); applyResult(res)
+                    _ = reply.commitIfPending(res.boolReply)
+                }
+            case let .suspendAuth(id, sSeq, nowNs, reply):
+                applyResult(machine.step(.suspendAuth(id: id, suspendSeq: sSeq, nowNs: nowNs, reservePos: rp, writePos: wp), nowHostTime: nowHT))
+                _ = reply?.commitIfPending(machine.consumer(id: id).map { ($0.auth.authEpoch, $0.auth.freshnessDeadlineNs) } ?? (0, UInt64.max))
+            case let .submitAuthEvidence(id, ep, reqNs, ok, nowNs, reply):
+                if ok {
+                    guard !reply.isCancelled else { break }
+                    var cand = machine
+                    let res = cand.step(.submitAuthEvidence(id: id, epoch: ep, requestedAtNs: reqNs, ok: true, nowNs: nowNs, reservePos: rp, writePos: wp), nowHostTime: nowHT)
+                    _ = reply.commitIfPending(res.authCommitReply) { self.machine = cand; self.applyResult(res) }
+                } else {
+                    let res = machine.step(.submitAuthEvidence(id: id, epoch: ep, requestedAtNs: reqNs, ok: false, nowNs: nowNs, reservePos: rp, writePos: wp), nowHostTime: nowHT); applyResult(res)
+                    _ = reply.commitIfPending(res.authCommitReply)
+                }
+            case let .streamWillStop(reply): applyResult(machine.step(.streamWillStop(reservePos: rp, writePos: wp), nowHostTime: nowHT)); _ = reply.commitIfPending(true)
+            case let .streamWillStart(timing, reply):
+                cmic_capture_ring_set_format(ring, UInt32(max(8_000, Int(timing.format.sampleRate.rounded()))), UInt32(max(1, min(2, timing.format.channels))))
+                applyResult(machine.step(.streamWillStart(timing: timing, nowTick: processClock.currentTick, reservePos: cmic_capture_ring_reserve_pos(ring), writePos: cmic_capture_ring_write_pos(ring)), nowHostTime: nowHT))
+                _ = reply.commitIfPending(true)
+            case let .admNotified(id, opID):
+                if let s = runtimeSlot(for: id) { if s == 0 { runtimes.slot0?.interruptCount += 1; runtimes.slot0?.paramCount += 1 } else { runtimes.slot1?.interruptCount += 1; runtimes.slot1?.paramCount += 1 } }
+                applyResult(machine.step(.admNotified(id: id, opID: opID, reservePos: rp, writePos: wp), nowHostTime: nowHT))
+            case let .probe(reply): _ = reply.commitIfPending(true)
+            #if DEBUG
+            case let .debugHold(entered, release): entered.signal(); _ = release.wait(timeout: .now() + .seconds(10))
+            #endif
+            case .shutdown:
+                applyResult(machine.step(.shutdown(nowNs: cmic_monotonic_now_ns(), reservePos: rp, writePos: wp), nowHostTime: nowHT))
+                shutdownFlag.store(true); mailboxScratch.removeAll(keepingCapacity: true); recordProgress(); return
+            }
+            recordProgress()
         }
-        if let frPtr = ownerDeliveredFramesPointer {
-            OSAtomicAdd64Barrier(Int64(frames), frPtr)
+        mailboxScratch.removeAll(keepingCapacity: true)
+    }
+
+    private func updateLeaf(id: RouteConsumerID) {
+        guard id != 0, let s = runtimeSlot(for: id), let rt = runtimes[s], let c = machine.consumer(id: id) else { return }
+        rt.handle.updateLeaf(timing: machine.timing, initialized: c.initialized, ioInitialized: c.recordingInitialized, active: c.recording, auth: c.auth, readyForAudio: c.isDeliverable(streamActive: machine.streamActive, streamVersion: machine.streamVersion, shuttingDown: machine.shuttingDown), admReady: c.admSync == .ready(version: machine.streamVersion), interrupts: rt.interruptCount, params: rt.paramCount)
+    }
+
+    private func releaseSlotResources(id: RouteConsumerID) {
+        guard id != 0, let s = runtimeSlot(for: id), let rt = runtimes[s] else { return }
+        runtimes[s] = nil
+        var extra: [AnyObject] = []; if let d = rt.delegate { extra.append(d) }; if let b = rt.deliverBlock { extra.append(b as AnyObject) }
+        rt.handle.releaseOnUtilityQueue(extraObjects: extra)
+        activeCountAtomic.store(Int32(runtimes.count))
+    }
+
+    private func applyResult(_ res: CaptureStepResult) {
+        if res.bumpRingAuthEpoch { _ = cmic_capture_ring_bump_auth_epoch(ring) }
+        if let acc = res.setCaptureAccepting { cmic_capture_ring_set_accepting(ring, acc) }
+        if let pos = res.discardCaptureRingTo { cmic_capture_ring_discard_to(ring, pos) }
+        if res.leaf0 != 0 { updateLeaf(id: res.leaf0) }
+        if res.leaf1 != 0 { updateLeaf(id: res.leaf1) }
+        if let n = res.admNotify0 { dispatchADMAsync(id: n.id, opID: n.opID) }
+        if let n = res.admNotify1 { dispatchADMAsync(id: n.id, opID: n.opID) }
+        if res.unavailable0 != 0, let s = runtimeSlot(for: res.unavailable0) { runtimes[s]?.handle.notifyUnavailableAsync() }
+        if res.unavailable1 != 0, let s = runtimeSlot(for: res.unavailable1) { runtimes[s]?.handle.notifyUnavailableAsync() }
+        if res.release0 != 0 { releaseSlotResources(id: res.release0) }
+        if res.release1 != 0 { releaseSlotResources(id: res.release1) }
+    }
+
+    private func dispatchADMAsync(id: RouteConsumerID, opID: UInt64) {
+        guard let s = runtimeSlot(for: id), let rt = runtimes[s], let del = rt.delegate else { return }
+        let delBox = SendableBox(del), handle = rt.handle
+        del.dispatchAsync { [weak self] in
+            guard let self, !self.shutdownFlag.load(), !handle.revoked.load() else { return }
+            delBox.value.notifyAudioInputInterrupted(); delBox.value.notifyAudioInputParametersChange(); self.enqueue(.admNotified(id: id, opID: opID))
         }
     }
 }
 
-/// Preallocated 2-consumer real-time fan-out from one `AudioCaptureStream` to up to
-/// two isolated `CaptureDeviceAdapter` instances (R1–R3).
-///
-/// - R1: Each slot transitions `.free` -> `.reserving` -> `.installed` -> `.retired` -> `.free`.
-///   Retiring is one atomic step (no lock, no queue).
-/// - R2: ONE serial background `reclaimQueue` per fan-out waits for retired callbacks without a
-///   deadline and WITHOUT holding any lock or other queue, clears pointers, and frees the slot.
-/// - R3: Audio callbacks and WebRTC's ADM thread never enter fan-out queues synchronously.
 public final class CaptureFanOut: @unchecked Sendable {
     public static let maxConsumers = 2
+    private let stream: (any AudioCaptureStream)?, bindingDispatch: BindingDispatchBox
+    private var streamGeneration: UInt64 = 0
+    internal let worker: CaptureWorker
 
-    private let stream: (any AudioCaptureStream)?
     #if DEBUG
-    private let debugDeliveryAccounting: CaptureDebugDeliveryAccounting
+    private static let debugLastDeliveredHostNsAtomic = CMicAtomicUInt64(0)
+    internal static func recordDebugDeliveredMicHostNs() { debugLastDeliveredHostNsAtomic.store(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) }
+    public static var debugLastDeliveredMicHostNs: UInt64? { let v = debugLastDeliveredHostNsAtomic.load(); return v > 0 ? v : nil }
+    public static func resetDebugLastDeliveredMicHostNs() { debugLastDeliveredHostNsAtomic.store(0) }
+    public var debugCallerTimeoutCount: Int64 { worker.watchdog.callerTimeoutCount }
+    public var debugWorkerProgressCount: UInt64 { worker.workerProgressCount }
+    public func debugSetCallerTimeoutNs(_ ns: UInt64) { worker.watchdog.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = ns } }
+    public func debugBeginWorkerStall() -> (@Sendable () -> Void) {
+        let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        worker.enqueue(.debugHold(entered: entered, release: release))
+        _ = entered.wait(timeout: .now() + .seconds(2))
+        let released = CMicAtomicBool(false)
+        return { if !released.exchange(true) { release.signal() } }
+    }
+    internal var testingHookBeforeDeliver: (@Sendable () -> Void)? { get { worker.testingHookBeforeDeliver } set { worker.testingHookBeforeDeliver = newValue } }
+    internal var testingOnDeliveredHostTime: (@Sendable (UInt64) -> Void)? { get { worker.testingOnDeliveredHostTime } set { worker.testingOnDeliveredHostTime = newValue } }
+    internal var workerThreadIDForTesting: UInt64 { worker.workerThreadIDForTesting }
     #endif
-    private let slot0: CaptureFanOutSlot
-    private let slot1: CaptureFanOutSlot
-    private let totalInputCallbacksCounter = RTAtomicInt64(0)
-    private let totalInputFramesCounter = RTAtomicInt64(0)
 
-    /// Serializes `stream.replaceSink(...)` transitions off WebRTC's ADM thread.
-    private let sinkControlQueue = DispatchQueue(label: "MicLinkRTC.CaptureFanOut.sink")
-    /// R2: ONE serial background reclaimer per fan-out (never holds locks while waiting for callbacks).
-    private let reclaimQueue = DispatchQueue(label: "MicLinkRTC.CaptureFanOut.reclaim", qos: .utility)
-
-    private enum SlotOccupancy {
-        case free
-        case reserving(UInt64)
-        case installed(CaptureDeviceAdapter, UInt64)
-        case retired(UInt64)
-
-        var activeAdapter: CaptureDeviceAdapter? {
-            if case .installed(let adapter, _) = self { return adapter }
-            return nil
-        }
-
-        var isRetired: Bool {
-            if case .retired = self { return true }
-            return false
-        }
+    public convenience init(stream: any AudioCaptureStream, assumeStreamInitiallyActive: Bool? = nil) {
+        self.init(stream: stream, initialTiming: stream.timing, initiallyActive: assumeStreamInitiallyActive ?? (stream.state == .running))
     }
-
-    private struct PendingReclaim: @unchecked Sendable {
-        let slotIndex: Int
-        let slot: CaptureFanOutSlot
-        let ownerGeneration: UInt64
-        let adapter: CaptureDeviceAdapter
-        var retainedObjects: [AnyObject]
+    public convenience init(initialTiming: StreamTiming = StreamTiming(PCMFormat(sampleRate: 48_000, channels: 1), buffer: 0.01, latency: 0), initiallyActive: Bool = true) {
+        self.init(stream: nil, initialTiming: initialTiming, initiallyActive: initiallyActive)
     }
-
-    private struct State {
-        var streamVersion: UInt64 = 1
-        var timing: StreamTiming
-        var streamActive: Bool
-        var slot0Occupancy: SlotOccupancy = .free
-        var slot1Occupancy: SlotOccupancy = .free
-        var sinkInstalled: Bool = false
-        var pendingReclaims: [PendingReclaim] = []
-        var reclaimLoopRunning: Bool = false
-    }
-
-    private let stateLock: OSAllocatedUnfairLock<State>
-    private var preallocatedSink: CaptureSink?
-
-    internal var testingHookAfterBindBeforePublish: (@Sendable () -> Void)?
-    internal var testingHookMidStreamRestart: (@Sendable () -> Void)?
-    /// Invoked on `reclaimQueue` right before waiting on `slot.lease`.
-    internal var testingHookOnReclaimWaitStart: (@Sendable () -> Void)?
-
-    public init(
-        stream: any AudioCaptureStream,
-        assumeStreamInitiallyActive: Bool? = nil
-    ) {
-        let initialTiming = stream.timing
-        let initialActive = assumeStreamInitiallyActive ?? (stream.state == .running)
+    internal init(stream: (any AudioCaptureStream)? = nil, initialTiming: StreamTiming, initiallyActive: Bool, cacheLifetimeNs: UInt64 = CaptureRouteMachine.defaultCacheLifetimeNs, admWaitTicks: UInt64 = CaptureRouteMachine.defaultAdmWaitTicks, admProbeTicks: UInt64 = CaptureRouteMachine.defaultAdmProbeTicks, timingPolicy: RouteTimingPolicy = .production, processClock: ProcessRunClock = .shared) {
         self.stream = stream
         #if DEBUG
-        let accounting = CaptureDebugDeliveryAccounting.shared
-        self.debugDeliveryAccounting = accounting
-        self.slot0 = CaptureFanOutSlot(debugDeliveryAccounting: accounting)
-        self.slot1 = CaptureFanOutSlot(debugDeliveryAccounting: accounting)
-        #else
-        self.slot0 = CaptureFanOutSlot()
-        self.slot1 = CaptureFanOutSlot()
+        _ = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
         #endif
-        self.stateLock = OSAllocatedUnfairLock(initialState: State(
-            timing: initialTiming,
-            streamActive: initialActive
-        ))
-        self.preallocatedSink = makeSinkClosure()
-        stream.onStreamEvent = { [weak self] event in
-            self?.handleStreamEvent(event)
+        let worker = CaptureWorker(initialTiming: initialTiming, initiallyActive: initiallyActive, cacheLifetimeNs: cacheLifetimeNs, admWaitTicks: admWaitTicks, admProbeTicks: admProbeTicks, policy: timingPolicy, processClock: processClock)
+        self.worker = worker
+        let disp = BindingDispatchBox(rawRing: UnsafeMutableRawPointer(worker.ring), ringOwner: worker.ringBox)
+        self.bindingDispatch = disp
+        if let stream {
+            self.streamGeneration = PhysicalBindingRegistry.shared.install(on: stream) {
+                stream.onStreamEvent = { [weak self] event in self?.handleStreamEvent(event) }
+                stream.replaceSink { samples, frames, format, hostTime in
+                    guard frames > 0, format.channels > 0 else { return }
+                    if let raw = cmic_binding_dispatch_enter(disp.raw) {
+                        cmic_capture_ring_push(OpaquePointer(raw), samples, UInt32(frames), UInt32(max(0, Int(format.sampleRate.rounded()))), UInt32(format.channels), hostTime)
+                        cmic_binding_dispatch_exit(disp.raw)
+                    }
+                }
+            }
         }
-    }
-
-    public init(
-        initialTiming: StreamTiming = StreamTiming(PCMFormat(sampleRate: 48_000, channels: 1), buffer: 0.01, latency: 0),
-        initiallyActive: Bool = true
-    ) {
-        self.stream = nil
-        #if DEBUG
-        let accounting = CaptureDebugDeliveryAccounting.shared
-        self.debugDeliveryAccounting = accounting
-        self.slot0 = CaptureFanOutSlot(debugDeliveryAccounting: accounting)
-        self.slot1 = CaptureFanOutSlot(debugDeliveryAccounting: accounting)
-        #else
-        self.slot0 = CaptureFanOutSlot()
-        self.slot1 = CaptureFanOutSlot()
-        #endif
-        self.stateLock = OSAllocatedUnfairLock(initialState: State(
-            timing: initialTiming,
-            streamActive: initiallyActive
-        ))
-        self.preallocatedSink = makeSinkClosure()
     }
 
     deinit {
-        slot0.lease.deactivate()
-        slot1.lease.deactivate()
-        if let stream {
-            stream.onStreamEvent = nil
-            stream.replaceSink(nil)
-        }
-        let s0 = slot0
-        let s1 = slot1
-        reclaimQueue.async {
-            _ = s0.lease.deactivateAndQuiesce(timeoutNs: nil, isInterrupted: nil)
-            _ = s1.lease.deactivateAndQuiesce(timeoutNs: nil, isInterrupted: nil)
-        }
+        bindingDispatch.deactivate()
+        let oldStream = stream, gen = streamGeneration, disp = bindingDispatch, workerRef = worker
+        if let oldStream {
+            let box = SendableBox(oldStream)
+            RouteUtilityQueues.releaseQueue.async {
+                PhysicalBindingRegistry.shared.detachIfCurrent(on: box.value, generation: gen) { box.value.onStreamEvent = nil; box.value.replaceSink(nil) }
+                disp.deactivateAndQuiesce()
+                workerRef.shutdownAndJoin(timeoutNs: 500_000_000)
+                withExtendedLifetime(disp) {}
+            }
+        } else { workerRef.shutdownAndJoin(timeoutNs: 500_000_000) }
     }
 
-    private func makeSinkClosure() -> CaptureSink {
-        let s0 = slot0
-        let s1 = slot1
-        let cbCounter = totalInputCallbacksCounter
-        let frCounter = totalInputFramesCounter
-        return { samples, frames, format, hostTime in
-            guard frames > 0, format.channels > 0 else { return }
-            cbCounter.addAndFetch(1)
-            frCounter.addAndFetch(Int64(frames))
-            s0.tryDeliverOnAudioThread(samples: samples, frames: frames, format: format, hostTime: hostTime)
-            s1.tryDeliverOnAudioThread(samples: samples, frames: frames, format: format, hostTime: hostTime)
-        }
-    }
-
-    @inline(__always)
-    public func deliver(
-        samples: UnsafePointer<Int16>,
-        frames: Int,
-        format: PCMFormat,
-        hostTime: UInt64
-    ) {
+    @inline(__always) public func deliver(samples: UnsafePointer<Int16>, frames: Int, format: PCMFormat, hostTime: UInt64) {
         guard frames > 0, format.channels > 0 else { return }
-        totalInputCallbacksCounter.addAndFetch(1)
-        totalInputFramesCounter.addAndFetch(Int64(frames))
-        slot0.tryDeliverOnAudioThread(samples: samples, frames: frames, format: format, hostTime: hostTime)
-        slot1.tryDeliverOnAudioThread(samples: samples, frames: frames, format: format, hostTime: hostTime)
-    }
-
-    public var totalInputCallbacks: Int64 { totalInputCallbacksCounter.load() }
-    public var totalInputFrames: Int64 { totalInputFramesCounter.load() }
-    public var currentTiming: StreamTiming { stateLock.withLock { $0.timing } }
-    public var isStreamActive: Bool { stateLock.withLock { $0.streamActive } }
-
-    public var attachedConsumerCount: Int {
-        stateLock.withLock {
-            ($0.slot0Occupancy.activeAdapter != nil ? 1 : 0)
-                + ($0.slot1Occupancy.activeAdapter != nil ? 1 : 0)
+        if let raw = cmic_binding_dispatch_enter(bindingDispatch.raw) {
+            cmic_capture_ring_push(OpaquePointer(raw), samples, UInt32(frames), UInt32(max(0, Int(format.sampleRate.rounded()))), UInt32(format.channels), hostTime)
+            cmic_binding_dispatch_exit(bindingDispatch.raw)
         }
     }
 
-    internal var retiredSlotCountForTesting: Int {
-        stateLock.withLock {
-            ($0.slot0Occupancy.isRetired ? 1 : 0)
-                + ($0.slot1Occupancy.isRetired ? 1 : 0)
-        }
+    public var healthState: RouteHealthState { worker.watchdog.healthState }
+    public var restartNoticeText: String? { worker.watchdog.restartNoticeText }
+    public var requiresAppRestart: Bool { worker.watchdog.requiresAppRestart }
+    public var onHealthStateChanged: (@Sendable (RouteHealthState) -> Void)? { get { worker.watchdog.onHealthStateChanged } set { worker.watchdog.onHealthStateChanged = newValue } }
+    public var rtSchedulingGrantedCount: Int64 { worker.watchdog.rtSchedulingGrantedCount }
+    public var rtSchedulingRefusalCount: Int64 { worker.watchdog.rtSchedulingRefusalCount }
+    public var currentTiming: StreamTiming { worker.currentPhysical.timing }
+    public var isStreamActive: Bool { worker.currentPhysical.active }
+    public var attachedConsumerCount: Int { worker.activeConsumerCount }
+    public var totalInputCallbacks: Int64 { Int64(cmic_capture_ring_total_callbacks(worker.ring)) }
+    public var totalInputFrames: Int64 { Int64(cmic_capture_ring_total_frames(worker.ring)) }
+    public var formatMismatchCallbacks: Int64 { Int64(cmic_capture_ring_format_mismatches(worker.ring)) }
+    public var overrunCount: UInt64 { cmic_capture_ring_overrun_count(worker.ring) }
+
+    public func makeAdapter() -> CaptureDeviceAdapter? { makeAdapter(requiresVerification: false, externalGate: false) }
+
+    internal func makeAdapter(requiresVerification: Bool, externalGate: Bool) -> CaptureDeviceAdapter? {
+        guard let maybeHandle = callSync({ worker.enqueue(.allocate(requiresVerification: requiresVerification, externalGate: externalGate, reply: $0)) }), let handle = maybeHandle else { return nil }
+        return CaptureDeviceAdapter(fanOut: self, worker: worker, handle: handle)
     }
 
-    internal var abandonedSlotCountForTesting: Int { retiredSlotCountForTesting }
-
-    internal func waitForReclaimForTesting() {
-        reclaimQueue.sync {}
-    }
-
-    public func makeAdapter() -> CaptureDeviceAdapter? {
-        let adapter = CaptureDeviceAdapter(fanOut: self)
-        guard attach(adapter) != nil else { return nil }
-        return adapter
-    }
-
-    /// Attaches an adapter into a free preallocated slot (0 or 1), binding the slot BEFORE
-    /// publishing `.installed` and reconciling against a versioned stream snapshot.
-    internal func attach(_ adapter: CaptureDeviceAdapter) -> (slotIndex: Int, slot: CaptureFanOutSlot, ownershipGeneration: UInt64, timing: StreamTiming, streamActive: Bool)? {
-        enum ReserveResult {
-            case alreadyInstalled(Int, CaptureFanOutSlot, UInt64, StreamTiming, Bool)
-            case reserved(Int, CaptureFanOutSlot, UInt64, UInt64, StreamTiming, Bool)
-            case full
-        }
-
-        let reserve: ReserveResult = stateLock.withLock { state in
-            if case .installed(let existing, let gen) = state.slot0Occupancy, existing === adapter {
-                return .alreadyInstalled(0, slot0, gen, state.timing, state.streamActive)
-            }
-            if case .installed(let existing, let gen) = state.slot1Occupancy, existing === adapter {
-                return .alreadyInstalled(1, slot1, gen, state.timing, state.streamActive)
-            }
-            if case .free = state.slot0Occupancy {
-                let gen = slot0.claimOwnership()
-                state.slot0Occupancy = .reserving(gen)
-                return .reserved(0, slot0, gen, state.streamVersion, state.timing, state.streamActive)
-            }
-            if case .free = state.slot1Occupancy {
-                let gen = slot1.claimOwnership()
-                state.slot1Occupancy = .reserving(gen)
-                return .reserved(1, slot1, gen, state.streamVersion, state.timing, state.streamActive)
-            }
-            return .full
-        }
-
-        switch reserve {
-        case .full:
-            return nil
-        case .alreadyInstalled(let index, let slot, let gen, let timing, let active):
-            return (index, slot, gen, timing, active)
-        case .reserved(let index, let slot, let gen, let initialVersion, let initialTiming, let initialActive):
-            adapter.bindToFanOutSlot(
-                index: index,
-                slot: slot,
-                ownershipGeneration: gen,
-                timing: initialTiming,
-                streamActive: initialActive,
-                streamVersion: initialVersion
-            )
-            // route standalone revocation timeout through this fan-out's single retire operation.
-            adapter.gate.setOnStandaloneRevocationTimeout { [weak self, weak adapter] in
-                guard let self, let adapter else { return }
-                self.retire(adapter, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
-            }
-
-            testingHookAfterBindBeforePublish?()
-
-            let postSnapshot: (version: UInt64, timing: StreamTiming, active: Bool) = stateLock.withLock { state in
-                if index == 0, case .reserving(let rGen) = state.slot0Occupancy, rGen == gen {
-                    state.slot0Occupancy = .installed(adapter, gen)
-                } else if index == 1, case .reserving(let rGen) = state.slot1Occupancy, rGen == gen {
-                    state.slot1Occupancy = .installed(adapter, gen)
-                }
-                return (state.streamVersion, state.timing, state.streamActive)
-            }
-
-            if postSnapshot.version != initialVersion {
-                if !adapter.reconcileStreamSnapshot(
-                    timing: postSnapshot.timing,
-                    streamActive: postSnapshot.active,
-                    streamVersion: postSnapshot.version
-                ) {
-                    retire(adapter, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
-                }
-            }
-            return (index, slot, gen, postSnapshot.timing, postSnapshot.active)
-        }
-    }
-
-    /// Single retirement and background reclamation operation for all capture consumers (R1, R2,
-    /// Simplifications 1 & 2).
-    /// Never waits for callbacks on the caller's thread.
-    internal func retire(
-        _ adapter: CaptureDeviceAdapter,
-        synchronouslyReconcileSink: Bool = true,
-        retainUntilReclaimed: AnyObject? = nil
-    ) {
-        // R1: One atomic retirement step before touching any lock or queue.
-        adapter.gate.retireSynchronously()
-
-        enum RetireOutcome {
-            case claimed(slotIndex: Int, slot: CaptureFanOutSlot, gen: UInt64)
-            case alreadyRetired
-        }
-
-        let outcome: RetireOutcome = stateLock.withLockUnchecked { state in
-            if case .installed(let existing, let gen) = state.slot0Occupancy, existing === adapter {
-                slot0.retireAtomically(ownerGeneration: gen)
-                state.slot0Occupancy = .retired(gen)
-                return .claimed(slotIndex: 0, slot: slot0, gen: gen)
-            }
-            if case .installed(let existing, let gen) = state.slot1Occupancy, existing === adapter {
-                slot1.retireAtomically(ownerGeneration: gen)
-                state.slot1Occupancy = .retired(gen)
-                return .claimed(slotIndex: 1, slot: slot1, gen: gen)
-            }
-            if let retainUntilReclaimed {
-                // Already retired by another caller: keep `retainUntilReclaimed` alive with that
-                // slot's pending reclaim entry (if still draining) without blocking any other slot.
-                if let idx = state.pendingReclaims.firstIndex(where: { $0.adapter === adapter }) {
-                    state.pendingReclaims[idx].retainedObjects.append(retainUntilReclaimed)
-                }
-            }
-            return .alreadyRetired
-        }
-
-        if case .claimed(let slotIndex, let slot, let gen) = outcome {
-            // Fast non-waiting path: if zero callbacks are in flight right now, clear immediately
-            // without waiting and return the slot to `.free` so rapid reconnects never starve.
-            if slot.clearAlreadyDrained(ownerGeneration: gen) {
-                adapter.gate.finishReclamationAfterDrain()
-                withExtendedLifetime(retainUntilReclaimed) {}
-                stateLock.withLock { state in
-                    if slotIndex == 0, case .retired(let g) = state.slot0Occupancy, g == gen {
-                        state.slot0Occupancy = .free
-                    } else if slotIndex == 1, case .retired(let g) = state.slot1Occupancy, g == gen {
-                        state.slot1Occupancy = .free
-                    }
-                }
-            } else {
-                // R2 & at least one callback is in flight. Hand off to ONE serial
-                // background `reclaimQueue` that polls all pending retired slots WITHOUT holding
-                // any lock and WITHOUT head-of-line blocking healthy slots.
-                let entry = PendingReclaim(
-                    slotIndex: slotIndex,
-                    slot: slot,
-                    ownerGeneration: gen,
-                    adapter: adapter,
-                    retainedObjects: retainUntilReclaimed.map { [$0] } ?? []
-                )
-                let startLoop: Bool = stateLock.withLockUnchecked { state in
-                    state.pendingReclaims.append(entry)
-                    if state.reclaimLoopRunning {
-                        return false
-                    }
-                    state.reclaimLoopRunning = true
-                    return true
-                }
-                if startLoop {
-                    reclaimQueue.async { [weak self] in
-                        self?.runReclaimLoopOnReclaimQueue()
-                    }
-                }
-            }
-        }
-
-        if synchronouslyReconcileSink {
-            reconcileSinkSynchronously()
-        } else {
-            reconcileSinkAsync()
-        }
-    }
-
-    /// R2 & ONE serial background reclaimer loop. Holds NO lock and NO other queue
-    /// while waiting for callbacks to end, and reclaims every drained slot independently so a
-    /// permanently stuck callback on slot 0 can NEVER block reclamation of slot 1.
-    private func runReclaimLoopOnReclaimQueue() {
-        var hookFired = false
-        while true {
-            let snapshot: [PendingReclaim] = stateLock.withLockUnchecked { state in
-                if state.pendingReclaims.isEmpty {
-                    state.reclaimLoopRunning = false
-                    return []
-                }
-                return state.pendingReclaims
-            }
-            if snapshot.isEmpty { return }
-
-            if !hookFired {
-                hookFired = true
-                testingHookOnReclaimWaitStart?()
-            }
-
-            var reclaimedKeys: [(slotIndex: Int, gen: UInt64)] = []
-            for entry in snapshot {
-                if entry.slot.clearAlreadyDrained(ownerGeneration: entry.ownerGeneration) {
-                    entry.adapter.gate.finishReclamationAfterDrain()
-                    reclaimedKeys.append((entry.slotIndex, entry.ownerGeneration))
-                }
-            }
-
-            if !reclaimedKeys.isEmpty {
-                var released: [AnyObject] = []
-                let keepGoing: Bool = stateLock.withLockUnchecked { state in
-                    for key in reclaimedKeys {
-                        if let idx = state.pendingReclaims.firstIndex(where: {
-                            $0.slotIndex == key.slotIndex && $0.ownerGeneration == key.gen
-                        }) {
-                            released.append(contentsOf: state.pendingReclaims[idx].retainedObjects)
-                            state.pendingReclaims.remove(at: idx)
-                        }
-                        if key.slotIndex == 0, case .retired(let g) = state.slot0Occupancy, g == key.gen {
-                            state.slot0Occupancy = .free
-                        } else if key.slotIndex == 1, case .retired(let g) = state.slot1Occupancy, g == key.gen {
-                            state.slot1Occupancy = .free
-                        }
-                    }
-                    if state.pendingReclaims.isEmpty {
-                        state.reclaimLoopRunning = false
-                        return false
-                    }
-                    return true
-                }
-                withExtendedLifetime(released) {}
-                reconcileSinkAsync()
-                if !keepGoing { return }
-            }
-
-            // Sleep briefly outside all locks and outside all other queues.
-            usleep(500)
-        }
-    }
-
-    /// Async-only retirement used by WebRTC ADM thread (`terminateDevice()`) to uphold R3.
-    /// Never enters `sinkControlQueue` or `reclaimQueue` synchronously; frees immediately only if
-    /// already drained (zero wait), otherwise hands off to `reclaimQueue` asynchronously.
-    internal func retireAsync(_ adapter: CaptureDeviceAdapter) {
-        retire(adapter, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
-    }
-
-    internal func reconcileSinkAsync() {
-        guard stream != nil else { return }
-        sinkControlQueue.async { [weak self] in
-            self?.reconcileSinkOnControlQueue()
-        }
-    }
-
-    public func reconcileSinkSynchronously() {
-        guard stream != nil else { return }
-        sinkControlQueue.sync {
-            self.reconcileSinkOnControlQueue()
-        }
-    }
-
-    private func reconcileSinkOnControlQueue() {
-        guard let stream else { return }
-        let (shouldInstall, currentlyInstalled): (Bool, Bool) = stateLock.withLock { state in
-            let wantsSink = (state.slot0Occupancy.activeAdapter?.wantsCaptureSink == true)
-                || (state.slot1Occupancy.activeAdapter?.wantsCaptureSink == true)
-            return (wantsSink, state.sinkInstalled)
-        }
-        if shouldInstall && !currentlyInstalled {
-            stream.replaceSink(preallocatedSink)
-            stateLock.withLock { $0.sinkInstalled = true }
-        } else if !shouldInstall && currentlyInstalled {
-            stream.replaceSink(nil)
-            stateLock.withLock { $0.sinkInstalled = false }
-        }
-    }
-
-    /// Handles `AudioCaptureStream.onStreamEvent` per R1–R3 & –5.
-    /// Excludes retired slots completely and NEVER waits for callbacks.
     public func handleStreamEvent(_ event: StreamEvent) {
         switch event {
-        case .willStop:
-            let (stopVersion, consumers): (UInt64, [CaptureDeviceAdapter]) = stateLock.withLock { state in
-                state.streamVersion &+= 1
-                state.streamActive = false
-                return (
-                    state.streamVersion,
-                    [state.slot0Occupancy.activeAdapter, state.slot1Occupancy.activeAdapter].compactMap { $0 }
-                )
-            }
-            for consumer in consumers {
-                consumer.handleStreamWillStop(streamVersion: stopVersion)
-            }
-
-        case .willStart(let timing, onDevice: _):
-            // 1. Snapshot ONLY `.installed` consumers.
-            let (beginVersion, consumers): (UInt64, [CaptureDeviceAdapter]) = stateLock.withLock { state in
-                state.streamVersion &+= 1
-                state.streamActive = false
-                state.timing = timing
-                return (
-                    state.streamVersion,
-                    [state.slot0Occupancy.activeAdapter, state.slot1Occupancy.activeAdapter].compactMap { $0 }
-                )
-            }
-
-            // 2. Prepare each active consumer without waiting for callbacks (R2) and record explicit
-            //    preparation status. Stalled preparation retires the stalled adapter rather
-            //    than reopening with a stale format; stale versions are safely skipped.
-            var prepared: [(CaptureDeviceAdapter, UInt64)] = []
-            prepared.reserveCapacity(consumers.count)
-            for consumer in consumers {
-                let res = consumer.prepareForStreamWillStart(timing: timing, streamVersion: beginVersion)
-                switch res.status {
-                case .prepared:
-                    prepared.append((consumer, res.restartGeneration))
-                case .stalled:
-                    retire(consumer, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
-                case .staleOrRetired:
-                    break
-                }
-            }
-
-            testingHookMidStreamRestart?()
-
-            // 3. Commit ONLY successfully prepared consumers after ADM notifications finish.
-            let (endVersion, postConsumers): (UInt64, [CaptureDeviceAdapter]) = stateLock.withLock { state in
-                state.streamVersion &+= 1
-                state.streamActive = true
-                return (
-                    state.streamVersion,
-                    [state.slot0Occupancy.activeAdapter, state.slot1Occupancy.activeAdapter].compactMap { $0 }
-                )
-            }
-            for consumer in postConsumers {
-                if let existing = prepared.first(where: { $0.0 === consumer }) {
-                    consumer.completeStreamDidStart(
-                        timing: timing,
-                        restartGeneration: existing.1,
-                        streamVersion: endVersion
-                    )
-                } else {
-                    let res = consumer.prepareForStreamWillStart(timing: timing, streamVersion: endVersion)
-                    switch res.status {
-                    case .prepared:
-                        consumer.completeStreamDidStart(
-                            timing: timing,
-                            restartGeneration: res.restartGeneration,
-                            streamVersion: endVersion
-                        )
-                    case .stalled:
-                        retire(consumer, synchronouslyReconcileSink: false, retainUntilReclaimed: nil)
-                    case .staleOrRetired:
-                        break
-                    }
-                }
-            }
+        case .willStop: worker.updatePhysical(active: false); _ = callSync { worker.enqueue(.streamWillStop(reply: $0)) }
+        case .willStart(let timing, onDevice: _): worker.updatePhysical(active: true, timing: timing); _ = callSync { worker.enqueue(.streamWillStart(timing: timing, reply: $0)) }
         }
     }
+
+    internal func callSync<R: Sendable>(_ enqueue: (SyncReply<R>) -> Void) -> R? { worker.watchdog.callSync(target: worker, enqueue) }
+    internal func updateTimingPolicyForTesting(_ mutate: (inout RouteTimingPolicy) -> Void) { worker.watchdog.updateTimingPolicyForTesting(mutate) }
+    internal var callerTimeoutCountForTesting: Int64 { worker.watchdog.callerTimeoutCount }
+    internal var probeSurvivedCountForTesting: Int64 { worker.watchdog.probeSurvivedCount }
+    internal var confirmedStallCountForTesting: Int64 { worker.watchdog.confirmedStallCount }
+    internal var recoveryCountForTesting: Int64 { worker.watchdog.recoveryCount }
 }

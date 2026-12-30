@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Upstream BlackHole pin metadata for SkyMic virtual audio driver.
+UPSTREAM_REPO="https://github.com/ExistentialAudio/BlackHole.git"
+UPSTREAM_TAG="v0.7.3"
+UPSTREAM_TAG_OBJECT="06f447c58a6b252fcea55b6d03e2304c1d82aaa9"
+UPSTREAM_COMMIT="fd80bb03a7e64de91f95698acff67168d28ab195"
+UPSTREAM_LICENSE="GPL-3.0"
+VENDORED_DATE="2026-12-30"

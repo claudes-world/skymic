@@ -104,6 +104,7 @@ struct DeviceListenerRegistration: Hashable, Sendable {
 
 protocol OutputBackend: AnyObject, Sendable {
     func findDevice(exactUID: String) -> AudioDeviceDescriptor?
+    func findDevice(orderedUIDs: [String]) -> AudioDeviceDescriptor?
     func isDeviceAlive(deviceID: AudioObjectID) -> Bool
     func openUnit(
         for device: AudioDeviceDescriptor,
@@ -119,4 +120,20 @@ protocol OutputBackend: AnyObject, Sendable {
         handler: @escaping @Sendable (BackendEvent) -> Void
     ) throws -> DeviceListenerRegistration
     func removeDeviceListeners(_ registration: DeviceListenerRegistration)
+}
+
+extension OutputBackend {
+    func findDevice(orderedUIDs: [String]) -> AudioDeviceDescriptor? {
+        var firstPresent: AudioDeviceDescriptor?
+        for uid in orderedUIDs {
+            guard let match = findDevice(exactUID: uid) else { continue }
+            if match.isAlive && match.outputChannels >= 2 && match.sampleRate > 0 && match.streamFormatValid {
+                return match
+            }
+            if firstPresent == nil {
+                firstPresent = match
+            }
+        }
+        return firstPresent
+    }
 }

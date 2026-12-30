@@ -1,0 +1,40 @@
+Subject: Fix plug-in property qualifier and resource-bundle output size checks
+What: Change qualifier size checks for kAudioPlugInPropertyTranslateUIDToBox
+      and kAudioPlugInPropertyTranslateUIDToDevice from == to != sizeof(CFStringRef),
+      and validate kAudioPlugInPropertyResourceBundle output against sizeof(CFStringRef).
+Why:  The inverted == checks rejected valid CFStringRef qualifiers and accepted
+      undersized qualifiers (causing out-of-bounds reads). Checking inDataSize
+      against sizeof(AudioObjectID) (4 bytes) before writing a CFStringRef
+      (8 bytes on arm64 and x86_64) caused a 4-byte buffer overflow.
+Date: 2026-12-30
+Upstream: ExistentialAudio/BlackHole v0.7.3 (commit fd80bb03a7e64de91f95698acff67168d28ab195)
+
+--- a/BlackHole/BlackHole.c
++++ b/BlackHole/BlackHole.c
+@@ -1538,7 +1538,7 @@
+ 			//	qualifier doesn't match any devices. In such case, kAudioObjectUnknown is
+ 			//	the object ID to return.
+ 			FailWithAction(inDataSize < sizeof(AudioObjectID), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: not enough space for the return value of kAudioPlugInPropertyTranslateUIDToBox");
+-			FailWithAction(inQualifierDataSize == sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: the qualifier is the wrong size for kAudioPlugInPropertyTranslateUIDToBox");
++			FailWithAction(inQualifierDataSize != sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: the qualifier is the wrong size for kAudioPlugInPropertyTranslateUIDToBox");
+ 			FailWithAction(inQualifierData == NULL, theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: no qualifier for kAudioPlugInPropertyTranslateUIDToBox");
+ 
+ 			CFStringRef boxUID = get_box_uid();
+@@ -1602,7 +1602,7 @@
+ 			//	qualifier doesn't match any devices. In such case, kAudioObjectUnknown is
+ 			//	the object ID to return.
+ 			FailWithAction(inDataSize < sizeof(AudioObjectID), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: not enough space for the return value of kAudioPlugInPropertyTranslateUIDToDevice");
+-			FailWithAction(inQualifierDataSize == sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: the qualifier is the wrong size for kAudioPlugInPropertyTranslateUIDToDevice");
++			FailWithAction(inQualifierDataSize != sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: the qualifier is the wrong size for kAudioPlugInPropertyTranslateUIDToDevice");
+ 			FailWithAction(inQualifierData == NULL, theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: no qualifier for kAudioPlugInPropertyTranslateUIDToDevice");
+             
+             
+@@ -1631,7 +1631,7 @@
+ 			//	The resource bundle is a path relative to the path of the plug-in's bundle.
+ 			//	To specify that the plug-in bundle itself should be used, we just return the
+ 			//	empty string.
+-			FailWithAction(inDataSize < sizeof(AudioObjectID), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: not enough space for the return value of kAudioPlugInPropertyResourceBundle");
++			FailWithAction(inDataSize < sizeof(CFStringRef), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetPlugInPropertyData: not enough space for the return value of kAudioPlugInPropertyResourceBundle");
+ 			*((CFStringRef*)outData) = CFSTR("");
+ 			*outDataSize = sizeof(CFStringRef);
+ 			break;

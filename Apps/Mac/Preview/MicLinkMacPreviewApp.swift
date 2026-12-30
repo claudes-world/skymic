@@ -93,6 +93,25 @@ final class PreviewReceiverStore {
             boundaryViolations: model.boundaryViolations,
             statusMessage: model.statusMessage,
             launchAtLogin: enabled,
+            showIsland: model.showIsland,
+            pairingSheet: model.pairingSheet
+        )
+    }
+
+    func setShowIsland(_ enabled: Bool) {
+        model = MacReceiverModel(
+            asleep: model.asleep,
+            listener: model.listener,
+            output: model.output,
+            connection: model.connection,
+            replacement: model.replacement,
+            pairedDevice: model.pairedDevice,
+            telemetry: model.telemetry,
+            microphonePermission: model.microphonePermission,
+            boundaryViolations: model.boundaryViolations,
+            statusMessage: model.statusMessage,
+            launchAtLogin: model.launchAtLogin,
+            showIsland: enabled,
             pairingSheet: model.pairingSheet
         )
     }
@@ -119,12 +138,19 @@ struct MicLinkMacPreviewApp: App {
         .menuBarExtraStyle(.window)
 
         Window("Pair iPad or iPhone", id: Self.pairingWindowID) {
-            PairingSheetView(model: store.pairingSheet, actions: sheetActions)
+            PairingSheetView(
+                model: store.pairingSheet,
+                outputDeviceName: store.model.outputDeviceName,
+                actions: sheetActions
+            )
         }
         .windowResizability(.contentSize)
 
-        Window("Microphone Access for BlackHole 2ch", id: Self.permissionWindowID) {
-            MicrophonePermissionView(actions: permissionSheetActions)
+        Window("Microphone Access", id: Self.permissionWindowID) {
+            MicrophonePermissionView(
+                outputDeviceName: store.model.outputDeviceName,
+                actions: permissionSheetActions
+            )
         }
         .windowResizability(.contentSize)
     }
@@ -150,6 +176,9 @@ struct MicLinkMacPreviewApp: App {
             },
             onToggleLaunchAtLogin: { enabled in
                 store.setLaunchAtLogin(enabled)
+            },
+            onToggleShowIsland: { enabled in
+                store.setShowIsland(enabled)
             },
             onQuit: {
                 NSApplication.shared.terminate(nil)

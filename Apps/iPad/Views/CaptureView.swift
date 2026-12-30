@@ -6,6 +6,7 @@ import SwiftUI
 struct CaptureView: View {
     @Bindable var viewModel: CaptureViewModel
     @State private var showDetails: Bool = false
+    @State private var mutePressTracker = MuteButtonPressTracker()
 
     private static let timeFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -81,17 +82,25 @@ struct CaptureView: View {
                 .buttonStyle(.bordered)
                 .disabled(!viewModel.isSessionActive)
 
-                Button {
-                    viewModel.toggleMute()
-                } label: {
+                let binding = RenderedMuteButtonBinding(
+                    renderedMuted: viewModel.muted,
+                    tracker: mutePressTracker,
+                    setMute: { viewModel.setMute($0.targetMuted) }
+                )
+                Button(action: binding.activate) {
                     HStack(spacing: 6) {
-                        Image(systemName: viewModel.muted ? "mic.slash.fill" : "mic.slash")
-                        Text(viewModel.muted ? "Unmute" : "Mute")
+                        Image(systemName: binding.systemImage)
+                        Text(binding.title)
                     }
                     .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
-                .tint(viewModel.muted ? .orange : nil)
+                .buttonStyle(
+                    PressCapturingMuteButtonStyle(
+                        isProminent: binding.renderedMuted,
+                        tint: binding.renderedMuted ? .orange : nil,
+                        onPressChanged: binding.handlePressChanged
+                    )
+                )
                 .disabled(!viewModel.isSessionActive || viewModel.hasPendingForegroundStart)
             }
             .padding(.vertical, 4)

@@ -20,15 +20,15 @@ final class MachineExplorerTests: XCTestCase {
     // MARK: - Complete Event Contract Coverage Classification (40 leaf cases across Event / LinkEvent / Control)
 
     enum EventCoverageKind: String, CaseIterable, Hashable, Sendable {
-        // Non-link top-level Event cases (25)
+        // Non-link top-level Event cases (26)
         case start, stop, mute, settings, foreground, permission, pathChanged, capture, startFailed
         case fired, boot, sleep, wake, pairing, listenerFailed, credential, storeFailed
-        case offer, cancelled, replied, listener, output, deviceReturned, blackHolePresent, shutdown
+        case offer, cancelled, replied, listener, output, deviceReturned, blackHolePresent, requestMute, publishStateSnapshot, shutdown
         // Non-control LinkEvent cases (10)
         case linkOpened, linkCreated, linkPrepared, linkNegotiated, linkApplied
         case linkAnswerReady, linkTransport, linkChannelOpen, linkPackets, linkClosed
-        // Control cases (5)
-        case controlState, controlHealth, controlBye, controlPing, controlPong
+        // Control cases (6)
+        case controlState, controlHealth, controlMuteRequest, controlBye, controlPing, controlPong
 
         static func classify(_ event: Event) -> EventCoverageKind {
             switch event {
@@ -56,6 +56,8 @@ final class MachineExplorerTests: XCTestCase {
             case .output: return .output
             case .deviceReturned: return .deviceReturned
             case .blackHolePresent: return .blackHolePresent
+            case .requestMute: return .requestMute
+            case .publishStateSnapshot: return .publishStateSnapshot
             case .shutdown: return .shutdown
             case let .link(_, _, linkEvent):
                 switch linkEvent {
@@ -73,6 +75,7 @@ final class MachineExplorerTests: XCTestCase {
                     switch ctrl {
                     case .state: return .controlState
                     case .health: return .controlHealth
+                    case .muteRequest: return .controlMuteRequest
                     case .bye: return .controlBye
                     case .ping: return .controlPing
                     case .pong: return .controlPong
@@ -97,6 +100,7 @@ final class MachineExplorerTests: XCTestCase {
         case stop
         case shutdown
         case mute(Bool)
+        case publishStateSnapshot(target: Int, staleEpoch: Bool)
         case settings(voiceProcessingOn: Bool, bluetoothMic: Bool)
         case foreground(Bool)
         case permission(staleEpoch: Bool, granted: Bool)
@@ -113,6 +117,7 @@ final class MachineExplorerTests: XCTestCase {
         case linkTransport(target: Int, staleEpoch: Bool, ice: Bool, dtls: Bool, boundaryKind: Int)
         case linkChannelOpen(target: Int, staleEpoch: Bool)
         case linkHealth(target: Int, staleEpoch: Bool, seqKind: Int, ackKind: Int, rxKind: Int, selected: Bool, output: Bool)
+        case linkMuteRequest(target: Int, staleEpoch: Bool, seqKind: Int, idKind: Int, muted: Bool)
         case linkBye(target: Int, staleEpoch: Bool, seqKind: Int, reasonIdx: Int)
         case linkPong(target: Int, staleEpoch: Bool, seqKind: Int)
         case linkWrongControl(target: Int, staleEpoch: Bool, isPing: Bool)
@@ -148,6 +153,7 @@ final class MachineExplorerTests: XCTestCase {
         case output(staleToken: Bool, stateKind: Int)
         case deviceReturned
         case blackHolePresent(Bool)
+        case requestMute(Bool)
         case linkCreated(target: Int, staleEpoch: Bool, success: Bool, failureIdx: Int)
         case linkAnswerReady(target: Int, staleEpoch: Bool, staleTicket: Bool, revKind: Int, validSDP: Bool, success: Bool, failureIdx: Int)
         case linkTransport(target: Int, staleEpoch: Bool, ice: Bool, dtls: Bool, boundaryKind: Int)
@@ -155,7 +161,7 @@ final class MachineExplorerTests: XCTestCase {
         case linkState(target: Int, staleEpoch: Bool, seqKind: Int, ackKind: Int, captureKind: Int, muted: Bool)
         case linkBye(target: Int, staleEpoch: Bool, seqKind: Int)
         case linkPing(target: Int, staleEpoch: Bool, seqKind: Int)
-        case linkWrongControl(target: Int, staleEpoch: Bool, isPong: Bool)
+        case linkWrongControl(target: Int, staleEpoch: Bool, kind: Int)
         case linkSenderOnly(target: Int, staleEpoch: Bool, kind: Int) // 0=.opened, 1=.prepared, 2=.negotiated, 3=.applied
         case linkPackets(target: Int, staleEpoch: Bool, rxKind: Int)
         case linkClosed(target: Int, staleEpoch: Bool, failureIdx: Int)
@@ -384,8 +390,11 @@ final class MachineExplorerTests: XCTestCase {
             case 89...91:
                 action = .pathChanged
             case 92...93:
-                if rng.nextInt(in: 0...1) == 0 {
+                let sub = rng.nextInt(in: 0...2)
+                if sub == 0 {
                     action = .mute(rng.nextInt(in: 0...1) == 0)
+                } else if sub == 1 {
+                    action = .publishStateSnapshot(target: Int(rng.nextInt(in: 0...2)), staleEpoch: rng.nextInt(in: 0...4) == 0)
                 } else {
                     action = .settings(voiceProcessingOn: rng.nextInt(in: 0...1) == 0, bluetoothMic: rng.nextInt(in: 0...1) == 0)
                 }
@@ -397,7 +406,7 @@ final class MachineExplorerTests: XCTestCase {
                 }
             case 95...96:
                 let target = Int(rng.nextInt(in: 0...2))
-                let sub = rng.nextInt(in: 0...5)
+                let sub = rng.nextInt(in: 0...6)
                 if sub == 0 {
                     action = .linkClosed(target: target, staleEpoch: rng.nextInt(in: 0...14) == 0, failureIdx: Int(rng.nextInt(in: 0...UInt64(allFailures.count - 1))))
                 } else if sub == 1 {
@@ -405,6 +414,8 @@ final class MachineExplorerTests: XCTestCase {
                 } else if sub == 2 {
                     action = .linkPong(target: target, staleEpoch: false, seqKind: Int(rng.nextInt(in: 0...2)))
                 } else if sub == 3 {
+                    action = .linkMuteRequest(target: target, staleEpoch: rng.nextInt(in: 0...14) == 0, seqKind: Int(rng.nextInt(in: 0...2)), idKind: Int(rng.nextInt(in: 0...3)), muted: rng.nextInt(in: 0...1) == 0)
+                } else if sub == 4 {
                     action = .linkWrongControl(target: target, staleEpoch: false, isPing: rng.nextInt(in: 0...1) == 0)
                 } else {
                     action = .linkReceiverOnly(target: target, staleEpoch: rng.nextInt(in: 0...14) == 0, kind: Int(rng.nextInt(in: 0...1)))
@@ -418,8 +429,8 @@ final class MachineExplorerTests: XCTestCase {
                 else if sub == 4 { action = .stop }
                 else { action = rng.nextInt(in: 0...3) == 0 ? .shutdown : .stop }
             default:
-                // 2% dedicated to all 12 receiver-only top-level Event cases so every case has strong coverage.
-                action = .receiverOnlyEvent(kind: Int(rng.nextInt(in: 0...11)))
+                // 2% dedicated to all 13 receiver-only top-level Event cases so every case has strong coverage.
+                action = .receiverOnlyEvent(kind: Int(rng.nextInt(in: 0...12)))
             }
             steps.append(SenderStep(deltaMs: delta, action: action))
         }
@@ -542,7 +553,7 @@ final class MachineExplorerTests: XCTestCase {
                         outstandingNegotiate.append(key)
                     case .applyAnswer:
                         outstandingApplyAnswer.append(key)
-                    case let .send(.state(seq, _, _, _)):
+                    case let .send(.state(seq, _, _, _, _)):
                         sentStates[key, default: []].append((seq, nowMs))
                     case .close:
                         if closedLinkIDs.count < 16 { closedLinkIDs.append(id) }
@@ -619,6 +630,9 @@ final class MachineExplorerTests: XCTestCase {
                         guard rx >= (highestHealthRxSent[key] ?? 0) else { return }
                         highestHealthSeqSent[key] = seq
                         highestHealthRxSent[key] = rx
+                    case let .muteRequest(seq, _, _, _):
+                        guard seq > 0, seq > (highestHealthSeqSent[key] ?? 0) else { return }
+                        highestHealthSeqSent[key] = seq
                     case let .bye(seq, _):
                         guard seq > 0, seq > (highestHealthSeqSent[key] ?? 0) else { return }
                         highestHealthSeqSent[key] = seq
@@ -764,6 +778,10 @@ final class MachineExplorerTests: XCTestCase {
                 event = .shutdown
             case let .mute(m):
                 event = .mute(m)
+            case let .publishStateSnapshot(target, staleEpoch):
+                let (id, _) = resolveTarget(target)
+                let ep = staleEpoch && machine.state.epoch > 0 ? machine.state.epoch - 1 : machine.state.epoch
+                event = .publishStateSnapshot(epoch: ep, linkID: id)
             case let .settings(vpOn, btMic):
                 event = .settings(CaptureSettings(voiceProcessing: vpOn ? .on : .off, bluetoothMic: btMic))
             case let .foreground(fg):
@@ -841,6 +859,20 @@ final class MachineExplorerTests: XCTestCase {
                 let curRx = slot?.rx ?? 0
                 let rx: UInt64 = (rxKind == 1) ? (curRx + 1) : (rxKind == 0 ? curRx : (curRx > 0 ? curRx - 1 : 0))
                 event = .link(epoch: ep, id: id, .control(.health(seq: seq, ack: ack, rx: rx, selected: selected, output: output)))
+            case let .linkMuteRequest(target, staleEpoch, seqKind, idKind, muted):
+                let (id, slot) = resolveTarget(target)
+                let ep = staleEpoch && machine.state.epoch > 0 ? machine.state.epoch - 1 : machine.state.epoch
+                let curSeen = slot?.seen ?? 0
+                let seq: UInt64 = (seqKind == 1) ? (curSeen + 1) : (seqKind == 0 ? curSeen : 0)
+                let reqID: UInt64
+                switch idKind % 4 {
+                case 0: reqID = 1
+                case 1: reqID = 2
+                case 2: reqID = 5
+                default: reqID = 0
+                }
+                let muteRev: UInt64 = (idKind % 2 == 0) ? machine.state.muteRevision : 0
+                event = .link(epoch: ep, id: id, .control(.muteRequest(seq: seq, id: reqID, muted: muted, muteRev: muteRev)))
             case let .linkBye(target, staleEpoch, seqKind, reasonIdx):
                 let (id, slot) = resolveTarget(target)
                 let ep = staleEpoch && machine.state.epoch > 0 ? machine.state.epoch - 1 : machine.state.epoch
@@ -858,7 +890,7 @@ final class MachineExplorerTests: XCTestCase {
                 if isPing {
                     event = .link(epoch: ep, id: id, .control(.ping(seq: seq, ns: 42)))
                 } else {
-                    event = .link(epoch: ep, id: id, .control(.state(seq: seq, ack: 0, capture: "running", muted: false)))
+                    event = .link(epoch: ep, id: id, .control(.state(seq: seq, ack: 0, capture: "running", muted: false, muteRev: 0)))
                 }
             case let .linkReceiverOnly(target, staleEpoch, kind):
                 let (id, _) = resolveTarget(target)
@@ -892,7 +924,7 @@ final class MachineExplorerTests: XCTestCase {
                 let ep = wrongEpoch ? item.epoch &+ 7 : item.epoch
                 event = .fired(epoch: ep, item.alarm)
             case let .receiverOnlyEvent(kind):
-                switch kind % 12 {
+                switch kind % 13 {
                 case 0: event = .boot(Timing.defaultPort)
                 case 1: event = .sleep
                 case 2: event = .wake
@@ -904,7 +936,8 @@ final class MachineExplorerTests: XCTestCase {
                 case 8: event = .listener(token: 1, .listening(address: TestFixtures.receiverBoundary.localAddress, index: TestFixtures.receiverBoundary.localInterfaceIndex, port: Timing.defaultPort), invalidLinks: [])
                 case 9: event = .output(token: 1, .running)
                 case 10: event = .deviceReturned
-                default: event = .blackHolePresent(false)
+                case 11: event = .blackHolePresent(false)
+                default: event = .requestMute(true)
                 }
             }
             if let v = doStep(event, at: overrideTime, recordCoverage: true) {
@@ -1304,11 +1337,13 @@ final class MachineExplorerTests: XCTestCase {
             case 86...89:
                 action = .pathChanged
             case 90...91:
-                let sub = rng.nextInt(in: 0...4)
+                let sub = rng.nextInt(in: 0...5)
                 if sub == 0 {
                     action = .deviceReturned
                 } else if sub == 1 {
                     action = .blackHolePresent(rng.nextInt(in: 0...1) == 0)
+                } else if sub == 2 {
+                    action = .requestMute(rng.nextInt(in: 0...1) == 0)
                 } else {
                     action = .output(staleToken: rng.nextInt(in: 0...9) == 0, stateKind: Int(rng.nextInt(in: 0...4)))
                 }
@@ -1329,7 +1364,7 @@ final class MachineExplorerTests: XCTestCase {
                 case 0, 1: action = .linkClosed(target: target, staleEpoch: rng.nextInt(in: 0...14) == 0, failureIdx: Int(rng.nextInt(in: 0...UInt64(allFailures.count - 1))))
                 case 2, 3: action = .linkBye(target: target, staleEpoch: false, seqKind: 1)
                 case 4: action = .linkPing(target: target, staleEpoch: false, seqKind: 1)
-                case 5: action = .linkWrongControl(target: target, staleEpoch: false, isPong: rng.nextInt(in: 0...1) == 0)
+                case 5: action = .linkWrongControl(target: target, staleEpoch: false, kind: Int(rng.nextInt(in: 0...2)))
                 case 6: action = .cancelled(staleTicket: rng.nextInt(in: 0...3) == 0)
                 default: action = .linkSenderOnly(target: target, staleEpoch: rng.nextInt(in: 0...14) == 0, kind: Int(rng.nextInt(in: 0...3)))
                 }
@@ -1345,8 +1380,8 @@ final class MachineExplorerTests: XCTestCase {
                 default: action = rng.nextInt(in: 0...3) == 0 ? .shutdown : .wake
                 }
             default:
-                // 2% dedicated to all 8 sender-only top-level Event cases so every case has strong coverage.
-                action = .senderOnlyEvent(kind: Int(rng.nextInt(in: 0...7)))
+                // 2% dedicated to all 9 sender-only top-level Event cases so every case has strong coverage.
+                action = .senderOnlyEvent(kind: Int(rng.nextInt(in: 0...8)))
             }
             steps.append(ReceiverStep(deltaMs: delta, action: action))
         }
@@ -1461,6 +1496,8 @@ final class MachineExplorerTests: XCTestCase {
                     case let .send(.health(seq, _, _, _, _)):
                         emittedHealthSeq[key] = seq
                         highestEmittedSeq[key] = max(highestEmittedSeq[key] ?? 0, seq)
+                    case let .send(.muteRequest(seq, _, _, _)):
+                        highestEmittedSeq[key] = max(highestEmittedSeq[key] ?? 0, seq)
                     case let .send(.pong(seq, _)):
                         highestEmittedSeq[key] = max(highestEmittedSeq[key] ?? 0, seq)
                     case .close:
@@ -1573,7 +1610,7 @@ final class MachineExplorerTests: XCTestCase {
                     // Receiver ignores control messages until the link is committed and its control channel is open.
                     guard committedLinks.contains(key), channelOpenLinks.contains(key) else { return }
                     switch ctrl {
-                    case let .state(seq, ack, cap, _):
+                    case let .state(seq, ack, cap, _, _):
                         guard seq > 0, seq > (highestStateSeqSent[key] ?? 0) else { return }
                         guard ack <= (highestEmittedSeq[key] ?? 0) else { return }
                         guard LedgerCaptureTable.isWireValidNonTerminal(cap) else { return }
@@ -1585,7 +1622,7 @@ final class MachineExplorerTests: XCTestCase {
                     case let .ping(seq, _):
                         guard seq > 0, seq > (highestStateSeqSent[key] ?? 0) else { return }
                         highestStateSeqSent[key] = seq
-                    case .health, .pong:
+                    case .health, .pong, .muteRequest:
                         break
                     }
                 case let .packets(rx):
@@ -1695,7 +1732,7 @@ final class MachineExplorerTests: XCTestCase {
                         event = .link(epoch: ep, id: staged.id, .channelOpen)
                     } else if !LedgerCaptureTable.isWireRunning(linkCapture[key]) {
                         let nextSeq = max(highestStateSeqSent[key] ?? 0, staged.seen) + 1
-                        event = .link(epoch: ep, id: staged.id, .control(.state(seq: nextSeq, ack: emittedHealthSeq[key] ?? 0, capture: "running", muted: false)))
+                        event = .link(epoch: ep, id: staged.id, .control(.state(seq: nextSeq, ack: emittedHealthSeq[key] ?? 0, capture: "running", muted: false, muteRev: staged.muteRevision)))
                     } else {
                         let nextRx = max(highestRxSent[key] ?? 0, staged.rx) + 1
                         event = .link(epoch: ep, id: staged.id, .packets(nextRx))
@@ -1709,7 +1746,7 @@ final class MachineExplorerTests: XCTestCase {
                         event = .link(epoch: ep, id: active.id, .packets(nextRx))
                     } else {
                         let nextSeq = max(highestStateSeqSent[key] ?? 0, active.seen) + 1
-                        event = .link(epoch: ep, id: active.id, .control(.state(seq: nextSeq, ack: emittedHealthSeq[key] ?? 0, capture: "running", muted: false)))
+                        event = .link(epoch: ep, id: active.id, .control(.state(seq: nextSeq, ack: emittedHealthSeq[key] ?? 0, capture: "running", muted: false, muteRev: active.muteRevision)))
                     }
                 } else if let rev = currentCredential, isListeningOnExpectedBoundary {
                     event = .offer(id: uuids.next(), ticket: uuids.next(), peer: TestFixtures.peerID, revision: rev, session: uuids.next(), boundary: TestFixtures.receiverBoundary, sdp: TestFixtures.offerSDP)
@@ -1788,6 +1825,8 @@ final class MachineExplorerTests: XCTestCase {
                 event = .deviceReturned
             case let .blackHolePresent(present):
                 event = .blackHolePresent(present)
+            case let .requestMute(desired):
+                event = .requestMute(desired)
             case let .linkCreated(target, staleEpoch, success, failureIdx):
                 let (id, _) = resolveTarget(target)
                 let ep = staleEpoch && machine.state.epoch > 0 ? machine.state.epoch - 1 : machine.state.epoch
@@ -1822,7 +1861,9 @@ final class MachineExplorerTests: XCTestCase {
                 let curSent = slot?.sent ?? 0
                 let ack: UInt64 = (ackKind == 1) ? curSent : (ackKind == 0 ? 0 : curSent + 5)
                 let cap = allReceiverWireCaptures[captureKind % allReceiverWireCaptures.count]
-                event = .link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: cap, muted: muted)))
+                let baseRev = slot?.muteRevision ?? 0
+                let nextRev = (muted != (slot?.muted ?? false)) ? (baseRev &+ 1) : baseRev
+                event = .link(epoch: ep, id: id, .control(.state(seq: seq, ack: ack, capture: cap, muted: muted, muteRev: nextRev)))
             case let .linkBye(target, staleEpoch, seqKind):
                 let (id, slot) = resolveTarget(target)
                 let ep = staleEpoch && machine.state.epoch > 0 ? machine.state.epoch - 1 : machine.state.epoch
@@ -1833,13 +1874,16 @@ final class MachineExplorerTests: XCTestCase {
                 let ep = staleEpoch && machine.state.epoch > 0 ? machine.state.epoch - 1 : machine.state.epoch
                 let seq: UInt64 = (seqKind == 1) ? ((slot?.seen ?? 0) + 1) : 0
                 event = .link(epoch: ep, id: id, .control(.ping(seq: seq, ns: 42)))
-            case let .linkWrongControl(target, staleEpoch, isPong):
+            case let .linkWrongControl(target, staleEpoch, kind):
                 let (id, slot) = resolveTarget(target)
                 let ep = staleEpoch && machine.state.epoch > 0 ? machine.state.epoch - 1 : machine.state.epoch
                 let seq = (slot?.seen ?? 0) + 1
-                if isPong {
+                switch kind % 3 {
+                case 0:
                     event = .link(epoch: ep, id: id, .control(.pong(seq: seq, ns: 42)))
-                } else {
+                case 1:
+                    event = .link(epoch: ep, id: id, .control(.muteRequest(seq: seq, id: 1, muted: true, muteRev: 0)))
+                default:
                     event = .link(epoch: ep, id: id, .control(.health(seq: seq, ack: 0, rx: 1, selected: true, output: true)))
                 }
             case let .linkSenderOnly(target, staleEpoch, kind):
@@ -1878,14 +1922,15 @@ final class MachineExplorerTests: XCTestCase {
                 let ep = wrongEpoch ? item.epoch &+ 7 : item.epoch
                 event = .fired(epoch: ep, item.alarm)
             case let .senderOnlyEvent(kind):
-                switch kind % 8 {
+                switch kind % 9 {
                 case 0: event = .start(TestFixtures.peerID, revision: TestFixtures.revision1)
                 case 1: event = .stop
                 case 2: event = .mute(true)
-                case 3: event = .settings(CaptureSettings(voiceProcessing: .on, bluetoothMic: true))
-                case 4: event = .foreground(false)
-                case 5: event = .permission(machine.state.epoch, granted: true)
-                case 6: event = .capture(machine.state.epoch, .running)
+                case 3: event = .publishStateSnapshot(epoch: machine.state.epoch, linkID: uuids.next())
+                case 4: event = .settings(CaptureSettings(voiceProcessing: .on, bluetoothMic: true))
+                case 5: event = .foreground(false)
+                case 6: event = .permission(machine.state.epoch, granted: true)
+                case 7: event = .capture(machine.state.epoch, .running)
                 default: event = .startFailed(machine.state.epoch, CaptureFailure(category: .audioUnitFailed))
                 }
             }
@@ -2061,7 +2106,7 @@ final class MachineExplorerTests: XCTestCase {
                     if committedLinks.contains(key) && channelOpenLinks.contains(key) {
                         let nextSeq = (highestStateSeqSent[key] ?? 0) + 1
                         let ackSeq = emittedHealthSeq[key] ?? 0
-                        if let v = doStep(.link(epoch: key.epoch, id: key.id, .control(.state(seq: nextSeq, ack: ackSeq, capture: "running", muted: false))), at: t, isRecovery: true) { return v }
+                        if let v = doStep(.link(epoch: key.epoch, id: key.id, .control(.state(seq: nextSeq, ack: ackSeq, capture: "running", muted: false, muteRev: 0))), at: t, isRecovery: true) { return v }
                         if committedLinks.contains(key) {
                             lastRecoveryRunningSnapshotAtMs[key] = t
                         }
@@ -3015,7 +3060,7 @@ final class MachineExplorerTests: XCTestCase {
             makeMachine: { ReceiverMachine() },
             checkInvariants: true,
             onRecoveryEvent: { t, ev in
-                if case .link(_, _, .control(.state(_, _, capture: "running", _))) = ev {
+                if case .link(_, _, .control(.state(_, _, capture: "running", _, _))) = ev {
                     recoveryRunningTimes.append(t)
                 }
             }
@@ -3056,6 +3101,9 @@ final class MachineExplorerTests: XCTestCase {
             var routedLinkID: UUID? { inner.routedLinkID }
             var controlDelayedLinks: Set<UUID> { inner.controlDelayedLinks }
             var activeStallCause: ReceiverStallCause? { inner.activeStallCause }
+            var pendingMuteRequest: ReceiverPendingMuteRequest? { inner.pendingMuteRequest }
+            var lastMuteError: ReceiverMuteError? { inner.lastMuteError }
+            var canRequestMute: Bool { inner.canRequestMute }
             mutating func step(_ event: Event, nowMs: UInt64, newID: () -> UUID) -> [Effect] {
                 if case .deviceReturned = event {
                     return []
@@ -3086,7 +3134,7 @@ final class MachineExplorerTests: XCTestCase {
             makeMachine: { IgnoreDeviceReturnedReceiver() },
             checkInvariants: false,
             onRecoveryEvent: { t, ev in
-                if case .link(_, _, .control(.state(_, _, capture: "running", _))) = ev {
+                if case .link(_, _, .control(.state(_, _, capture: "running", _, _))) = ev {
                     periodicSnapshotTimes.append(t)
                 }
             }

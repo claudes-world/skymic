@@ -1,28 +1,42 @@
 SkyMic
 Copyright (c) 2026 Claude's World
 
-SkyMic is dual-licensed by folder:
-- Apps/Mac/ (and the planned Driver/ directory): GPL-3.0-only (see LICENSES/GPL-3.0-only.txt and Apps/Mac/LICENSE)
-- Apps/iPad/, Apps/Shared/, Packages/, Tools/, scripts/, docs/: MIT (see LICENSES/MIT.txt)
+SkyMic uses two licenses depending on the folder:
+- Apps/Mac/ and Driver/ (plus Mac installer packaging scripts):
+  GPL-3.0-only (see LICENSES/GPL-3.0-only.txt, Apps/Mac/LICENSE, and Driver/LICENSE)
+- Apps/iPad/, Apps/Shared/, Packages/, Tools/, other scripts/, and docs/:
+  MIT (see LICENSES/MIT.txt)
 See LICENSE for details.
 
-This project includes designs and algorithms adapted from the following
-open-source works (each adapted file keeps a header noting its origin,
-license, and modifications for SkyMic):
+Included verbatim upstream source and build-time patches:
 
-1. Sill (https://github.com/Saffsanity/sill)
+1. BlackHole by Existential Audio (https://github.com/ExistentialAudio/BlackHole)
+   Copyright (C) 2019-2026 Existential Audio Inc.
+   Support / Donate: https://github.com/sponsors/ExistentialAudio
+   Licensed under the GNU General Public License v3.0 (GPL-3.0).
+   - Verbatim upstream source (v0.7.3, commit fd80bb03a7e64de91f95698acff67168d28ab195):
+     Driver/BlackHole/ (with its verbatim Driver/BlackHole/LICENSE)
+   - Separate topic patches applied at build time: Driver/patches/ (0001-0007)
+   - Full driver attribution and GPL-3.0 Section 5 modification notice: Driver/NOTICE
+   Only the virtual audio device itself has its own name ("SkyMic"), because
+   BlackHole's license keeps the BlackHole name for official builds.
+
+Designs and algorithms adapted in SkyMic source files (each adapted file keeps
+a header noting its origin, license, and changes for SkyMic):
+
+2. Sill (https://github.com/Saffsanity/sill)
    Copyright 2026 Noah Saffer
    Licensed under the Apache License, Version 2.0 (see LICENSES/Apache-2.0.txt).
    Adapted and modified in:
    - Packages/MicLinkCore/Sources/MicLinkCore/Policy/RestartPolicy.swift
-     (bounded restart policy: sliding-window limit, exponential backoff, silent-start detection)
+     (bounded restart policy: sliding-window limit, exponential backoff, silent-start check)
    - Packages/MicAudio/Sources/MicCapture/MicrophoneCapture.swift
-     (keeping AVAudioSession active across unit restarts, 2-second silent-start check,
+     (keeping AVAudioSession active across unit restarts, silent-start check,
      and media services reset rebuild)
    - Packages/MicAudio/Sources/MicCapture/AudioUnitRunner.swift
-     (post-start running-state verification and minimum voice-processing ducking configuration)
+     (post-start running check and minimum voice-processing ducking setup)
 
-2. Remote Microphone (https://github.com/wherexml/remote-microphone)
+3. Remote Microphone (https://github.com/wherexml/remote-microphone)
    Copyright (c) 2026 Remote Microphone contributors
    Licensed under the MIT License.
    Adapted and modified in:
@@ -31,18 +45,13 @@ license, and modifications for SkyMic):
    - Packages/MicAudio/Sources/MicCapture/AudioSessionController.swift
      (AVAudioSession .playAndRecord with .mixWithOthers baseline)
 
-External binary dependency fetched by Swift Package Manager (not committed in this repository):
+External binary dependency fetched by Swift Package Manager (not committed in
+this repository; verbatim redistribution licenses checked in under
+Driver/installer/licenses/):
 
-3. WebRTC (https://webrtc.org/) via LiveKitWebRTC (https://github.com/livekit/webrtc-xcframework, version 150.7871.10)
+4. WebRTC (https://webrtc.org/) via LiveKitWebRTC
+   (https://github.com/livekit/webrtc-xcframework, version 150.7871.10)
    - Swift package wrapper: MIT License, Copyright (c) 2021 WebRTC SDKs
    - Prebuilt WebRTC binary framework: BSD 3-Clause License,
      Copyright (c) 2011, The WebRTC project authors. All rights reserved.
-
-Not included in this tree today:
-
-4. BlackHole by Existential Audio (https://github.com/ExistentialAudio/BlackHole, GPL-3.0)
-   Support Existential Audio: https://github.com/sponsors/ExistentialAudio
-   BlackHole is not included in this repository or in SkyMic app bundles today.
-   Users install BlackHole 2ch separately on macOS. A virtual audio driver built
-   from BlackHole's source under SkyMic's own device name is planned for the Mac
-   installer.
+   - Bundled WebRTC third-party library licenses: Driver/installer/licenses/

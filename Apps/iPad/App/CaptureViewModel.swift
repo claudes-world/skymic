@@ -336,9 +336,9 @@ final class CaptureViewModel {
         }
     }
 
-    func toggleMute() {
+    func setMute(_ newMuted: Bool) {
         guard hasActiveAttempt && isSessionActive && !hasPendingForegroundStart else { return }
-        muted.toggle()
+        muted = newMuted
         capture.muted = muted
         let now = nowDate()
         mutateActiveSessionSnapshot { target in

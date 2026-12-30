@@ -7,115 +7,200 @@ import MicLinkRTC
 import MicLinkSignaling
 import MicOutput
 
-// MARK: - Read-Only Idle BlackHole Presence Probe (Never Touches Default Devices!)
+// MARK: - Read-Only Idle Loopback Presence Probe (Never Touches Default Devices!)
 
-/// Observes whether `BlackHole2ch_UID` is installed using strictly read-only Core Audio device-list
-/// queries (`kAudioHardwarePropertyDevices` and `kAudioDevicePropertyDeviceUID`).
+/// Observes whether any usable known virtual loopback output device (`KnownOutputDevices.ordered`:
+/// SkyMic first, then BlackHole 2ch) is available using the SAME capability-aware selector as
+/// `BlackHoleOutput` (`KnownOutputDevices.preferredUsableDevice()`).
+/// Runs a bounded 5-second recheck timer while started (including while SkyMic is selected, as well
+/// as while using fallback or when nothing usable is found), so both fallback-to-SkyMic recovery and
+/// SkyMic capability loss are observed without adding extra Core Audio listeners.
 /// Never reads or writes default audio devices, never opens an audio unit, and never requests permissions.
 final class IdleBlackHolePresenceWatcher: @unchecked Sendable {
     private let queue = DispatchQueue(label: "do.claude.skymic.mac.bhpresence", qos: .utility)
     private let lock = NSLock()
+    private let probe: @Sendable () -> KnownOutputDevice?
+    private let recheckIntervalNs: UInt64
+    private let installSystemListener: Bool
+
     private var installedBlock: AudioObjectPropertyListenerBlock?
+    private var recheckTimer: DispatchSourceTimer?
+    private var onDeviceChanged: (@Sendable (KnownOutputDevice?) -> Void)?
+    private var hasReportedInitial: Bool = false
+    private var lastReportedDevice: KnownOutputDevice?
+
+    init(
+        probe: @escaping @Sendable () -> KnownOutputDevice? = { KnownOutputDevices.preferredUsableDevice() },
+        recheckIntervalNs: UInt64 = BlackHoleOutput.preferredRecheckIntervalNs,
+        installSystemListener: Bool = true
+    ) {
+        self.probe = probe
+        self.recheckIntervalNs = max(5_000_000, recheckIntervalNs)
+        self.installSystemListener = installSystemListener
+    }
+
+    static func preferredPresentDevice() -> KnownOutputDevice? {
+        KnownOutputDevices.preferredUsableDevice()
+    }
 
     static func isBlackHolePresent() -> Bool {
-        var devicesAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(
-            AudioObjectID(kAudioObjectSystemObject),
-            &devicesAddr,
-            0,
-            nil,
-            &size
-        ) == noErr, size > 0 else {
-            return false
+        preferredPresentDevice() != nil
+    }
+
+    var isRecheckTimerArmedForTesting: Bool {
+        lock.withLock { recheckTimer != nil }
+    }
+
+    func start(onDeviceChanged: @escaping @Sendable (KnownOutputDevice?) -> Void) {
+        stop()
+        lock.withLock {
+            self.onDeviceChanged = onDeviceChanged
+            self.hasReportedInitial = false
+            self.lastReportedDevice = nil
         }
-        let count = Int(size) / MemoryLayout<AudioObjectID>.size
-        var ids = [AudioObjectID](repeating: kAudioObjectUnknown, count: count)
-        guard AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &devicesAddr,
-            0,
-            nil,
-            &size,
-            &ids
-        ) == noErr else {
-            return false
-        }
-        var uidAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceUID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        for id in ids {
-            var uidRef: Unmanaged<CFString>?
-            var uidSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-            if AudioObjectGetPropertyData(id, &uidAddr, 0, nil, &uidSize, &uidRef) == noErr,
-               let uid = uidRef?.takeRetainedValue() as String?,
-               uid == BlackHoleOutput.requiredDeviceUID
-            {
-                return true
+
+        if installSystemListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.evaluateAndSyncTimerOnQueue(forceDeliver: false)
+            }
+            let status = AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &addr,
+                queue,
+                block
+            )
+            if status == noErr {
+                lock.withLock { installedBlock = block }
             }
         }
-        return false
+
+        evaluateAndSyncTimerOnQueue(forceDeliver: true)
     }
 
-    func start(onPresenceChanged: @escaping @Sendable (Bool) -> Void) {
-        stop()
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let block: AudioObjectPropertyListenerBlock = { _, _ in
-            onPresenceChanged(Self.isBlackHolePresent())
-        }
-        let status = AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            queue,
-            block
-        )
-        if status == noErr {
-            lock.lock()
-            installedBlock = block
-            lock.unlock()
-        }
-        onPresenceChanged(Self.isBlackHolePresent())
-    }
-
-    func sampleNow(onPresenceChanged: @escaping @Sendable (Bool) -> Void) {
-        queue.async {
-            onPresenceChanged(Self.isBlackHolePresent())
+    func sampleNow(onDeviceChanged: @escaping @Sendable (KnownOutputDevice?) -> Void) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let device = self.probe()
+            onDeviceChanged(device)
+            self.syncRecheckTimer(for: device)
         }
     }
 
     func stop() {
-        lock.lock()
-        let block = installedBlock
-        installedBlock = nil
-        lock.unlock()
-        guard let block else {
-            return
+        let (block, timer): (AudioObjectPropertyListenerBlock?, DispatchSourceTimer?) = lock.withLock {
+            let b = installedBlock
+            let t = recheckTimer
+            installedBlock = nil
+            recheckTimer = nil
+            onDeviceChanged = nil
+            hasReportedInitial = false
+            lastReportedDevice = nil
+            return (b, t)
         }
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDevices,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        _ = AudioObjectRemovePropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            queue,
-            block
-        )
+        if let timer {
+            timer.setEventHandler {}
+            timer.cancel()
+        }
+        if let block {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &addr,
+                queue,
+                block
+            )
+        }
+    }
+
+    private func evaluateAndSyncTimerOnQueue(forceDeliver: Bool) {
+        let device = probe()
+        let callback: (@Sendable (KnownOutputDevice?) -> Void)? = lock.withLock {
+            guard let cb = onDeviceChanged else { return nil }
+            let changed = !hasReportedInitial || lastReportedDevice != device
+            hasReportedInitial = true
+            lastReportedDevice = device
+            return (forceDeliver || changed) ? cb : nil
+        }
+        syncRecheckTimer(for: device)
+        callback?(device)
+    }
+
+    private func syncRecheckTimer(for _: KnownOutputDevice?) {
+        let timerToCancel: DispatchSourceTimer? = lock.withLock {
+            guard onDeviceChanged != nil else {
+                let existing = recheckTimer
+                recheckTimer = nil
+                return existing
+            }
+            if recheckTimer == nil {
+                let timer = DispatchSource.makeTimerSource(queue: queue)
+                let intervalNs = recheckIntervalNs
+                let leewayNs = min(UInt64(250_000_000), max(UInt64(1_000_000), intervalNs / 10))
+                timer.schedule(
+                    deadline: .now() + .nanoseconds(Int(intervalNs)),
+                    repeating: .nanoseconds(Int(intervalNs)),
+                    leeway: .nanoseconds(Int(leewayNs))
+                )
+                timer.setEventHandler { [weak self] in
+                    self?.evaluateAndSyncTimerOnQueue(forceDeliver: false)
+                }
+                recheckTimer = timer
+                timer.resume()
+            }
+            return nil
+        }
+        if let timerToCancel {
+            timerToCancel.setEventHandler {}
+            timerToCancel.cancel()
+        }
     }
 
     deinit {
         stop()
+    }
+}
+
+/// Single-shot Core Audio plug-in list reader for detecting macOS audio overload (>= 200 plug-ins).
+final class CoreAudioOverloadChecker: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "do.claude.skymic.mac.audiooverload", qos: .utility)
+    private let readPlugInCount: @Sendable () -> Int?
+
+    init(readPlugInCount: @escaping @Sendable () -> Int? = CoreAudioOverloadChecker.systemPlugInCount) {
+        self.readPlugInCount = readPlugInCount
+    }
+
+    static func systemPlugInCount() -> Int? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyPlugInList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        let status = AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &size
+        )
+        guard status == noErr else { return nil }
+        return Int(size) / MemoryLayout<AudioObjectID>.size
+    }
+
+    func checkOnce(completion: @escaping @Sendable (Bool) -> Void) {
+        let reader = self.readPlugInCount
+        queue.async {
+            completion(MacReceiverModel.isAudioOverloaded(plugInCount: reader()))
+        }
     }
 }
 
@@ -157,7 +242,7 @@ public protocol ReceiverRTCLinkCreating: Sendable {
 }
 
 public protocol ReceiverPlayoutRouting: AnyObject, Sendable {
-    func route(to link: (any ReceiverRTCLinkHandle)?)
+    func route(to link: (any ReceiverRTCLinkHandle)?) -> RouteResult
     var activeRouteCount: Int { get }
     var maxObservedRouteCount: Int { get }
 }
@@ -173,11 +258,13 @@ public protocol ReceiverOutputDriving: AnyObject, Sendable {
     var runningOutputUnitCount: Int { get }
     var maxRunningOutputUnitCount: Int { get }
     func setRunning(_ running: Bool, token: UInt64)
+    func syncIdleOutputAttachment(isIdle: Bool)
 }
 
 public extension ReceiverOutputDriving {
     var runningOutputUnitCount: Int { 0 }
     var maxRunningOutputUnitCount: Int { 0 }
+    func syncIdleOutputAttachment(isIdle: Bool) {}
 }
 
 // MARK: - Production Package Adapters (Wired in Compose.swift)
@@ -287,14 +374,20 @@ final class ProductionPlayoutRouterAdapter: ReceiverPlayoutRouting, @unchecked S
         self.router = router
     }
 
-    func route(to link: (any ReceiverRTCLinkHandle)?) {
-        let prod = link as? ProductionReceiverRTCLink
-        router.route(to: prod?.link.playoutAdapter)
+    func route(to link: (any ReceiverRTCLinkHandle)?) -> RouteResult {
+        if let link {
+            guard let prod = link as? ProductionReceiverRTCLink,
+                  let adapter = prod.link.playoutAdapter else {
+                return .failed
+            }
+            return router.route(to: adapter)
+        }
+        return router.route(to: nil)
     }
 
     var activeRouteCount: Int {
         #if DEBUG
-        PlayoutRouter.resourceCounters().installedRouterPulls
+        PlayoutRouter.resourceCounters().activeRoutes
         #else
         (router.routedAdapter != nil && router.isOutputRunning) ? 1 : 0
         #endif
@@ -302,7 +395,7 @@ final class ProductionPlayoutRouterAdapter: ReceiverPlayoutRouting, @unchecked S
 
     var maxObservedRouteCount: Int {
         #if DEBUG
-        PlayoutRouter.resourceCounters().maxInstalledRouterPulls
+        PlayoutRouter.resourceCounters().maxActiveRoutes
         #else
         activeRouteCount
         #endif
@@ -311,9 +404,15 @@ final class ProductionPlayoutRouterAdapter: ReceiverPlayoutRouting, @unchecked S
 
 final class ProductionBlackHoleOutputDriver: ReceiverOutputDriving, @unchecked Sendable {
     let output: BlackHoleOutput
+    private let router: PlayoutRouter
+    private let analyzedOutput: any LoopbackOutput
+    private let attachLock = NSLock()
+    private var attached = false
 
-    init(output: BlackHoleOutput) {
+    init(output: BlackHoleOutput, router: PlayoutRouter, analyzedOutput: any LoopbackOutput) {
         self.output = output
+        self.router = router
+        self.analyzedOutput = analyzedOutput
     }
 
     var onState: (@Sendable (UInt64, OutputState) -> Void)? {
@@ -345,6 +444,28 @@ final class ProductionBlackHoleOutputDriver: ReceiverOutputDriving, @unchecked S
     }
 
     func setRunning(_ running: Bool, token: UInt64) {
+        if running {
+            let shouldAttach: Bool = attachLock.withLock {
+                guard !attached else { return false }
+                attached = true
+                return true
+            }
+            if shouldAttach {
+                router.setOutput(analyzedOutput)
+            }
+        }
         output.setRunning(running, token: token)
+    }
+
+    func syncIdleOutputAttachment(isIdle: Bool) {
+        guard isIdle else { return }
+        let shouldDetach: Bool = attachLock.withLock {
+            guard attached else { return false }
+            attached = false
+            return true
+        }
+        if shouldDetach {
+            router.setOutput(nil)
+        }
     }
 }

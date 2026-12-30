@@ -80,7 +80,38 @@ final class MacStateRenderTests: XCTestCase {
             nowMs: 3_000
         )
         XCTAssertEqual(mappedMissingOutput.iconState, .attention)
-        XCTAssertEqual(mappedMissingOutput.connectionStateTitle, "BlackHole 2ch Not Found")
+        XCTAssertEqual(mappedMissingOutput.connectionStateTitle, "SkyMic Not Found")
+
+        let mappedMissingBlackHole = MacReceiverModel.from(
+            machineState: missingOutputState,
+            pairedDevice: ReceiverStateCatalog.pairedDeviceIdle,
+            telemetry: .empty,
+            microphonePermission: .granted,
+            launchAtLogin: true,
+            outputDeviceName: "BlackHole 2ch",
+            nowMs: 3_000
+        )
+        XCTAssertEqual(mappedMissingBlackHole.connectionStateTitle, "BlackHole 2ch Not Found")
+
+        let receivingSkyMic = MacReceiverModel(
+            listener: ReceiverStateCatalog.defaultListener,
+            output: .running,
+            outputDeviceName: "SkyMic",
+            connection: .receiving(senderMuted: false),
+            pairedDevice: ReceiverStateCatalog.pairedDevice
+        )
+        XCTAssertEqual(receivingSkyMic.connectionStateSubtitle, "Playing into SkyMic.")
+        XCTAssertEqual(receivingSkyMic.menuBarAccessibilityLabel, "SkyMic: Receiving audio into SkyMic")
+
+        let receivingBlackHole = MacReceiverModel(
+            listener: ReceiverStateCatalog.defaultListener,
+            output: .running,
+            outputDeviceName: "BlackHole 2ch",
+            connection: .receiving(senderMuted: false),
+            pairedDevice: ReceiverStateCatalog.pairedDevice
+        )
+        XCTAssertEqual(receivingBlackHole.connectionStateSubtitle, "Playing into BlackHole 2ch.")
+        XCTAssertEqual(receivingBlackHole.menuBarAccessibilityLabel, "SkyMic: Receiving audio into BlackHole 2ch")
 
         var portConflictState = idleState
         portConflictState.listener = .portInUse(Timing.defaultPort)
@@ -164,7 +195,7 @@ final class MacStateRenderTests: XCTestCase {
         _ = receiver.step(.output(token: receiver.state.outputToken, .running), nowMs: 1_050, newID: UUID.init)
         _ = receiver.step(.link(epoch: epoch, id: linkID, .transport(iceConnected: true, dtlsConnected: true, selected: boundary)), nowMs: 1_060, newID: UUID.init)
         _ = receiver.step(.link(epoch: epoch, id: linkID, .channelOpen), nowMs: 1_070, newID: UUID.init)
-        _ = receiver.step(.link(epoch: epoch, id: linkID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false))), nowMs: 1_080, newID: UUID.init)
+        _ = receiver.step(.link(epoch: epoch, id: linkID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0))), nowMs: 1_080, newID: UUID.init)
         _ = receiver.step(.link(epoch: epoch, id: linkID, .packets(1)), nowMs: 1_090, newID: UUID.init)
 
         // Keep audio flowing past the 3000 ms sender deadline (lastSnapshot = 1_080 -> due = 4_080).
@@ -182,8 +213,11 @@ final class MacStateRenderTests: XCTestCase {
             nowMs: senderAlarm.dueMs + 100
         )
         XCTAssertTrue(impairedModel.controlDelayed)
+        XCTAssertTrue(impairedModel.muteStateUnknown)
         XCTAssertEqual(impairedModel.connection, .receiving(senderMuted: false))
-        XCTAssertEqual(impairedModel.statusBadgeText, "Impaired")
+        XCTAssertEqual(impairedModel.iconState, .muteUnknown)
+        XCTAssertEqual(impairedModel.connectionStateTitle, "Mute unknown")
+        XCTAssertEqual(impairedModel.statusBadgeText, "Mute unknown")
         XCTAssertEqual(impairedModel.statusTone, .caution)
         XCTAssertTrue(impairedModel.showsLiveAudioLevel)
         XCTAssertTrue(impairedModel.connectionStateSubtitle?.contains("delayed") ?? false)
@@ -206,7 +240,7 @@ final class MacStateRenderTests: XCTestCase {
         XCTAssertEqual(stalledAudioModel.connectionStateTitle, "Audio Stalled")
 
         // Recovering via `recovering` verified pause clears controlDelayed and maps `.paused(.recovering)`!
-        _ = receiver.step(.link(epoch: epoch, id: linkID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false))), nowMs: audioAlarm.dueMs + 1_000, newID: UUID.init)
+        _ = receiver.step(.link(epoch: epoch, id: linkID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false, muteRev: 0))), nowMs: audioAlarm.dueMs + 1_000, newID: UUID.init)
         let pausedRecModel = MacReceiverModel.from(
             receiver: receiver,
             pairedDevice: ReceiverStateCatalog.pairedDevice,
@@ -336,7 +370,94 @@ final class MacStateRenderTests: XCTestCase {
         let files = try FileManager.default.contentsOfDirectory(atPath: outputDir.path)
             .filter { $0.hasSuffix(".png") }
             .sorted()
-        XCTAssertEqual(files.count, 33)
+        XCTAssertEqual(files.count, 34)
+    }
+
+    @MainActor
+    func testAboutSkyMicViewContainsRequiredCreditsAndRenders() throws {
+        XCTAssertEqual(
+            AboutSkyMicView.blackHoleCreditSentence,
+            "The SkyMic audio driver is built from BlackHole by Existential Audio."
+        )
+        XCTAssertEqual(
+            AboutSkyMicView.blackHoleURL.absoluteString,
+            "https://github.com/ExistentialAudio/BlackHole"
+        )
+        XCTAssertEqual(
+            AboutSkyMicView.existentialAudioDonateURL.absoluteString,
+            "https://github.com/sponsors/ExistentialAudio"
+        )
+        XCTAssertEqual(
+            AboutSkyMicView.sillURL.absoluteString,
+            "https://github.com/Saffsanity/sill"
+        )
+        XCTAssertEqual(
+            AboutSkyMicView.remoteMicrophoneURL.absoluteString,
+            "https://github.com/wherexml/remote-microphone"
+        )
+        XCTAssertEqual(
+            AboutSkyMicView.webRTCURL.absoluteString,
+            "https://webrtc.org/"
+        )
+        XCTAssertTrue(AboutSkyMicView.deviceRenameSentence.contains("BlackHole's license"))
+        XCTAssertTrue(AboutSkyMicView.upstreamPatchesSentence.contains("separate patches"))
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skymic-about-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        try renderPNG(
+            SheetPreviewFrame(colorScheme: .light) {
+                AboutSkyMicView(appVersion: "0.1.0", buildNumber: "1", onClose: {})
+            },
+            appearance: .aqua,
+            to: tempURL
+        )
+    }
+
+    @MainActor
+    func testRenderPausedAndMutedMenuSnapshot() throws {
+        let outputDir: URL
+        let keepOutput: Bool
+        if let configured = ProcessInfo.processInfo.environment["SKYMIC_R04C_SHOTS_DIR"],
+           !configured.isEmpty
+        {
+            outputDir = URL(fileURLWithPath: configured, isDirectory: true)
+            keepOutput = true
+        } else {
+            outputDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("skymic-r04c-menu-\(UUID().uuidString)", isDirectory: true)
+            keepOutput = false
+        }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        defer {
+            if !keepOutput {
+                try? FileManager.default.removeItem(at: outputDir)
+            }
+        }
+
+        let pausedMutedCtrl = RemoteMuteControlState.defaultFor(
+            asleep: false,
+            connection: .paused(.interrupted(nil)),
+            output: .running,
+            outputDeviceName: "SkyMic",
+            isMuted: true
+        )
+        let pausedMutedModel = MacReceiverModel(
+            listener: ReceiverStateCatalog.defaultListener,
+            output: .running,
+            outputDeviceName: "SkyMic",
+            connection: .paused(.interrupted(nil)),
+            pairedDevice: ReceiverStateCatalog.pairedDevice,
+            telemetry: ReceiverStateCatalog.pausedInterrupted.telemetry,
+            muteControl: pausedMutedCtrl
+        )
+        XCTAssertFalse(pausedMutedModel.muteControl.canToggle)
+        try renderPNG(
+            MenuBarStatePreviewFrame(model: pausedMutedModel, colorScheme: .light),
+            appearance: .aqua,
+            to: outputDir.appendingPathComponent("mac-menu-paused-muted.png")
+        )
     }
 
     @MainActor

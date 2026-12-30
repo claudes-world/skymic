@@ -311,8 +311,15 @@ private final class PropertyRTCLinkFake: SyncSenderRTCLinkHandle, @unchecked Sen
 
     private static let offerData = Data("v=0\r\no=- 1 1 IN IP4 100.64.10.1\r\ns=-\r\n".utf8)
     private var lastSentStateSeq: UInt64 = 0
-    private var nextHealthSeq: UInt64 = 1
+    private(set) var lastSentStateControl: Control? = nil
+    private(set) var lastSentStateMuted: Bool = false
+    private(set) var lastSentStateMuteRev: UInt64 = 0
+    private(set) var sentStateCount: UInt64 = 0
+    private var nextInboundSeq: UInt64 = 1
     private var nextRx: UInt64 = 20
+    var nextMacRequestID: UInt64 = 1
+    var lastSentMacRequest: (id: UInt64, muted: Bool, observedRev: UInt64)?
+    var onSendControl: ((Control) -> Void)?
 
     init(id: UUID, boundary: LinkBoundary) {
         self.id = id
@@ -329,10 +336,21 @@ private final class PropertyRTCLinkFake: SyncSenderRTCLinkHandle, @unchecked Sen
 
     @discardableResult
     func sendControl(_ control: Control) -> Bool {
-        if case let .state(seq, _, _, _) = control {
+        if case let .state(seq, _, _, muted, muteRev) = control {
             lastSentStateSeq = max(lastSentStateSeq, seq)
+            lastSentStateControl = control
+            lastSentStateMuted = muted
+            lastSentStateMuteRev = muteRev
+            sentStateCount &+= 1
         }
+        onSendControl?(control)
         return true
+    }
+
+    func syncInboundCursors(minNextSeq: UInt64, minNextRx: UInt64, minNextReqID: UInt64) {
+        if nextInboundSeq < minNextSeq { nextInboundSeq = minNextSeq }
+        if nextRx < minNextRx { nextRx = minNextRx }
+        if nextMacRequestID < minNextReqID { nextMacRequestID = minNextReqID }
     }
 
     func recheckBoundary() {}
@@ -346,20 +364,42 @@ private final class PropertyRTCLinkFake: SyncSenderRTCLinkHandle, @unchecked Sen
     }
 
     func emitFreshHealth() {
-        let seq = nextHealthSeq
-        nextHealthSeq &+= 1
+        let seq = nextInboundSeq
+        nextInboundSeq &+= 1
         let rx = nextRx
         nextRx &+= 25
         onEvent?(.control(.health(seq: seq, ack: lastSentStateSeq, rx: rx, selected: true, output: true)))
+    }
+
+    @discardableResult
+    func allocInboundSeq() -> UInt64 {
+        let seq = nextInboundSeq
+        nextInboundSeq &+= 1
+        return seq
+    }
+
+    func emitMacMuteRequest(id requestID: UInt64, muted: Bool, observedMuteRev: UInt64) {
+        let seq = allocInboundSeq()
+        lastSentMacRequest = (id: requestID, muted: muted, observedRev: observedMuteRev)
+        onEvent?(.control(.muteRequest(seq: seq, id: requestID, muted: muted, muteRev: observedMuteRev)))
     }
 }
 
 private final class PropertyRTCLinkFactoryFake: SenderRTCLinkCreating, @unchecked Sendable {
     var latestLink: PropertyRTCLinkFake?
+    var previousLinks: [PropertyRTCLinkFake] = []
+    var onLinkCreated: ((PropertyRTCLinkFake) -> Void)?
 
     func makeSenderLink(id: UUID, boundary: LinkBoundary) throws -> any SenderRTCLinkHandle {
+        if let prev = latestLink {
+            previousLinks.append(prev)
+            if previousLinks.count > 4 {
+                previousLinks.removeFirst(previousLinks.count - 4)
+            }
+        }
         let link = PropertyRTCLinkFake(id: id, boundary: boundary)
         latestLink = link
+        onLinkCreated?(link)
         return link
     }
 }
@@ -529,6 +569,7 @@ private struct MuteSafetyOracle {
     var lastDeliberateActionWasMute: Bool = false
     var requiresTwoTap: Bool = false
     var muteOrder: UInt64 = 0
+    var lastMacRequestIDByLink: [UUID: UInt64] = [:]
     var interruptionEpoch: UInt64 = 0
     var isAudioInterruptedOrCovered: Bool = false
     var hasExternalAudioInterruption: Bool = false
@@ -643,6 +684,7 @@ private struct MuteSafetyOracle {
         lastDeliberateActionWasMute = persisted.muted
         requiresTwoTap = persisted.requiresTwoTapUnmute
         muteOrder = 0
+        lastMacRequestIDByLink.removeAll(keepingCapacity: true)
         isAudioInterruptedOrCovered = false
         hasExternalAudioInterruption = false
         awaitingUnmuteAfterMissingEnd = false
@@ -693,7 +735,7 @@ private struct MuteSafetyOracle {
             twoTapArmedAtNs = nil
         }
 
-        let midSessionPathDropped = uiSeenWanted && uiSeenAudioPathActive && st.wanted && !snapAudioPathActive
+        let midSessionPathDropped = pipEnabled && uiSeenWanted && uiSeenAudioPathActive && st.wanted && !snapAudioPathActive
         if midSessionPathDropped {
             uiSeenRequiresTwoTap = true
             twoTapArmedAtNs = nil
@@ -814,7 +856,8 @@ final class MuteSafetyPropertyTests: XCTestCase {
         enum TraceStep: CustomStringConvertible {
             case start, stop, appMute
             case appUnmute(stopped: Bool, ep: UInt64, order: UInt64)
-            case island(muted: Bool, ep: UInt64, order: UInt64?)
+            case island(muted: Bool, ep: UInt64, order: UInt64?, viaManager: Bool)
+            case islandLifecycle(bg: Bool)
             case pipOpt(Bool)
             case pipOpen(user: Bool)
             case pipPause(waitMs: UInt64)
@@ -825,6 +868,13 @@ final class MuteSafetyPropertyTests: XCTestCase {
             case intEnded, missingEndCaptureRecovery, missingEndStopStart, mediaReset
             case adv(UInt64)
             case holdSnap(Bool), deliverSnapCoalesce, deliverSnapOne, stepRunner
+            case macMute(reqID: UInt64, obsRev: UInt64)
+            case macUnmute(reqID: UInt64, obsRev: UInt64)
+            case macLate(reqID: UInt64, muted: Bool, obsRev: UInt64)
+            case macDup(reqID: UInt64, muted: Bool, obsRev: UInt64)
+            case macOldLink(muted: Bool, obsRev: UInt64)
+            case macReconnect
+            case macStagedIntMuteRetry(fromUnmuted: Bool, recoveredImmediately: Bool)
             case shutdownRestart, abruptCrashRestart, finalShutdown
 
             var description: String {
@@ -833,7 +883,8 @@ final class MuteSafetyPropertyTests: XCTestCase {
                 case .stop: return "stop"
                 case .appMute: return "appMute"
                 case let .appUnmute(s, e, o): return "appUnmute(stopped=\(s),ep=\(e),ord=\(o))"
-                case let .island(m, e, o): return "island(\(m ? "mute" : "unmute"),ep=\(e),ord=\(o.map(String.init) ?? "nil"))"
+                case let .island(m, e, o, mgr): return "island(\(m ? "mute" : "unmute"),ep=\(e),ord=\(o.map(String.init) ?? "nil"),mgr=\(mgr))"
+                case let .islandLifecycle(bg): return bg ? "islandBg" : "islandFg"
                 case let .pipOpt(v): return "pipOpt(\(v))"
                 case let .pipOpen(u): return "pipOpen(user=\(u))"
                 case let .pipPause(ms): return "pipPause(+\(ms)ms)"
@@ -852,11 +903,25 @@ final class MuteSafetyPropertyTests: XCTestCase {
                 case .deliverSnapCoalesce: return "deliverSnap(coalesce)"
                 case .deliverSnapOne: return "deliverSnap(one)"
                 case .stepRunner: return "stepRunner"
+                case let .macMute(id, rev): return "macMute(id=\(id),rev=\(rev))"
+                case let .macUnmute(id, rev): return "macUnmute(id=\(id),rev=\(rev))"
+                case let .macLate(id, m, rev): return "macLate(id=\(id),m=\(m),rev=\(rev))"
+                case let .macDup(id, m, rev): return "macDup(id=\(id),m=\(m),rev=\(rev))"
+                case let .macOldLink(m, rev): return "macOldLink(m=\(m),rev=\(rev))"
+                case .macReconnect: return "macReconnect"
+                case let .macStagedIntMuteRetry(u, r): return "macStagedIntMuteRetry(fromUnmuted=\(u),rec=\(r))"
                 case .shutdownRestart: return "shutdown+restart"
                 case .abruptCrashRestart: return "abruptCrash+restart"
                 case .finalShutdown: return "finalShutdown"
                 }
             }
+        }
+
+        struct DrawnIslandButton {
+            let sessionID: UUID
+            let epoch: UInt64
+            let muteOrder: UInt64
+            let isMuted: Bool
         }
 
         var totalEventsExecuted = 0
@@ -871,6 +936,23 @@ final class MuteSafetyPropertyTests: XCTestCase {
         var totalMissingEndRecoveries = 0
         var totalUnmutesAfterMissingEndNotification = 0
         var totalDelayedSnapshotPlayRaces = 0
+        var totalIslandMutes = 0
+        var totalValidIslandMuteObligations = 0
+        var totalConfirmedValidIslandMutes = 0
+        var totalIslandUnmuteAttempts = 0
+        var totalIslandStaleSessionAttempts = 0
+        // Mac remote surface counters (Step 3)
+        var totalMacMutes = 0
+        var totalMacRedundantMutes = 0
+        var totalMacValidUnmutes = 0
+        var totalMacLateStaleOrderUnmutes = 0
+        var totalMacDuplicateRequests = 0
+        var totalMacOldLinkRequests = 0
+        var totalMacAfterReconnectRequests = 0
+        var totalMacUnmuteBlockedByInterruption = 0
+        var totalWireStateConfirmations = 0
+        var totalMacStagedInterruptionMuteRetries = 0
+        var totalMacStagedInterruptionMuteRetriesFromUnmuted = 0
 
         for seq in 0..<sequenceCount {
             let backingMuteStore = InMemoryMuteStateStore()
@@ -894,8 +976,30 @@ final class MuteSafetyPropertyTests: XCTestCase {
             var alarmScheduler = PropertyAlarmScheduler()
             var floatingDriver: HeadlessFloatingControlDriver?
             var staleIslandCandidate: (epoch: UInt64, muteOrder: UInt64)?
+            var drawnIslandButtons: [DrawnIslandButton] = []
+            var pendingValidIslandMuteExecutions = 0
+            var delayedMacRequests: [(link: PropertyRTCLinkFake, epoch: UInt64, reqID: UInt64, muted: Bool, obsRev: UInt64)] = []
+            var didReconnectInProcess = false
             var composer: iPadAppComposer!
             var failed = false
+
+            func recordDrawnIslandButtonIfActive() {
+                guard let sessionID = composer.liveActivityManager.currentSessionID,
+                      let epoch = composer.liveActivityManager.currentEpoch
+                else {
+                    return
+                }
+                let btn = DrawnIslandButton(
+                    sessionID: sessionID,
+                    epoch: epoch,
+                    muteOrder: composer.lastAppliedRunnerMuteOrderForTesting,
+                    isMuted: composer.model.muted
+                )
+                drawnIslandButtons.append(btn)
+                if drawnIslandButtons.count > 8 {
+                    drawnIslandButtons.removeFirst(drawnIslandButtons.count - 8)
+                }
+            }
 
             func isAudioPathActiveNow(_ runner: SenderEffectRunner) -> Bool {
                 let st = runner.machine.state
@@ -963,6 +1067,7 @@ final class MuteSafetyPropertyTests: XCTestCase {
                     staleIslandCandidate = (snap.machine.state.epoch, snap.muteOrder)
                 }
                 composer?.applyRunnerSnapshot(snap)
+                recordDrawnIslandButtonIfActive()
                 oracle.recordDeliveredSnapshot(snap, nowMs: clock.nowMs())
             }
 
@@ -979,10 +1084,42 @@ final class MuteSafetyPropertyTests: XCTestCase {
                 gateState.delayedSnapshots.removeAll(keepingCapacity: true)
                 gateState.pendingDeliberateMuteAcks = 0
                 staleIslandCandidate = nil
+                drawnIslandButtons.removeAll(keepingCapacity: true)
+                pendingValidIslandMuteExecutions = 0
+                delayedMacRequests.removeAll(keepingCapacity: true)
+                didReconnectInProcess = false
 
                 let clockRef = clock
                 let execRef = executor
                 let proxyRef = storeProxy
+                rtcFactory.onLinkCreated = { createdLink in
+                    createdLink.onSendControl = { ctrl in
+                        guard proxyRef.isAlive, let c = composer else { return }
+                        guard case let .state(_, _, _, sentMuted, sentMuteRev) = ctrl else { return }
+                        totalWireStateConfirmations += 1
+                        let st = c.runner.machine.state
+                        if sentMuteRev != st.muteRevision {
+                            XCTFail("SINGLE-COUNTER VIOLATION seq=\(seq): wire muteRev=\(sentMuteRev) != machine.muteRevision=\(st.muteRevision)! trace=\(trace)")
+                            failed = true
+                            return
+                        }
+                        if sentMuted != st.muted {
+                            XCTFail("WIRE STATE MISMATCH seq=\(seq): wire muted=\(sentMuted) != machine.muted=\(st.muted)! trace=\(trace)")
+                            failed = true
+                            return
+                        }
+                        if st.captureStarted && capture.muted != sentMuted {
+                            XCTFail("CAPTURE-BEFORE-CONFIRM VIOLATION seq=\(seq): wire state sent muted=\(sentMuted) before capture.muted=\(capture.muted)! trace=\(trace)")
+                            failed = true
+                            return
+                        }
+                        if backingMuteStore.load().muted != sentMuted {
+                            XCTFail("PERSIST-BEFORE-CONFIRM VIOLATION seq=\(seq): wire state sent muted=\(sentMuted) before store persisted muted=\(backingMuteStore.load().muted)! trace=\(trace)")
+                            failed = true
+                            return
+                        }
+                    }
+                }
                 let created = iPadAppComposer(
                     localID: Self.localID,
                     localName: "iPad Pro",
@@ -1057,7 +1194,275 @@ final class MuteSafetyPropertyTests: XCTestCase {
                 }
             }
 
-            func bringActiveLinkReadyIfStarted() {
+            func extractSentControls(_ effects: [Effect], for linkID: UUID) -> [Control] {
+                effects.compactMap { eff in
+                    if case let .link(_, id, .send(ctrl)) = eff, id == linkID {
+                        return ctrl
+                    }
+                    return nil
+                }
+            }
+
+            func controlSeq(_ ctrl: Control) -> UInt64 {
+                switch ctrl {
+                case let .state(s, _, _, _, _),
+                     let .health(s, _, _, _, _),
+                     let .muteRequest(s, _, _, _),
+                     let .bye(s, _),
+                     let .ping(s, _),
+                     let .pong(s, _):
+                    return s
+                }
+            }
+
+            /// (macisland3-review): Exercises the REAL `ReceiverMachine` paired with the
+            /// REAL `iPadAppComposer` + `SenderEffectRunner` + `SenderMachine` across the exact
+            /// interruption-between-selection-and-promotion race:
+            /// 1. Mac selects staged link `L` and sends `health(selected: true)` (in flight).
+            /// 2. iPad capture enters interruption before that health arrives -> advances `proofFloor`.
+            /// 3. Mac clicks Mute -> initial `muteRequest` arrives while `L` is still staged -> discarded!
+            /// 4. Mac receives iPad's interrupted snapshot and emits fresh selected `health` -> MUST retry
+            ///    the outstanding Mute with the same request ID, fresh seq, and original deadline!
+            /// 5. iPad promotes `L`, accepts the retried Mute, persists muted=true, and confirms.
+            /// Also verifies that Unmute is NEVER retried after fresh selected health.
+            func exerciseStagedLinkInterruptionMuteRetry(on link: PropertyRTCLinkFake) {
+                let st0 = composer.runner.machine.state
+                guard st0.wanted,
+                      st0.captureStarted,
+                      st0.capture == .running,
+                      !oracle.isAudioInterruptedOrCovered,
+                      st0.active == nil,
+                      let staged0 = st0.staged,
+                      staged0.id == link.id,
+                      staged0.committed,
+                      !staged0.channel,
+                      !staged0.monitoring
+                else {
+                    if st0.staged?.channel != true {
+                        link.onEvent?(.transport(iceConnected: true, dtlsConnected: true, selected: Self.boundary))
+                        link.onEvent?(.channelOpen)
+                        executor.drainAll()
+                    }
+                    link.emitFreshHealth()
+                    executor.drainAll()
+                    return
+                }
+
+                let wasUnmutedBefore = !st0.muted
+                let orderBefore = oracle.muteOrder
+                let recoverImmediately = rng.nextBool(percentTrue: 50)
+                trace.append(.macStagedIntMuteRetry(fromUnmuted: wasUnmutedBefore, recoveredImmediately: recoverImmediately))
+
+                // Boot real ReceiverMachine and bring staged receiver link to verified + channelOpen.
+                var rxMachine = ReceiverMachine()
+                var rxT = clock.nowMs()
+                let rxOfferSDP = Data("v=0\r\no=- 1 1 IN IP4 100.64.10.1\r\ns=-\r\n".utf8)
+                let rxAnswerSDP = Data("v=0\r\no=- 2 1 IN IP4 100.64.10.1\r\ns=-\r\n".utf8)
+                _ = rxMachine.step(.credential(active: sharedPeer.revision), nowMs: rxT, newID: UUID.init)
+                _ = rxMachine.step(.boot(Timing.defaultPort), nowMs: rxT, newID: UUID.init)
+                _ = rxMachine.step(
+                    .listener(
+                        token: rxMachine.state.listenerToken,
+                        .listening(address: Self.boundary.localAddress, index: Self.boundary.localInterfaceIndex, port: Timing.defaultPort),
+                        invalidLinks: []
+                    ),
+                    nowMs: rxT,
+                    newID: UUID.init
+                )
+                let rxLinkID = UUID()
+                let rxTicket = UUID()
+                let rxEpoch = rxMachine.state.epoch
+                _ = rxMachine.step(
+                    .offer(
+                        id: rxLinkID,
+                        ticket: rxTicket,
+                        peer: Self.localID,
+                        revision: sharedPeer.revision,
+                        session: staged0.session,
+                        boundary: Self.boundary,
+                        sdp: rxOfferSDP
+                    ),
+                    nowMs: rxT,
+                    newID: UUID.init
+                )
+                _ = rxMachine.step(.link(epoch: rxEpoch, id: rxLinkID, .created(.success(()))), nowMs: rxT, newID: UUID.init)
+                _ = rxMachine.step(.link(epoch: rxEpoch, id: rxLinkID, .answerReady(ticket: rxTicket, revision: sharedPeer.revision, .success(rxAnswerSDP))), nowMs: rxT, newID: UUID.init)
+                _ = rxMachine.step(.output(token: rxMachine.state.outputToken, .running), nowMs: rxT, newID: UUID.init)
+                _ = rxMachine.step(.replied(id: rxLinkID, ticket: rxTicket, .success(())), nowMs: rxT, newID: UUID.init)
+                _ = rxMachine.step(.link(epoch: rxEpoch, id: rxLinkID, .transport(iceConnected: true, dtlsConnected: true, selected: Self.boundary)), nowMs: rxT, newID: UUID.init)
+                let rxOpenEff = rxMachine.step(.link(epoch: rxEpoch, id: rxLinkID, .channelOpen), nowMs: rxT, newID: UUID.init)
+                guard let initHealth = extractSentControls(rxOpenEff, for: rxLinkID).first else {
+                    XCTFail("MUST-FIX-2 setup seq=\(seq): ReceiverMachine did not emit initial health")
+                    failed = true
+                    return
+                }
+
+                // Bring iPad staged link to verified + channelOpen -> emits real initial state(seq: 1).
+                link.onEvent?(.transport(iceConnected: true, dtlsConnected: true, selected: Self.boundary))
+                link.onEvent?(.channelOpen)
+                executor.drainAll()
+                guard let initState = link.lastSentStateControl else {
+                    XCTFail("MUST-FIX-2 setup seq=\(seq): Sender did not emit initial state")
+                    failed = true
+                    return
+                }
+
+                // Mac receives initial state + RTP packets -> selects link and sends firstSelectedHealth (held in flight!).
+                rxT &+= 10
+                _ = rxMachine.step(.link(epoch: rxEpoch, id: rxLinkID, .control(initState)), nowMs: rxT, newID: UUID.init)
+                let rxSelEff = rxMachine.step(.link(epoch: rxEpoch, id: rxLinkID, .packets(5)), nowMs: rxT, newID: UUID.init)
+                guard let firstSelectedHealth = extractSentControls(rxSelEff, for: rxLinkID).last,
+                      rxMachine.state.active?.id == rxLinkID,
+                      rxMachine.canRequestMute
+                else {
+                    XCTFail("MUST-FIX-2 setup seq=\(seq): ReceiverMachine did not select staged link")
+                    failed = true
+                    return
+                }
+
+                // Before firstSelectedHealth arrives, iPad enters interruption -> advances proofFloor!
+                oracle.uiSeenAudioInterrupted = true
+                oracle.uiSeenRequiresTwoTap = true
+                oracle.twoTapArmedAtNs = nil
+                composer.handleAudioInterruptionBegan()
+                let onsetGen = capture.emitInterruptionOnset()
+                capture.emitState(.interrupted("Phone call"))
+                executor.drainAll()
+                oracle.recordInterruptionOrCoverBegan(external: true)
+                guard let interruptedState = link.lastSentStateControl else {
+                    XCTFail("MUST-FIX-2 setup seq=\(seq): Sender did not emit interrupted state")
+                    failed = true
+                    return
+                }
+
+                // Mac clicks Mute -> initial muteRequest(id: 1, muted: true) + original .muteConfirm deadline!
+                rxT &+= 5
+                let muteReqEff = rxMachine.step(.requestMute(true), nowMs: rxT, newID: UUID.init)
+                guard let initialMuteReq = extractSentControls(muteReqEff, for: rxLinkID).first,
+                      let origDeadline = rxMachine.state.alarms.first(where: { $0.kind == .muteConfirm && $0.link == rxLinkID })?.dueMs
+                else {
+                    XCTFail("MUST-FIX-2 setup seq=\(seq): ReceiverMachine did not emit initial muteRequest")
+                    failed = true
+                    return
+                }
+
+                // Deliver initHealth, obsolete firstSelectedHealth (ack < proofFloor), and initialMuteReq in order!
+                link.onEvent?(.control(initHealth))
+                link.onEvent?(.control(firstSelectedHealth))
+                link.onEvent?(.control(initialMuteReq))
+                executor.drainAll()
+                if composer.runner.machine.state.active != nil {
+                    XCTFail("MUST-FIX-2 race invariant seq=\(seq): obsolete health promoted link despite proofFloor advance! trace=\(trace)")
+                    failed = true
+                    return
+                }
+                if composer.runner.machine.state.muteRevision != orderBefore {
+                    XCTFail("MUST-FIX-2 race invariant seq=\(seq): staged link accepted muteRequest before promotion! trace=\(trace)")
+                    failed = true
+                    return
+                }
+
+                // Mac receives iPad's interrupted snapshot, then periodic .health fires before original deadline!
+                rxT &+= 10
+                _ = rxMachine.step(.link(epoch: rxEpoch, id: rxLinkID, .control(interruptedState)), nowMs: rxT, newID: UUID.init)
+                guard let healthAlarm = rxMachine.state.alarms.first(where: { $0.kind == .health && $0.link == rxLinkID }) else {
+                    XCTFail("MUST-FIX-2 setup seq=\(seq): ReceiverMachine missing periodic .health alarm")
+                    failed = true
+                    return
+                }
+                let advanceDelta = healthAlarm.dueMs > clock.nowMs() ? (healthAlarm.dueMs - clock.nowMs()) : 0
+                if advanceDelta > 0 {
+                    clock.advanceMs(advanceDelta)
+                }
+                rxT = max(rxT, healthAlarm.dueMs)
+                let retryEff = rxMachine.step(.fired(epoch: rxEpoch, healthAlarm), nowMs: rxT, newID: UUID.init)
+
+                // Original .muteConfirm deadline MUST NOT move!
+                if rxMachine.state.alarms.first(where: { $0.kind == .muteConfirm && $0.link == rxLinkID })?.dueMs != origDeadline {
+                    XCTFail("MUST-FIX-2 DEADLINE VIOLATION seq=\(seq): Mute retry moved original .muteConfirm deadline! trace=\(trace)")
+                    failed = true
+                    return
+                }
+
+                // Deliver every control emitted by ReceiverMachine in exact order (fresh selected health + retried Mute).
+                let retryControls = extractSentControls(retryEff, for: rxLinkID)
+                var maxSeq = max(controlSeq(initHealth), max(controlSeq(firstSelectedHealth), controlSeq(initialMuteReq)))
+                for ctrl in retryControls {
+                    maxSeq = max(maxSeq, controlSeq(ctrl))
+                    link.onEvent?(.control(ctrl))
+                }
+                executor.drainAll()
+
+                // Verify fresh selected health promoted link AND retried Mute muted iPad & persisted!
+                let stAfterRetry = composer.runner.machine.state
+                if stAfterRetry.active?.id != link.id
+                    || !stAfterRetry.muted
+                    || !capture.muted
+                    || !backingMuteStore.load().muted
+                    || stAfterRetry.muteRevision != orderBefore &+ 1
+                {
+                    XCTFail(
+                        "MUST-FIX-2 MUTE LOST seq=\(seq): outstanding Mac Mute was NOT applied after fresh selected health! active=\(String(describing: stAfterRetry.active?.id)) muted=\(stAfterRetry.muted) capMuted=\(capture.muted) rev=\(stAfterRetry.muteRevision) expected=\(orderBefore &+ 1) trace=\(trace)"
+                    )
+                    failed = true
+                    return
+                }
+
+                oracle.recordProcessedDeliberateMute()
+                oracle.lastMacRequestIDByLink[link.id] = 1
+                link.lastSentMacRequest = (id: 1, muted: true, observedRev: orderBefore)
+                link.syncInboundCursors(minNextSeq: maxSeq &+ 1, minNextRx: 30, minNextReqID: 2)
+
+                // Confirm Mute on ReceiverMachine and spot-check that Unmute is NEVER retried on fresh health!
+                if let confirmState = link.lastSentStateControl {
+                    rxT &+= 10
+                    _ = rxMachine.step(.link(epoch: rxEpoch, id: rxLinkID, .control(confirmState)), nowMs: rxT, newID: UUID.init)
+                    if rxMachine.pendingMuteRequest != nil || rxMachine.state.active?.muted != true {
+                        XCTFail("MUST-FIX-2 CONFIRM VIOLATION seq=\(seq): ReceiverMachine did not confirm retried Mute! trace=\(trace)")
+                        failed = true
+                        return
+                    }
+                    if rng.nextBool(percentTrue: 25) {
+                        rxT &+= 10
+                        _ = rxMachine.step(.requestMute(false), nowMs: rxT, newID: UUID.init)
+                        if let haUnmute = rxMachine.state.alarms.first(where: { $0.kind == .health && $0.link == rxLinkID }) {
+                            let unmuteHealthCtrls = extractSentControls(
+                                rxMachine.step(.fired(epoch: rxEpoch, haUnmute), nowMs: haUnmute.dueMs, newID: UUID.init),
+                                for: rxLinkID
+                            )
+                            if unmuteHealthCtrls.contains(where: { if case .muteRequest = $0 { return true }; return false }) {
+                                XCTFail("MUST-FIX-2 UNMUTE RETRY VIOLATION seq=\(seq): ReceiverMachine retried Unmute on health! trace=\(trace)")
+                                failed = true
+                                return
+                            }
+                        }
+                    }
+                }
+
+                totalMacStagedInterruptionMuteRetries += 1
+                if wasUnmutedBefore {
+                    totalMacStagedInterruptionMuteRetriesFromUnmuted += 1
+                }
+
+                if recoverImmediately {
+                    capture.emitCaptureRecovered(gen: onsetGen)
+                    capture.emitState(.running)
+                    executor.drainAll()
+                    let stRec = composer.runner.machine.state
+                    if !stRec.muted || !capture.muted {
+                        XCTFail("MUST-FIX-2 RESUME UNMUTED seq=\(seq): capture resumed UNMUTED after interrupted-establishment Mute! trace=\(trace)")
+                        failed = true
+                        return
+                    }
+                    oracle.recordInterruptionOrCoverEnded(wasMissingEndRecovery: true)
+                    if stRec.active?.id == link.id {
+                        link.emitFreshHealth()
+                        executor.drainAll()
+                    }
+                }
+            }
+
+            func bringActiveLinkReadyIfStarted(stagedInterruptionRacePercent: Int = 0) {
                 executor.drainAll()
                 if let link = rtcFactory.latestLink,
                    composer.runner.machine.state.wanted,
@@ -1066,8 +1471,23 @@ final class MuteSafetyPropertyTests: XCTestCase {
                    staged.id == link.id,
                    staged.committed
                 {
-                    link.bringToActiveAudioPath()
-                    executor.drainAll()
+                    if stagedInterruptionRacePercent > 0
+                        && composer.runner.machine.state.active == nil
+                        && !staged.channel
+                        && !staged.monitoring
+                        && !oracle.isAudioInterruptedOrCovered
+                        && rng.nextBool(percentTrue: stagedInterruptionRacePercent)
+                    {
+                        exerciseStagedLinkInterruptionMuteRetry(on: link)
+                    } else {
+                        if !staged.channel {
+                            link.onEvent?(.transport(iceConnected: true, dtlsConnected: true, selected: Self.boundary))
+                            link.onEvent?(.channelOpen)
+                            executor.drainAll()
+                        }
+                        link.emitFreshHealth()
+                        executor.drainAll()
+                    }
                 }
             }
 
@@ -1098,31 +1518,153 @@ final class MuteSafetyPropertyTests: XCTestCase {
                 return true
             }
 
+            func deliverMacRequest(
+                on link: PropertyRTCLinkFake,
+                reqID: UInt64,
+                muted wantedMuted: Bool,
+                observedMuteRev: UInt64,
+                forceDirectSend: Bool = false
+            ) {
+                let prevPending = executor.pendingCount
+                if forceDirectSend {
+                    let seqNum = link.allocInboundSeq()
+                    let targetEpoch = composer.runner.machine.state.epoch
+                    composer.runner.send(.link(epoch: targetEpoch, id: link.id, .control(.muteRequest(seq: seqNum, id: reqID, muted: wantedMuted, muteRev: observedMuteRev))))
+                } else {
+                    link.emitMacMuteRequest(id: reqID, muted: wantedMuted, observedMuteRev: observedMuteRev)
+                }
+                guard executor.pendingCount > prevPending else { return }
+
+                var willAcceptMute = false
+                var willAcceptUnmute = false
+                var willRefuseUnmute = false
+                var orderBefore: UInt64 = 0
+                var sentStatesBefore: UInt64 = 0
+                var wasAlreadyMuted = false
+                var blockedByInterruption = false
+
+                executor.attachHooksToLastEnqueued(
+                    pre: {
+                        let st = composer.runner.machine.state
+                        orderBefore = st.muteRevision
+                        sentStatesBefore = link.sentStateCount
+                        wasAlreadyMuted = st.muted
+                        let isCurrentActive = (
+                            st.wanted
+                                && st.captureStarted
+                                && st.active?.id == link.id
+                                && st.active?.revision == st.revision
+                                && st.active?.channel == true
+                                && st.active?.committed == true
+                        )
+                        let lastID = oracle.lastMacRequestIDByLink[link.id, default: 0]
+                        let isFreshID = (reqID > lastID)
+                        guard isCurrentActive && isFreshID else {
+                            return
+                        }
+                        oracle.lastMacRequestIDByLink[link.id] = reqID
+                        if wantedMuted {
+                            willAcceptMute = true
+                        } else {
+                            let pathActive = isAudioPathActiveNow(composer.runner)
+                            if st.muted && observedMuteRev == oracle.muteOrder && oracle.isAudioInterruptedOrCovered {
+                                blockedByInterruption = true
+                            }
+                            willAcceptUnmute = (
+                                st.capture == .running
+                                    && !oracle.isAudioInterruptedOrCovered
+                                    && capture.muted
+                                    && st.muted
+                                    && observedMuteRev == oracle.muteOrder
+                                    && pathActive
+                            )
+                            willRefuseUnmute = !willAcceptUnmute && (st.active?.monitoring == true)
+                        }
+                    },
+                    post: {
+                        let st = composer.runner.machine.state
+                        if willAcceptMute {
+                            totalMacMutes += 1
+                            if wasAlreadyMuted { totalMacRedundantMutes += 1 }
+                            if !st.muted || (st.captureStarted && !capture.muted) {
+                                XCTFail("MAC MUTE VIOLATION seq=\(seq): accepted Mac mute did not mute machine/capture! trace=\(trace)")
+                                failed = true
+                                return
+                            }
+                            if st.muteRevision != orderBefore &+ 1 {
+                                XCTFail("MAC MUTE COUNTER VIOLATION seq=\(seq): muteRevision=\(st.muteRevision) != expected \(orderBefore &+ 1)! trace=\(trace)")
+                                failed = true
+                                return
+                            }
+                            oracle.recordProcessedDeliberateMute()
+                        } else if willAcceptUnmute {
+                            totalMacValidUnmutes += 1
+                            if st.muted || capture.muted {
+                                XCTFail("MAC UNMUTE LIVENESS VIOLATION seq=\(seq): valid Mac unmute was rejected! trace=\(trace)")
+                                failed = true
+                                return
+                            }
+                            if st.muteRevision != orderBefore &+ 1 {
+                                XCTFail("MAC UNMUTE COUNTER VIOLATION seq=\(seq): muteRevision=\(st.muteRevision) != expected \(orderBefore &+ 1)! trace=\(trace)")
+                                failed = true
+                                return
+                            }
+                            if oracle.recordProcessedValidDeliberateUnmute() {
+                                totalUnmutesAfterMissingEndNotification += 1
+                            }
+                        } else {
+                            if blockedByInterruption {
+                                totalMacUnmuteBlockedByInterruption += 1
+                            }
+                            if st.muteRevision != orderBefore {
+                                XCTFail("MAC REJECTION COUNTER VIOLATION seq=\(seq): rejected/dup/old Mac request advanced muteRevision \(orderBefore) -> \(st.muteRevision)! trace=\(trace)")
+                                failed = true
+                                return
+                            }
+                            if !wantedMuted && wasAlreadyMuted && (!st.muted || (st.captureStarted && !capture.muted)) {
+                                XCTFail("MAC UNMUTE SAFETY VIOLATION seq=\(seq): invalid/stale/dup/old Mac unmute opened microphone! trace=\(trace)")
+                                failed = true
+                                return
+                            }
+                            if willRefuseUnmute && link.sentStateCount <= sentStatesBefore {
+                                XCTFail("MAC REFUSAL REPLY VIOLATION seq=\(seq): refused Mac unmute did not return current state! trace=\(trace)")
+                                failed = true
+                                return
+                            }
+                        }
+                    }
+                )
+            }
+
             makeProcessInstance()
             if !checkInvariant(context: "init") { return }
 
-            let stepsInSequence = 16 + rng.nextInt(upperBound: 14)
+            let stepsInSequence = 20 + rng.nextInt(upperBound: 14)
 
             for step in 0..<stepsInSequence {
                 totalEventsExecuted += 1
-                let roll = rng.nextInt(upperBound: 100)
+                let roll = rng.nextInt(upperBound: 120)
 
                 if roll < 9 {
                     // Start session & bring verified link active.
                     trace.append(.start)
+                    let epochBeforeStart = composer.runner.machine.state.epoch
                     let prevPending = executor.pendingCount
                     composer.start()
                     if executor.pendingCount > prevPending {
                         executor.attachHooksToLastEnqueued(post: {
-                            if composer.runner.machine.state.wanted && composer.runner.machine.state.capture == .running {
+                            let st = composer.runner.machine.state
+                            if st.epoch != epochBeforeStart && st.wanted && st.capture == .running {
                                 oracle.recordNewStartRunning()
                             }
                         })
                     }
-                    bringActiveLinkReadyIfStarted()
-                    if composer.runner.machine.state.wanted && composer.runner.machine.state.capture == .running {
+                    executor.drainAll()
+                    let stAfterStart = composer.runner.machine.state
+                    if stAfterStart.epoch != epochBeforeStart && stAfterStart.wanted && stAfterStart.capture == .running {
                         oracle.recordNewStartRunning()
                     }
+                    bringActiveLinkReadyIfStarted(stagedInterruptionRacePercent: 8)
                 } else if roll < 15 {
                     // Stop session (may leave snapshots held so stale Play/Unmute races against Stop).
                     trace.append(.stop)
@@ -1193,133 +1735,323 @@ final class MuteSafetyPropertyTests: XCTestCase {
                         executor.stepOne()
                     }
                 } else if roll < 40 {
-                    // Session surface (Dynamic Island) Mute or Unmute with epoch + expectedMuteOrder!
-                    let seenEpoch = composer.lastAppliedRunnerEpochForTesting
-                    let targetMuted = rng.nextBool(percentTrue: 35)
-                    let targetEpoch: UInt64
-                    let targetMuteOrder: UInt64?
-                    if targetMuted {
-                        let useStaleEpoch = rng.nextBool(percentTrue: 30)
-                        targetEpoch = useStaleEpoch ? (seenEpoch > 0 ? seenEpoch - 1 : seenEpoch + 1) : seenEpoch
-                        targetMuteOrder = nil
-                    } else {
-                        let mode = rng.nextInt(upperBound: 100)
-                        if mode < 30 {
-                            // Stale epoch
-                            targetEpoch = seenEpoch > 0 ? seenEpoch - 1 : seenEpoch + 1
-                            targetMuteOrder = oracle.uiSeenMuteOrder
-                        } else if mode < 75 {
-                            // SAME current epoch with STALE expectedMuteOrder
-                            targetEpoch = composer.runner.machine.state.epoch
-                            let olderOrder: UInt64
-                            if let stale = staleIslandCandidate,
-                               stale.epoch == targetEpoch,
-                               stale.muteOrder < oracle.muteOrder
+                    // Dynamic Island / Lock Screen Live Activity surface:
+                    // Exercises BOTH the real `LiveActivityManager.handleSetMutedIntent(...)`
+                    // (with drawn current/stale sessionID & muteOrder and valid-mute
+                    // obligations recorded before invoking the manager) AND direct delayed
+                    // `runner.setMuteIfCurrentSession` delivery (same-epoch stale muteOrder!).
+                    let targetMuted = rng.nextBool(percentTrue: 42)
+                    let routeViaManager = !drawnIslandButtons.isEmpty && rng.nextBool(percentTrue: 55)
+
+                    if routeViaManager {
+                        let picked: DrawnIslandButton
+                        if rng.nextBool(percentTrue: 55) {
+                            picked = drawnIslandButtons[rng.nextInt(upperBound: drawnIslandButtons.count)]
+                        } else {
+                            picked = drawnIslandButtons.last!
+                        }
+                        let currentSessionID = composer.liveActivityManager.currentSessionID
+                        let currentEpoch = composer.liveActivityManager.currentEpoch
+                        if picked.sessionID != currentSessionID {
+                            totalIslandStaleSessionAttempts += 1
+                        }
+                        // Mute never carries a muteOrder (`nil`); Unmute carries the drawn button's muteOrder.
+                        let orderForIntent: UInt64? = targetMuted ? nil : picked.muteOrder
+                        if !targetMuted {
+                            totalIslandUnmuteAttempts += 1
+                            if picked.epoch == composer.runner.machine.state.epoch
+                                && picked.muteOrder != oracle.muteOrder
+                                && composer.runner.machine.state.wanted
+                                && composer.runner.machine.state.muted
                             {
-                                olderOrder = stale.muteOrder
-                            } else if oracle.muteOrder > 0 {
-                                olderOrder = oracle.muteOrder - 1
-                            } else {
-                                olderOrder = 999
-                            }
-                            targetMuteOrder = olderOrder
-                            if composer.runner.machine.state.wanted && composer.runner.machine.state.muted {
                                 totalStaleMuteOrderIslandUnmutes += 1
                             }
                         } else {
-                            // Current epoch + current UI muteOrder
-                            targetEpoch = seenEpoch
-                            targetMuteOrder = oracle.uiSeenMuteOrder
+                            totalIslandMutes += 1
                         }
-                    }
 
-                    trace.append(.island(muted: targetMuted, ep: targetEpoch, order: targetMuteOrder))
-                    var validAtExec = false
-                    final class AcceptedBox: @unchecked Sendable { var value: Bool? }
-                    let acceptedBox = AcceptedBox()
-                    let prevPending = executor.pendingCount
-                    composer.runner.setMuteIfCurrentSession(
-                        expectedEpoch: targetEpoch,
-                        muted: targetMuted,
-                        expectedMuteOrder: targetMuteOrder
-                    ) { accepted in
-                        acceptedBox.value = accepted
-                    }
-                    guard executor.pendingCount > prevPending else {
-                        XCTFail("DROPPED ISLAND REQUEST seq=\(seq): setMuteIfCurrentSession did not enqueue! trace=\(trace)")
-                        return
-                    }
-                    executor.attachHooksToLastEnqueued(
-                        pre: {
-                            let st = composer.runner.machine.state
-                            let sameRunningSession = (st.wanted && st.captureStarted && st.epoch == targetEpoch)
-                            if targetMuted {
-                                switch st.capture {
-                                case .permissionDenied, .needsUserStart, .hardwareFailure:
-                                    validAtExec = false
-                                default:
-                                    validAtExec = sameRunningSession
-                                }
-                            } else {
-                                let orderMatches = targetMuteOrder.map { $0 == oracle.muteOrder } ?? true
-                                validAtExec = sameRunningSession
-                                    && st.capture == .running
-                                    && !oracle.isAudioInterruptedOrCovered
-                                    && capture.muted
-                                    && st.muted
-                                    && orderMatches
+                        // Record valid current-session Island Mute obligation BEFORE
+                        // invoking `LiveActivityManager.handleSetMutedIntent`.
+                        let managerCaptureAllowsMute: Bool = {
+                            switch composer.model.capture {
+                            case .permissionDenied, .needsUserStart, .hardwareFailure:
+                                return false
+                            default:
+                                return true
                             }
-                        },
-                        post: {
-                            let accepted = acceptedBox.value ?? false
-                            if !validAtExec && accepted && !targetMuted {
-                                XCTFail("ISLAND UNMUTE VIOLATION seq=\(seq): invalid/stale Island unmute was accepted! trace=\(trace)")
+                        }()
+                        let isValidManagerMuteObligation = targetMuted
+                            && currentSessionID != nil
+                            && picked.sessionID == currentSessionID
+                            && currentEpoch == composer.lastAppliedRunnerEpochForTesting
+                            && composer.lastAppliedRunnerWantedForTesting
+                            && managerCaptureAllowsMute
+                        if isValidManagerMuteObligation {
+                            totalValidIslandMuteObligations += 1
+                        }
+
+                        trace.append(.island(muted: targetMuted, ep: picked.epoch, order: orderForIntent, viaManager: true))
+                        let prevPending = executor.pendingCount
+                        let accepted = composer.liveActivityManager.handleSetMutedIntent(
+                            sessionID: picked.sessionID,
+                            desiredMuted: targetMuted,
+                            expectedMuteOrder: orderForIntent
+                        )
+                        if targetMuted && accepted {
+                            oracle.twoTapArmedAtNs = nil
+                        }
+
+                        if isValidManagerMuteObligation {
+                            if !accepted {
+                                XCTFail(
+                                    "ISLAND MUTE REJECTED seq=\(seq) step=\(step): valid current-session Island Mute was rejected by LiveActivityManager! trace=\(trace)"
+                                )
                                 failed = true
-                                return
+                                break
                             }
-                            if validAtExec {
-                                if !accepted {
-                                    XCTFail("ISLAND LIVENESS VIOLATION seq=\(seq): valid Island \(targetMuted ? "mute" : "unmute") rejected! trace=\(trace)")
-                                    failed = true
-                                    return
-                                }
-                                if targetMuted {
-                                    oracle.recordProcessedDeliberateMute()
-                                } else {
-                                    if composer.runner.machine.state.muted {
-                                        XCTFail("ISLAND UNMUTE LIVENESS VIOLATION seq=\(seq): valid Island unmute rejected! trace=\(trace)")
+                            if executor.pendingCount <= prevPending {
+                                XCTFail(
+                                    "ISLAND MUTE NOT ENQUEUED seq=\(seq) step=\(step): valid current-session Island Mute was accepted by manager but enqueued no runnerQueue work! trace=\(trace)"
+                                )
+                                failed = true
+                                break
+                            }
+                            pendingValidIslandMuteExecutions += 1
+                        } else if picked.sessionID != currentSessionID {
+                            if accepted || executor.pendingCount != prevPending {
+                                XCTFail(
+                                    "STALE ISLAND INTENT ACCEPTED seq=\(seq) step=\(step): stale-session Island intent was accepted! trace=\(trace)"
+                                )
+                                failed = true
+                                break
+                            }
+                        }
+
+                        if executor.pendingCount > prevPending {
+                            var validAtExec = false
+                            var wasMutedBeforeExec = false
+                            let expectedOrder = orderForIntent
+                            let expectedEpoch = picked.epoch
+                            let mustConfirmOnValidExec = isValidManagerMuteObligation
+                            executor.attachHooksToLastEnqueued(
+                                pre: {
+                                    let st = composer.runner.machine.state
+                                    wasMutedBeforeExec = st.muted
+                                    let sameRunningSession = (st.wanted && st.captureStarted && st.epoch == expectedEpoch)
+                                    if targetMuted {
+                                        switch st.capture {
+                                        case .permissionDenied, .needsUserStart, .hardwareFailure:
+                                            validAtExec = false
+                                        default:
+                                            validAtExec = sameRunningSession
+                                        }
+                                    } else {
+                                        let orderMatches = expectedOrder.map { $0 == oracle.muteOrder } ?? true
+                                        validAtExec = sameRunningSession
+                                            && st.capture == .running
+                                            && !oracle.isAudioInterruptedOrCovered
+                                            && capture.muted
+                                            && st.muted
+                                            && orderMatches
+                                    }
+                                },
+                                post: {
+                                    if mustConfirmOnValidExec {
+                                        pendingValidIslandMuteExecutions -= 1
+                                    }
+                                    if !validAtExec && !targetMuted && wasMutedBeforeExec && !composer.runner.machine.state.muted {
+                                        XCTFail(
+                                            "ISLAND UNMUTE VIOLATION seq=\(seq) step=\(step): invalid/stale Island unmute undid mute! trace=\(trace)"
+                                        )
                                         failed = true
                                         return
                                     }
-                                    if oracle.recordProcessedValidDeliberateUnmute() {
-                                        totalUnmutesAfterMissingEndNotification += 1
+                                    if validAtExec {
+                                        if targetMuted {
+                                            let postState = composer.runner.machine.state
+                                            if !postState.muted
+                                                || (postState.captureStarted && !capture.muted)
+                                                || !backingMuteStore.load().muted
+                                                || composer.runner.machine.isSending(at: clock.nowMs())
+                                            {
+                                                XCTFail(
+                                                    "ISLAND MUTE DID NOT TAKE EFFECT seq=\(seq) step=\(step): valid Island Mute ran on runnerQueue without confirming mute! postMuted=\(postState.muted) captureMuted=\(capture.muted) persisted=\(backingMuteStore.load().muted) trace=\(trace)"
+                                                )
+                                                failed = true
+                                                return
+                                            }
+                                            oracle.recordProcessedDeliberateMute()
+                                            if mustConfirmOnValidExec {
+                                                totalConfirmedValidIslandMutes += 1
+                                            }
+                                        } else {
+                                            if composer.runner.machine.state.muted {
+                                                XCTFail(
+                                                    "ISLAND UNMUTE LIVENESS VIOLATION seq=\(seq) step=\(step): valid Island unmute rejected! trace=\(trace)"
+                                                )
+                                                failed = true
+                                                return
+                                            }
+                                            if oracle.recordProcessedValidDeliberateUnmute() {
+                                                totalUnmutesAfterMissingEndNotification += 1
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    } else {
+                        // Direct delayed session-surface intent reaching runnerQueue (stale epoch,
+                        // same-epoch stale expectedMuteOrder, or current epoch + muteOrder).
+                        let seenEpoch = composer.lastAppliedRunnerEpochForTesting
+                        let targetEpoch: UInt64
+                        let targetMuteOrder: UInt64?
+                        if targetMuted {
+                            totalIslandMutes += 1
+                            let useStaleEpoch = rng.nextBool(percentTrue: 30)
+                            targetEpoch = useStaleEpoch ? (seenEpoch > 0 ? seenEpoch - 1 : seenEpoch + 1) : seenEpoch
+                            targetMuteOrder = nil
+                        } else {
+                            totalIslandUnmuteAttempts += 1
+                            let mode = rng.nextInt(upperBound: 100)
+                            if mode < 30 {
+                                targetEpoch = seenEpoch > 0 ? seenEpoch - 1 : seenEpoch + 1
+                                targetMuteOrder = oracle.uiSeenMuteOrder
+                            } else if mode < 75 {
+                                targetEpoch = composer.runner.machine.state.epoch
+                                let olderOrder: UInt64
+                                if let stale = staleIslandCandidate,
+                                   stale.epoch == targetEpoch,
+                                   stale.muteOrder < oracle.muteOrder
+                                {
+                                    olderOrder = stale.muteOrder
+                                } else if oracle.muteOrder > 0 {
+                                    olderOrder = oracle.muteOrder - 1
+                                } else {
+                                    olderOrder = 999
+                                }
+                                targetMuteOrder = olderOrder
+                                if composer.runner.machine.state.wanted && composer.runner.machine.state.muted {
+                                    totalStaleMuteOrderIslandUnmutes += 1
+                                }
+                            } else {
+                                targetEpoch = seenEpoch
+                                targetMuteOrder = oracle.uiSeenMuteOrder
+                            }
+                        }
+
+                        trace.append(.island(muted: targetMuted, ep: targetEpoch, order: targetMuteOrder, viaManager: false))
+                        var validAtExec = false
+                        final class AcceptedBox: @unchecked Sendable { var value: Bool? }
+                        let acceptedBox = AcceptedBox()
+                        let prevPending = executor.pendingCount
+                        composer.runner.setMuteIfCurrentSession(
+                            expectedEpoch: targetEpoch,
+                            muted: targetMuted,
+                            expectedMuteOrder: targetMuteOrder
+                        ) { accepted in
+                            acceptedBox.value = accepted
+                        }
+                        guard executor.pendingCount > prevPending else {
+                            XCTFail("DROPPED ISLAND REQUEST seq=\(seq): setMuteIfCurrentSession did not enqueue! trace=\(trace)")
+                            return
+                        }
+                        executor.attachHooksToLastEnqueued(
+                            pre: {
+                                let st = composer.runner.machine.state
+                                let sameRunningSession = (st.wanted && st.captureStarted && st.epoch == targetEpoch)
+                                if targetMuted {
+                                    switch st.capture {
+                                    case .permissionDenied, .needsUserStart, .hardwareFailure:
+                                        validAtExec = false
+                                    default:
+                                        validAtExec = sameRunningSession
+                                    }
+                                } else {
+                                    let orderMatches = targetMuteOrder.map { $0 == oracle.muteOrder } ?? true
+                                    validAtExec = sameRunningSession
+                                        && st.capture == .running
+                                        && !oracle.isAudioInterruptedOrCovered
+                                        && capture.muted
+                                        && st.muted
+                                        && orderMatches
+                                }
+                            },
+                            post: {
+                                let accepted = acceptedBox.value ?? false
+                                if !validAtExec && accepted && !targetMuted {
+                                    XCTFail("ISLAND UNMUTE VIOLATION seq=\(seq): invalid/stale Island unmute was accepted! trace=\(trace)")
+                                    failed = true
+                                    return
+                                }
+                                if validAtExec {
+                                    if !accepted {
+                                        XCTFail("ISLAND LIVENESS VIOLATION seq=\(seq): valid Island \(targetMuted ? "mute" : "unmute") rejected! trace=\(trace)")
+                                        failed = true
+                                        return
+                                    }
+                                    if targetMuted {
+                                        let postState = composer.runner.machine.state
+                                        if !postState.muted
+                                            || (postState.captureStarted && !capture.muted)
+                                            || !backingMuteStore.load().muted
+                                            || composer.runner.machine.isSending(at: clock.nowMs())
+                                        {
+                                            XCTFail(
+                                                "DIRECT ISLAND MUTE DID NOT TAKE EFFECT seq=\(seq) step=\(step): valid direct Island Mute did not confirm mute! trace=\(trace)"
+                                            )
+                                            failed = true
+                                            return
+                                        }
+                                        oracle.recordProcessedDeliberateMute()
+                                    } else {
+                                        if composer.runner.machine.state.muted {
+                                            XCTFail("ISLAND UNMUTE LIVENESS VIOLATION seq=\(seq): valid Island unmute rejected! trace=\(trace)")
+                                            failed = true
+                                            return
+                                        }
+                                        if oracle.recordProcessedValidDeliberateUnmute() {
+                                            totalUnmutesAfterMissingEndNotification += 1
+                                        }
                                     }
                                 }
                             }
-                        }
-                    )
+                        )
+                    }
                     if rng.nextBool(percentTrue: 55) {
                         executor.stepOne()
                     }
+                    if failed { break }
                 } else if roll < 44 {
-                    // Toggle Floating Control option ON / OFF (never changes mute when no AVKit pause!).
-                    let nextEnabled = !composer.floatingControlEnabled
-                    trace.append(.pipOpt(nextEnabled))
-                    let prevPending = executor.pendingCount
-                    composer.floatingControlEnabled = nextEnabled
-                    if !nextEnabled {
-                        floatingDriver = nil
-                        oracle.recordPiPClosed(disableOption: true)
-                        if executor.pendingCount != prevPending {
-                            XCTFail("OPTION-OFF MUTATION seq=\(seq): turning option off enqueued runner work! trace=\(trace)")
-                            return
+                    // Toggle Floating Control option ON / OFF (85%) or simulate Island bg/fg lifecycle (15%).
+                    if rng.nextBool(percentTrue: 15) {
+                        let goBg = rng.nextBool(percentTrue: 50)
+                        trace.append(.islandLifecycle(bg: goBg))
+                        if goBg {
+                            composer.handleDidEnterBackground()
+                        } else {
+                            composer.handleWillEnterForeground()
+                            composer.liveActivityManager.handleForegroundChanged(true)
                         }
                     } else {
-                        oracle.pipEnabled = true
-                        oracle.uiSeenRequiresTwoTap = oracle.uiSeenRequiresTwoTap
-                            || oracle.requiresTwoTap
-                            || backingMuteStore.load().requiresTwoTapUnmute
-                        oracle.twoTapArmedAtNs = nil
+                        let nextEnabled = !composer.floatingControlEnabled
+                        trace.append(.pipOpt(nextEnabled))
+                        let prevPending = executor.pendingCount
+                        composer.floatingControlEnabled = nextEnabled
+                        if !nextEnabled {
+                            floatingDriver = nil
+                            oracle.recordPiPClosed(disableOption: true)
+                            if executor.pendingCount != prevPending {
+                                XCTFail("OPTION-OFF MUTATION seq=\(seq): turning option off enqueued runner work! trace=\(trace)")
+                                return
+                            }
+                        } else {
+                            oracle.pipEnabled = true
+                            oracle.uiSeenRequiresTwoTap = oracle.uiSeenRequiresTwoTap
+                                || oracle.requiresTwoTap
+                                || backingMuteStore.load().requiresTwoTapUnmute
+                            oracle.twoTapArmedAtNs = nil
+                        }
                     }
                 } else if roll < 51 {
                     // Open PiP window (enables option first if off).
@@ -1477,12 +2209,15 @@ final class MuteSafetyPropertyTests: XCTestCase {
                             let capEpoch = composer.runner.machine.state.epoch
                             let prevPending = executor.pendingCount
                             var delayedOnset = false
-                            if rng.nextBool(percentTrue: 50) {
+                            let raceProne = (floatingDriver?.isWindowOpen == true)
+                                && !oracle.uiSeenRequiresTwoTap
+                                && composer.runner.machine.state.muted
+                            if !raceProne && rng.nextBool(percentTrue: 35) {
                                 capture.emitState(.microphoneCoveredOrMuted("Smart Folio cover closed"))
                             } else {
                                 // Model real-world async delivery where runnerQueue processes capture
                                 // interruption onset before the updated snapshot reaches MainActor.
-                                delayedOnset = !gateState.holdSnapshots && rng.nextBool(percentTrue: 60)
+                                delayedOnset = !gateState.holdSnapshots && rng.nextBool(percentTrue: raceProne ? 85 : 80)
                                 if delayedOnset {
                                     gateState.holdSnapshots = true
                                     trace.append(.holdSnap(true))
@@ -1504,14 +2239,19 @@ final class MuteSafetyPropertyTests: XCTestCase {
                                 executor.drainAll()
                             }
                         } else if kind < 90 {
-                            // External audio interruption (`AVAudioSession.interruptionNotification(.began)` + capture `.interrupted`).
+                            // External audio interruption (`AVAudioSession.interruptionNotification(.began)`).
+                            // In 40% of cases model the notification arriving ahead of CoreAudio's `.interrupted`
+                            // callback so `isExternalAudioInterrupted == true` while `capture == .running` and
+                            // `isAudioPathActiveToMac == true` — directly stressing `!isExternalAudioInterrupted`.
                             trace.append(.extIntBegan(pipOn: composer.floatingControlEnabled))
                             oracle.uiSeenAudioInterrupted = true
                             oracle.uiSeenRequiresTwoTap = true
                             oracle.twoTapArmedAtNs = nil
                             composer.handleAudioInterruptionBegan()
                             _ = capture.emitInterruptionOnset()
-                            capture.emitState(.interrupted("Phone call"))
+                            if rng.nextBool(percentTrue: 60) {
+                                capture.emitState(.interrupted("Phone call"))
+                            }
                             executor.drainAll()
                             oracle.recordInterruptionOrCoverBegan(external: true)
                         } else {
@@ -1637,8 +2377,15 @@ final class MuteSafetyPropertyTests: XCTestCase {
                     totalOrderlyRestarts += 1
                     trace.append(.shutdownRestart)
                     composer.shutdown()
+                    if failed { return }
                     if gateState.pendingDeliberateMuteAcks != 0 {
                         XCTFail("SHUTDOWN DRAIN VIOLATION seq=\(seq): pendingDeliberateMuteAcks=\(gateState.pendingDeliberateMuteAcks) after shutdown()! trace=\(trace)")
+                        return
+                    }
+                    if pendingValidIslandMuteExecutions != 0 {
+                        XCTFail(
+                            "ISLAND MUTE NOT EXECUTED seq=\(seq) step=\(step) [shutdownRestart]: \(pendingValidIslandMuteExecutions) valid Island Mute(s) never executed on runnerQueue! trace=\(trace)"
+                        )
                         return
                     }
                     let persisted = backingMuteStore.load()
@@ -1652,7 +2399,7 @@ final class MuteSafetyPropertyTests: XCTestCase {
                     }
                     oracle.recordProcessRestart(persisted: persisted)
                     makeProcessInstance()
-                } else {
+                } else if roll < 100 {
                     // Sudden end of process (abrupt crash — NO shutdown(), NO deinit writes!).
                     // Everything ALREADY processed on runnerQueue MUST already be durable on disk!
                     totalAbruptCrashes += 1
@@ -1670,6 +2417,145 @@ final class MuteSafetyPropertyTests: XCTestCase {
                     }
                     oracle.recordProcessRestart(persisted: persisted)
                     makeProcessInstance()
+                } else if roll < 105 {
+                    // Mac remote MUTE (always acts regardless of observedMuteRev, including when already muted!).
+                    if let link = rtcFactory.latestLink,
+                       composer.runner.machine.state.active?.id == link.id
+                    {
+                        let reqID = link.nextMacRequestID
+                        link.nextMacRequestID &+= 1
+                        let obsRev: UInt64 = rng.nextBool(percentTrue: 50)
+                            ? link.lastSentStateMuteRev
+                            : (link.lastSentStateMuteRev > 0 ? link.lastSentStateMuteRev - 1 : 0)
+                        trace.append(.macMute(reqID: reqID, obsRev: obsRev))
+                        deliverMacRequest(on: link, reqID: reqID, muted: true, observedMuteRev: obsRev)
+                        if didReconnectInProcess { totalMacAfterReconnectRequests += 1 }
+                        if rng.nextBool(percentTrue: 60) {
+                            executor.stepOne()
+                        }
+                    }
+                } else if roll < 110 {
+                    // Mac remote UNMUTE (current observedMuteRev OR stale observedMuteRev!).
+                    if let link = rtcFactory.latestLink,
+                       composer.runner.machine.state.active?.id == link.id
+                    {
+                        let reqID = link.nextMacRequestID
+                        link.nextMacRequestID &+= 1
+                        let useStaleRev = rng.nextBool(percentTrue: 50)
+                        let obsRev: UInt64
+                        if useStaleRev {
+                            obsRev = oracle.muteOrder > 0 ? (oracle.muteOrder - 1) : 999
+                            if composer.runner.machine.state.muted {
+                                totalMacLateStaleOrderUnmutes += 1
+                            }
+                        } else {
+                            obsRev = link.lastSentStateMuteRev
+                        }
+                        trace.append(.macUnmute(reqID: reqID, obsRev: obsRev))
+                        deliverMacRequest(on: link, reqID: reqID, muted: false, observedMuteRev: obsRev)
+                        if didReconnectInProcess { totalMacAfterReconnectRequests += 1 }
+                        if rng.nextBool(percentTrue: 60) {
+                            executor.stepOne()
+                        }
+                    }
+                } else if roll < 113 {
+                    // Mac request arriving LATE: either capture an in-flight Mac request or deliver an earlier one!
+                    if !delayedMacRequests.isEmpty && rng.nextBool(percentTrue: 65) {
+                        let idx = rng.nextInt(upperBound: delayedMacRequests.count)
+                        let item = delayedMacRequests.remove(at: idx)
+                        trace.append(.macLate(reqID: item.reqID, muted: item.muted, obsRev: item.obsRev))
+                        let isOld = (composer.runner.machine.state.active?.id != item.link.id)
+                        if isOld { totalMacOldLinkRequests += 1 }
+                        if !item.muted && item.obsRev != oracle.muteOrder && composer.runner.machine.state.muted {
+                            totalMacLateStaleOrderUnmutes += 1
+                        }
+                        deliverMacRequest(
+                            on: item.link,
+                            reqID: item.reqID,
+                            muted: item.muted,
+                            observedMuteRev: item.obsRev,
+                            forceDirectSend: isOld
+                        )
+                        if rng.nextBool(percentTrue: 60) {
+                            executor.stepOne()
+                        }
+                    } else if let link = rtcFactory.latestLink,
+                              composer.runner.machine.state.active?.id == link.id
+                    {
+                        let reqID = link.nextMacRequestID
+                        link.nextMacRequestID &+= 1
+                        let muted = rng.nextBool(percentTrue: 25)
+                        delayedMacRequests.append((
+                            link: link,
+                            epoch: composer.runner.machine.state.epoch,
+                            reqID: reqID,
+                            muted: muted,
+                            obsRev: link.lastSentStateMuteRev
+                        ))
+                        if delayedMacRequests.count > 6 {
+                            delayedMacRequests.removeFirst()
+                        }
+                    }
+                } else if roll < 116 {
+                    // Mac request arriving TWICE (duplicate or out-of-order request ID on active link!).
+                    if let link = rtcFactory.latestLink,
+                       composer.runner.machine.state.active?.id == link.id,
+                       let prev = link.lastSentMacRequest
+                    {
+                        let dupID = (prev.id > 1 && rng.nextBool(percentTrue: 30)) ? (prev.id - 1) : prev.id
+                        let dupMuted = rng.nextBool(percentTrue: 40) ? prev.muted : false
+                        let dupRev = rng.nextBool(percentTrue: 50) ? link.lastSentStateMuteRev : prev.observedRev
+                        totalMacDuplicateRequests += 1
+                        trace.append(.macDup(reqID: dupID, muted: dupMuted, obsRev: dupRev))
+                        deliverMacRequest(on: link, reqID: dupID, muted: dupMuted, observedMuteRev: dupRev)
+                        if rng.nextBool(percentTrue: 60) {
+                            executor.stepOne()
+                        }
+                    }
+                } else if roll < 118 {
+                    // Reconnect: close active link and bring up a replacement link (preserving mute & muteOrder!).
+                    if let link = rtcFactory.latestLink,
+                       composer.runner.machine.state.wanted,
+                       composer.runner.machine.state.capture == .running,
+                       composer.runner.machine.state.active?.id == link.id
+                    {
+                        trace.append(.macReconnect)
+                        link.onEvent?(.closed(.timeout))
+                        executor.drainAll()
+                        clock.advanceMs(Timing.senderRetryDelayMs + 10)
+                        _ = composer.runner.currentSnapshot() // drains due retry alarm via runner if needed
+                        // Wake retry alarm explicitly through processEventOnQueue on runnerQueue:
+                        let due = alarmScheduler.drainDueAlarms(nowMs: clock.nowMs())
+                        for item in due {
+                            composer.runner.send(.fired(epoch: item.epoch, item.alarm))
+                        }
+                        bringActiveLinkReadyIfStarted(stagedInterruptionRacePercent: 25)
+                        if let newLink = rtcFactory.latestLink, newLink.id != link.id {
+                            didReconnectInProcess = true
+                        }
+                    }
+                } else {
+                    // Mac request from an OLD / replaced link (both via old link callback & direct runner delivery!).
+                    if let oldLink = rtcFactory.previousLinks.last,
+                       oldLink.id != rtcFactory.latestLink?.id
+                    {
+                        let reqID = oldLink.nextMacRequestID
+                        oldLink.nextMacRequestID &+= 1
+                        let muted = rng.nextBool(percentTrue: 30)
+                        let obsRev = oracle.muteOrder
+                        totalMacOldLinkRequests += 1
+                        trace.append(.macOldLink(muted: muted, obsRev: obsRev))
+                        deliverMacRequest(
+                            on: oldLink,
+                            reqID: reqID,
+                            muted: muted,
+                            observedMuteRev: obsRev,
+                            forceDirectSend: true
+                        )
+                        if rng.nextBool(percentTrue: 60) {
+                            executor.stepOne()
+                        }
+                    }
                 }
 
                 if !checkInvariant(context: "step \(step)") {
@@ -1680,8 +2566,15 @@ final class MuteSafetyPropertyTests: XCTestCase {
             // End-of-sequence orderly shutdown & durability check.
             trace.append(.finalShutdown)
             composer.shutdown()
+            if failed { return }
             if gateState.pendingDeliberateMuteAcks != 0 {
                 XCTFail("FINAL SHUTDOWN VIOLATION seq=\(seq): pendingDeliberateMuteAcks=\(gateState.pendingDeliberateMuteAcks)! trace=\(trace)")
+                return
+            }
+            if pendingValidIslandMuteExecutions != 0 {
+                XCTFail(
+                    "ISLAND MUTE NOT EXECUTED seq=\(seq) [finalShutdown]: \(pendingValidIslandMuteExecutions) valid Island Mute(s) never executed on runnerQueue! trace=\(trace)"
+                )
                 return
             }
             if oracle.lastDeliberateActionWasMute && !backingMuteStore.load().muted {
@@ -1703,5 +2596,22 @@ final class MuteSafetyPropertyTests: XCTestCase {
         XCTAssertGreaterThan(totalMissingEndRecoveries, 1_000, "Must thoroughly cover interruption recovery without .ended")
         XCTAssertGreaterThan(totalUnmutesAfterMissingEndNotification, 500, "Deliberate unmute must succeed after missing-end recovery")
         XCTAssertGreaterThanOrEqual(totalDelayedSnapshotPlayRaces, 3, "Must exercise runnerQueue delayed-snapshot two-tap/generation guard")
+        XCTAssertGreaterThan(totalIslandMutes, 5_000, "Property test must thoroughly cover Dynamic Island mutes")
+        XCTAssertGreaterThan(totalValidIslandMuteObligations, 2_000, "Property test must verify valid current-session Island Mute obligations before manager invocation")
+        XCTAssertGreaterThan(totalConfirmedValidIslandMutes, 2_000, "Property test must confirm valid Island Mutes took effect on runnerQueue")
+        XCTAssertGreaterThan(totalIslandUnmuteAttempts, 5_000, "Property test must thoroughly cover Dynamic Island unmute attempts")
+        XCTAssertGreaterThan(totalIslandStaleSessionAttempts, 500, "Property test must thoroughly cover stale-session island taps")
+        // Mac remote surface coverage assertions (Step 3)
+        XCTAssertGreaterThan(totalMacMutes, 1_000, "Must thoroughly cover Mac remote Mute")
+        XCTAssertGreaterThan(totalMacRedundantMutes, 200, "Must thoroughly cover redundant Mac remote Mute")
+        XCTAssertGreaterThan(totalMacValidUnmutes, 500, "Must thoroughly cover valid Mac remote Unmute")
+        XCTAssertGreaterThan(totalMacLateStaleOrderUnmutes, 500, "Must thoroughly cover late/stale-order Mac Unmute refusal")
+        XCTAssertGreaterThan(totalMacDuplicateRequests, 500, "Must thoroughly cover duplicate/OOO Mac request ID rejection")
+        XCTAssertGreaterThan(totalMacOldLinkRequests, 500, "Must thoroughly cover old/replaced-link Mac request rejection")
+        XCTAssertGreaterThan(totalMacAfterReconnectRequests, 200, "Must thoroughly cover Mac requests after reconnect")
+        XCTAssertGreaterThan(totalMacUnmuteBlockedByInterruption, 100, "Must thoroughly cover interruption-blocked Mac Unmute")
+        XCTAssertGreaterThan(totalWireStateConfirmations, 10_000, "Must continuously verify persist-before-confirm & single counter on wire states")
+        XCTAssertGreaterThan(totalMacStagedInterruptionMuteRetries, 500, "must thoroughly cover Mac Mute retry after interruption between selection and promotion")
+        XCTAssertGreaterThan(totalMacStagedInterruptionMuteRetriesFromUnmuted, 200, "must cover interruption-between-selection-and-promotion Mute starting from unmuted")
     }
 }

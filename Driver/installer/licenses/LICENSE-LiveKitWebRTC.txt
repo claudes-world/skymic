@@ -1,0 +1,53 @@
+LiveKit WebRTC XCFramework (150.7871.10)
+Package:      https://github.com/livekit/webrtc-xcframework/releases/tag/150.7871.10
+Build repo:   https://github.com/webrtc-sdk/webrtc-build/commit/53945b3410b403cdcd1a96cd691102932d94fae6
+WebRTC fork:  https://github.com/webrtc-sdk/webrtc/commit/45da21b2e48019b9b7c4ef158e73aad7cfb7793e
+Checksum:     8a521ec9ce843b143310c92260077717d3ddb4df82c21f3d99da92c455b7dd60
+
+===============================================================================
+livekit/webrtc-xcframework@150.7871.10 LICENSE
+===============================================================================
+
+MIT License
+
+Copyright (c) 2021 WebRTC SDKs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+===============================================================================
+webrtc-sdk/webrtc-build@53945b3410 NOTICE
+===============================================================================
+
+WebRTC build commands are based off shiguredo-webrtc-build/webrtc-build:
+
+Copyright 2019-2022, Wandbox LLC (Original Author)
+Copyright 2019-2022, tnoho (Original Author)
+Copyright 2019-2022, Shiguredo Inc.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

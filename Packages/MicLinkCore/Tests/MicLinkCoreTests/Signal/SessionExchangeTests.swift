@@ -98,10 +98,10 @@ final class SessionExchangeTests: XCTestCase {
         let storeR = InMemoryPairingStore(active: [recR], now: clock.provider())
         let storeI = InMemoryPairingStore(active: [recI], now: clock.provider())
 
-        // Unsupported Hello version (0x02) -> RejectPlain(2 version)
+        // Unsupported Hello version (0x01 old v1 and 0x03 future) -> RejectPlain(2 version)
         var sr1 = SessionResponder(localID: idR, store: storeR)
         _ = sr1.begin(nowMs: 1_000)
-        var badVerBody = Data([0x02])
+        var badVerBody = Data([0x01])
         badVerBody.append(contentsOf: idI.bytes)
         badVerBody.append(Data(repeating: 1, count: 16))
         let badVerFrame = try FrameCodec.encode(type: .hello, body: badVerBody)
@@ -638,6 +638,71 @@ final class SessionExchangeTests: XCTestCase {
             XCTAssertEqual(sr.commitAnswer(sdp: Data("v=0\r\n".utf8)), .close(.malformed))
             XCTAssertEqual(sr.phase, .closed)
             XCTAssertFalse(reg.consume(sNonce))
+        }
+    }
+
+    // MARK: - Protocol v2 Session & Control Version Refusal (Real v1 Responder/Decoder Tested in Tools/v1-interop-check.py)
+
+    func testProtocolV2RefusesV1HelloAndSurfacesUpdateMessageOnVersionReject() throws {
+        let clock = ManualWallClock()
+        let idI = try makeID(0x71)
+        let idR = try makeID(0x72)
+        let recR = try makePeer(id: idI, keyByte: 0xAB)
+        let recI = try makePeer(id: idR, keyByte: 0xAB, endpoint: "100.64.0.1:47611")
+        let storeR = InMemoryPairingStore(active: [recR], now: clock.provider())
+
+        // Direction 1: Raw protocol v1 Hello wire frame (version byte 0x01) -> New v2 SessionResponder refuses with RejectPlain(.version).
+        var v1HelloBody = Data([0x01])
+        v1HelloBody.append(contentsOf: idI.bytes)
+        v1HelloBody.append(Data(repeating: 0x31, count: 16))
+        let oldV1Hello = try FrameCodec.encode(type: .hello, body: v1HelloBody)
+
+        var newV2Responder = SessionResponder(localID: idR, store: storeR)
+        _ = newV2Responder.begin(nowMs: 1_000)
+        let respResult = newV2Responder.receiveHello(rawFrame: oldV1Hello, nowMs: 1_010, wallNow: clock.now)
+        guard case let .rejectPlain(reason1, rejectFrame1) = respResult else {
+            return XCTFail("New v2 Mac must refuse old v1 Hello with RejectPlain(.version), got \(respResult)")
+        }
+        XCTAssertEqual(reason1, .version)
+        XCTAssertEqual(newV2Responder.phase, .closed)
+        let decodedReject1 = try RejectPlainMessage.decode(try FrameCodec.decodeSingle(rejectFrame1))
+        XCTAssertEqual(decodedReject1.reason, .version)
+        XCTAssertEqual(decodedReject1.reason.signalFailure, .plainVersion)
+
+        // Direction 2: New v2 SessionInitiator emits version byte 0x02 and surfaces "Update SkyMic on both devices"
+        // when refused with RejectPlain(.version) (full live exchange against unmodified commit 41e2ac4 runs in Tools/v1-interop-check.py).
+        var newV2Initiator = SessionInitiator(
+            localID: idI,
+            pinnedPeer: recI,
+            random: QueueRandomSource(chunks: [Data(repeating: 0x32, count: 16)])
+        )
+        guard case let .sendHello(newV2Hello, _) = try newV2Initiator.start(nowMs: 2_000) else {
+            return XCTFail("Expected v2 Hello frame")
+        }
+        let parsedV2Frame = try FrameCodec.decodeSingle(newV2Hello)
+        XCTAssertEqual(parsedV2Frame.body.first, 0x02)
+
+        let rejectVersionFrame = try RejectPlainMessage(reason: .version).encodeFrame()
+        XCTAssertEqual(
+            newV2Initiator.receiveChallenge(rawFrame: rejectVersionFrame, nowMs: 2_010),
+            .failed(.plainVersion)
+        )
+        var sender = SenderMachine()
+        _ = sender.step(.credential(active: recI.revision), nowMs: 2_000, newID: UUID.init)
+        _ = sender.step(.foreground(true), nowMs: 2_000, newID: UUID.init)
+        _ = sender.step(.start(idR, revision: recI.revision), nowMs: 2_000, newID: UUID.init)
+        let ep = sender.state.epoch
+        _ = sender.step(.permission(ep, granted: true), nowMs: 2_010, newID: UUID.init)
+        _ = sender.step(.capture(ep, .running), nowMs: 2_020, newID: UUID.init)
+        let linkID = try XCTUnwrap(sender.state.staged?.id)
+        _ = sender.step(.link(epoch: ep, id: linkID, .opened(.failure(.plainVersion))), nowMs: 2_030, newID: UUID.init)
+        XCTAssertEqual(sender.state.message, "Update SkyMic on both devices")
+
+        // v2 ControlCodec rejects raw v1 control JSON with .unsupportedVersion(1).
+        let v2Codec = ControlCodec()
+        let oldV1StateBytes = Data(#"{"v":1,"t":"state","seq":1,"ack":0,"capture":"running","muted":false}"#.utf8)
+        XCTAssertThrowsError(try v2Codec.decode(oldV1StateBytes, direction: .initiatorToResponder)) { err in
+            XCTAssertEqual(err as? ControlCodecError, .unsupportedVersion(1))
         }
     }
 }

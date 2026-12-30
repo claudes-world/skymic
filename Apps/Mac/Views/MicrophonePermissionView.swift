@@ -6,9 +6,11 @@ import SwiftUI
 /// BlackHole 2ch exposes both output and input streams, so macOS checks microphone permission
 /// when opening the device even though SkyMic only plays audio into it.
 public struct MicrophonePermissionView: View {
+    public let outputDeviceName: String
     public let actions: MacReceiverActions
 
-    public init(actions: MacReceiverActions = .noop) {
+    public init(outputDeviceName: String = "SkyMic", actions: MacReceiverActions = .noop) {
+        self.outputDeviceName = outputDeviceName
         self.actions = actions
     }
 
@@ -25,7 +27,7 @@ public struct MicrophonePermissionView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Microphone Access for BlackHole 2ch")
+                    Text("Microphone Access for \(outputDeviceName)")
                         .font(.system(size: 15, weight: .semibold))
                         .fixedSize(horizontal: false, vertical: true)
                     Text("macOS will ask for microphone access next.")
@@ -35,12 +37,12 @@ public struct MicrophonePermissionView: View {
             }
 
             VStack(alignment: .leading, spacing: 9) {
-                Text("SkyMic only plays your iPhone or iPad's audio into BlackHole 2ch and never listens to or records your Mac's microphone.")
+                Text("SkyMic only plays your iPhone or iPad's audio into \(outputDeviceName) and never listens to or records your Mac's microphone.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                Text("Because BlackHole 2ch also includes a virtual input, macOS checks microphone permission before SkyMic can open the device.")
+                Text("Because \(outputDeviceName) also includes a virtual input, macOS checks microphone permission before SkyMic can open the device.")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

@@ -133,19 +133,28 @@ public struct MenuBarPopoverView: View {
             case .deviceMissing:
                 alertBanner(
                     icon: "speaker.slash.fill",
-                    title: "Install BlackHole 2ch",
-                    body: "BlackHole 2ch was not found. Audio is not sent to any other device, and your default audio devices are unchanged.",
+                    title: "Install \(model.outputDeviceName)",
+                    body: "\(model.outputDeviceName) was not found. Audio is not sent to any other device, and your default audio devices are unchanged.",
                     tone: .critical
                 )
             case .failed(let detail):
                 alertBanner(
                     icon: "exclamationmark.triangle.fill",
-                    title: "BlackHole 2ch Output Error",
+                    title: "\(model.outputDeviceName) Output Error",
                     body: detail,
                     tone: .critical
                 )
             case .stopped, .starting, .running:
                 EmptyView()
+            }
+
+            if let versionNotice = model.versionMismatchNotice {
+                alertBanner(
+                    icon: "arrow.down.circle.fill",
+                    title: "Update SkyMic",
+                    body: versionNotice,
+                    tone: .critical
+                )
             }
 
             if let violationNotice = model.boundaryViolationNotice {
@@ -154,6 +163,15 @@ public struct MenuBarPopoverView: View {
                     title: "Connection Left Tailscale",
                     body: violationNotice,
                     tone: .critical
+                )
+            }
+
+            if let restartNotice = model.routeRestartNotice, !restartNotice.isEmpty {
+                alertBanner(
+                    icon: "exclamationmark.triangle.fill",
+                    title: "Audio Stalled",
+                    body: restartNotice,
+                    tone: .warning
                 )
             }
 
@@ -209,11 +227,11 @@ public struct MenuBarPopoverView: View {
                 Image(systemName: "mic.circle.fill")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color.accentColor)
-                Text("Microphone Access for BlackHole 2ch")
+                Text("Microphone Access for \(model.outputDeviceName)")
                     .font(.system(size: 12, weight: .semibold))
             }
 
-            Text("SkyMic only plays your iPhone or iPad's audio into BlackHole 2ch and never listens to your Mac's microphone. Because BlackHole 2ch also has an input, macOS asks for microphone permission before SkyMic can open it.")
+            Text("SkyMic only plays your iPhone or iPad's audio into \(model.outputDeviceName) and never listens to your Mac's microphone. Because \(model.outputDeviceName) also has an input, macOS asks for microphone permission before SkyMic can open it.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -248,7 +266,7 @@ public struct MenuBarPopoverView: View {
                     .font(.system(size: 12, weight: .semibold))
             }
 
-            Text("Because BlackHole 2ch includes an input, enable SkyMic in System Settings → Privacy & Security → Microphone if audio output is blocked.")
+            Text("Because \(model.outputDeviceName) includes an input, enable SkyMic in System Settings → Privacy & Security → Microphone if audio output is blocked.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -342,7 +360,7 @@ public struct MenuBarPopoverView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("BlackHole 2ch")
+                    Text(model.outputDeviceName)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(.primary)
                     HStack(spacing: 4) {
@@ -394,9 +412,12 @@ public struct MenuBarPopoverView: View {
         }
         switch model.connection {
         case .receiving(senderMuted: true):
-            return "Muted on Device"
+            return model.muteStateUnknown ? "Mute unknown" : "Muted on Device"
         case .paused:
-            return "Silent"
+            if model.muteStateUnknown {
+                return "Mute unknown"
+            }
+            return model.muteControl.isMuted ? "Muted on Device" : "Silent"
         case .stalled:
             return "Silent"
         case .idle, .answering, .verifying, .receiving(senderMuted: false):
@@ -553,6 +574,13 @@ public struct MenuBarPopoverView: View {
             Divider()
 
             HStack {
+                Text("Show island")
+                    .font(.system(size: 12.5))
+                Spacer()
+                showIslandToggle
+            }
+
+            HStack {
                 Text("Launch at Login")
                     .font(.system(size: 12.5))
                 Spacer()
@@ -578,6 +606,25 @@ public struct MenuBarPopoverView: View {
                 .buttonStyle(.plain)
             }
 
+            if let onOpenAbout = actions.onOpenAbout {
+                Divider()
+
+                Button {
+                    onOpenAbout()
+                } label: {
+                    HStack {
+                        Text("About SkyMic…")
+                            .font(.system(size: 12.5))
+                        Spacer()
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
             Divider()
 
             Button {
@@ -595,6 +642,27 @@ public struct MenuBarPopoverView: View {
             }
             .buttonStyle(.plain)
             .keyboardShortcut("q", modifiers: .command)
+        }
+    }
+
+    @ViewBuilder
+    private var showIslandToggle: some View {
+        let toggle = Toggle(
+            "Show island",
+            isOn: Binding(
+                get: { model.showIsland },
+                set: { actions.onToggleShowIsland($0) }
+            )
+        )
+        .labelsHidden()
+
+        if usesOffscreenControlFallbacks {
+            toggle
+                .toggleStyle(OffscreenSwitchToggleStyle())
+        } else {
+            toggle
+                .toggleStyle(.switch)
+                .controlSize(.small)
         }
     }
 

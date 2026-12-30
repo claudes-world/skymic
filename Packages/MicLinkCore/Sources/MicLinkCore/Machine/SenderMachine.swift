@@ -131,6 +131,7 @@ public struct SenderMachine: Machine, Equatable, Sendable {
     private var ungatedLinks: Set<UUID> = []
     private var linksWithICE: Set<UUID> = []
     private var lastEchoableSeq: [UUID: UInt64] = [:]
+    private var lastMuteRequestID: [UUID: UInt64] = [:]
     private var bufferedControls: [UUID: [Control]] = [:]
 
     public init(state: MachineState = MachineState()) {
@@ -232,6 +233,9 @@ public struct SenderMachine: Machine, Equatable, Sendable {
         case let .mute(newMuted):
             handleMute(newMuted, nowMs: nowMs, into: &effects)
 
+        case let .publishStateSnapshot(eventEpoch, linkID):
+            handlePublishStateSnapshot(epoch: eventEpoch, linkID: linkID, nowMs: nowMs, into: &effects)
+
         case let .settings(newSettings):
             handleSettings(newSettings, into: &effects)
 
@@ -272,7 +276,7 @@ public struct SenderMachine: Machine, Equatable, Sendable {
 
         // Receiver-only events are ignored on Sender.
         case .boot, .sleep, .wake, .pairing, .listenerFailed,
-             .offer, .cancelled, .replied, .listener, .output, .deviceReturned, .blackHolePresent:
+             .offer, .cancelled, .replied, .listener, .output, .deviceReturned, .blackHolePresent, .requestMute:
             break
         }
 
@@ -446,6 +450,7 @@ public struct SenderMachine: Machine, Equatable, Sendable {
         ungatedLinks.removeAll()
         linksWithICE.removeAll()
         lastEchoableSeq.removeAll()
+        lastMuteRequestID.removeAll()
         bufferedControls.removeAll()
 
         state.message = reason
@@ -580,10 +585,37 @@ public struct SenderMachine: Machine, Equatable, Sendable {
     private mutating func handleMute(_ newMuted: Bool, nowMs: UInt64, into effects: inout [Effect]) {
         let changed = (state.muted != newMuted)
         state.muted = newMuted
-        guard changed, state.wanted, state.captureStarted else { return }
+        // raise sender-owned mute revision on every accepted mute action (including no-op)
+        // and immediately publish the updated state on open links.
+        state.muteRevision &+= 1
+        guard state.wanted, state.captureStarted else { return }
 
-        effects.append(.mute(state.epoch, newMuted))
+        if changed {
+            effects.append(.mute(state.epoch, newMuted))
+        }
         publishSnapshotToOpenLinks(nowMs: nowMs, updateProofFloor: false, into: &effects)
+    }
+
+    /// Publishes the current authoritative `state` snapshot on `linkID` without changing `muted`
+    /// or advancing `muteRevision`.
+    private mutating func handlePublishStateSnapshot(
+        epoch eventEpoch: UInt64,
+        linkID: UUID,
+        nowMs: UInt64,
+        into effects: inout [Effect]
+    ) {
+        guard eventEpoch == state.epoch,
+              state.wanted,
+              state.captureStarted,
+              var active = state.active,
+              active.id == linkID,
+              active.revision == state.revision,
+              active.channel && active.committed && active.monitoring
+        else {
+            return
+        }
+        sendStateSnapshot(on: &active, nowMs: nowMs, updateProofFloor: false, into: &effects)
+        state.active = active
     }
 
     private mutating func handleSettings(_ newSettings: CaptureSettings, into effects: inout [Effect]) {
@@ -1109,7 +1141,7 @@ public struct SenderMachine: Machine, Equatable, Sendable {
             .link(
                 epoch: state.epoch,
                 id: slot.id,
-                .send(.state(seq: seq, ack: ackSeq, capture: state.capture.wireName, muted: state.muted))
+                .send(.state(seq: seq, ack: ackSeq, capture: state.capture.wireName, muted: state.muted, muteRev: state.muteRevision))
             )
         )
     }
@@ -1256,6 +1288,44 @@ public struct SenderMachine: Machine, Equatable, Sendable {
             if selected && hasProgress {
                 applySelectedProof(winnerID: id, isActive: isActive, into: &effects)
             }
+
+        case let .muteRequest(seq, requestID, wantedMuted, observedMuteRev):
+            if seq == 0 || requestID == 0 {
+                closeLinkForProtocolError(id: id, isActive: isActive, nowMs: nowMs, newID: newID, into: &effects)
+                return
+            }
+            if seq <= slot.seen {
+                return
+            }
+            slot.seen = seq
+            if isActive { state.active = slot } else { state.staged = slot }
+
+            // requests from an old/non-active link or wrong revision do nothing.
+            guard isActive,
+                  slot.revision == state.revision,
+                  state.wanted,
+                  state.captureStarted
+            else {
+                return
+            }
+
+            // repeats and out-of-order request IDs on this link do nothing.
+            let lastID = lastMuteRequestID[id] ?? 0
+            guard requestID > lastID else {
+                return
+            }
+            lastMuteRequestID[id] = requestID
+
+            // Route validated remote request synchronously to the single authoritative mute owner
+            // (`SenderEffectRunner`) instead of mutating `state.muted` / `state.muteRevision` here.
+            effects.append(
+                .remoteMuteRequest(
+                    epoch: state.epoch,
+                    linkID: id,
+                    muted: wantedMuted,
+                    observedMuteRev: observedMuteRev
+                )
+            )
 
         case let .bye(seq, reason):
             if seq == 0 {
@@ -1548,6 +1618,7 @@ public struct SenderMachine: Machine, Equatable, Sendable {
 
         linksWithICE.remove(slot.id)
         lastEchoableSeq.removeValue(forKey: slot.id)
+        lastMuteRequestID.removeValue(forKey: slot.id)
         bufferedControls.removeValue(forKey: slot.id)
     }
 
@@ -1659,7 +1730,7 @@ public struct SenderMachine: Machine, Equatable, Sendable {
                 }
             }
 
-        case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck:
+        case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck, .muteConfirm:
             break
         }
     }
@@ -1700,7 +1771,7 @@ public struct SenderMachine: Machine, Equatable, Sendable {
             guard let id = alarm.link, let slot = slot(for: id) else { return false }
             return slot.monitoring && state.capture == .running
 
-        case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck:
+        case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck, .muteConfirm:
             return false
         }
     }
@@ -1716,7 +1787,7 @@ public struct SenderMachine: Machine, Equatable, Sendable {
         case .busy, .plainBusy:
             "Mac is busy with another attempt"
         case .plainVersion:
-            "Protocol version mismatch with Mac"
+            "Update SkyMic on both devices"
         case .noCandidate:
             "No usable Tailscale UDP candidate"
         case .internalError:

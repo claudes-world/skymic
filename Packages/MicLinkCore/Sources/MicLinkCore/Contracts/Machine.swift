@@ -275,7 +275,7 @@ public enum CaptureEvent: Equatable, Sendable {
 
 public enum TimerKind: Hashable, Sendable {
     case retry, open, negotiation, snapshot, report, audio, verify
-    case answer, health, sender, drop, outputRetry, outputStop, recheck
+    case answer, health, sender, drop, outputRetry, outputStop, recheck, muteConfirm
 }
 
 public struct Alarm: Hashable, Sendable {
@@ -323,6 +323,11 @@ public enum Event: Sendable {
     case output(token: UInt64, OutputState), deviceReturned
     /// Explicit BlackHole device presence observation (valid idle, active, asleep, and after wake).
     case blackHolePresent(Bool)
+    /// Receiver-side user request to mute or unmute the iPad over the authenticated `ctl` channel.
+    case requestMute(Bool)
+    /// Sender-side request to publish the current authoritative `state` snapshot on `linkID` (for example
+    /// answering a rejected remote Mac unmute) without changing `muted` or advancing `muteRevision`.
+    case publishStateSnapshot(epoch: UInt64, linkID: UUID)
     /// Terminal shutdown event (both machines): releases all resources once and ignores every later event.
     case shutdown
 }
@@ -335,6 +340,9 @@ public enum Effect: Equatable, Sendable {
     case checkPermissionStatus(UInt64)
     case start(UInt64, CaptureSettings, muted: Bool), stop(UInt64)
     case retryCapture(UInt64), mute(UInt64, Bool), applySettings(UInt64, CaptureSettings)
+    /// Validated remote mute/unmute request from Mac over an authenticated `ctl` channel.
+    /// Routed synchronously on `SenderEffectRunner`'s serialized queue to the single authoritative mute owner.
+    case remoteMuteRequest(epoch: UInt64, linkID: UUID, muted: Bool, observedMuteRev: UInt64)
     case link(epoch: UInt64, id: UUID, LinkEffect)
     case arm(epoch: UInt64, Alarm), cancel(epoch: UInt64, Alarm)
     /// Ticket reply without `session`; ticket-to-session metadata stays in the signalling adapter
@@ -360,6 +368,7 @@ public struct Slot: Equatable, Sendable {
     public var ice = false, dtls = false, channel = false, committed = false
     public var monitoring = false
     public var muted = false, chosen = false, output = false, healthy = false
+    public var muteRevision: UInt64 = 0
     public var capture: String?
     public var rx: UInt64 = 0, baseline: UInt64 = 0
     public var sent: UInt64 = 0, seen: UInt64 = 0, ack: UInt64 = 0, proofFloor: UInt64 = 0
@@ -374,6 +383,7 @@ public struct MachineState: Equatable, Sendable {
     public var revision: UUID?
     public var peer: DeviceID?
     public var wanted = false, foreground = false, muted = false, everConnected = false
+    public var muteRevision: UInt64 = 0
     public var permission: CapturePermission = .undetermined
     public var captureStarted = false
     public var captureSettings: CaptureSettings = CaptureSettings()

@@ -157,7 +157,8 @@ public struct OutputMetricsSnapshot: Equatable, Sendable {
 }
 
 public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
-    public static let requiredDeviceUID = "BlackHole2ch_UID"
+    public static let requiredDeviceUID = KnownOutputDevices.blackHole2ch.uid
+    public static let preferredDeviceUIDs: [String] = KnownOutputDevices.orderedUIDs
     public static let clientFormat = PCMFormat(sampleRate: 48_000, channels: 2)
     public static let drainIntervalMs: Int = 10
     public static let drainFramesPerTick: UInt32 = 480
@@ -170,6 +171,9 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     /// which does not advance during macOS system sleep.
     public static let watchdogIntervalNs: UInt64 = 1_000_000_000
     public static let watchdogStallThresholdNs: UInt64 = 2_000_000_000
+    /// Bounded recheck interval (5 s) active ONLY while running on a fallback device or while
+    /// no usable preferred device is active, allowing capability recovery without a device-list event.
+    public static let preferredRecheckIntervalNs: UInt64 = 5_000_000_000
 
     // MARK: - Testing Diagnostics Types
 
@@ -408,6 +412,7 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     private struct FailedDescriptorRecord: Equatable {
         let serviceGeneration: UInt64
         let deviceID: AudioObjectID
+        let failedWhileUsable: Bool
     }
 
     private struct DeadLivenessRecord: Equatable {
@@ -515,10 +520,12 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     private let backend: any OutputBackend
     private let rtStateBox: RTStateBox
     private let drainIntervalMs: Int
+    public let preferredDeviceUIDs: [String]
     private let watchdogIntervalNs: UInt64
     private let watchdogStallThresholdNs: UInt64
     private let watchdogNowNs: @Sendable () -> UInt64
     private let watchdogCallbackCount: (@Sendable () -> UInt64)?
+    private let preferredRecheckIntervalNs: UInt64
 
     private struct SendableWorkerAttemptKey: @unchecked Sendable {
         let key = DispatchSpecificKey<UInt64>()
@@ -585,30 +592,45 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     private var watchdogAttemptID: UInt64? = nil
     private var watchdogLastCallbackCount: UInt64 = 0
     private var watchdogLastProgressNs: UInt64 = 0
+    private var preferredRecheckTimer: DispatchSourceTimer?
+    private var preferredRecheckInFlight: Bool = false
 
     // MARK: - Init & Deinit
 
     public convenience init() {
         self.init(
             backend: CoreAudioOutputBackend(),
-            drainIntervalMs: Self.drainIntervalMs
+            drainIntervalMs: Self.drainIntervalMs,
+            preferredDeviceUIDs: Self.preferredDeviceUIDs
+        )
+    }
+
+    public convenience init(preferredDeviceUIDs: [String]) {
+        self.init(
+            backend: CoreAudioOutputBackend(),
+            drainIntervalMs: Self.drainIntervalMs,
+            preferredDeviceUIDs: preferredDeviceUIDs
         )
     }
 
     internal init(
         backend: any OutputBackend,
         drainIntervalMs: Int = 10,
+        preferredDeviceUIDs: [String] = BlackHoleOutput.preferredDeviceUIDs,
         watchdogIntervalNs: UInt64 = BlackHoleOutput.watchdogIntervalNs,
         watchdogStallThresholdNs: UInt64 = BlackHoleOutput.watchdogStallThresholdNs,
         watchdogNowNs: @escaping @Sendable () -> UInt64 = { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) },
-        watchdogCallbackCount: (@Sendable () -> UInt64)? = nil
+        watchdogCallbackCount: (@Sendable () -> UInt64)? = nil,
+        preferredRecheckIntervalNs: UInt64 = BlackHoleOutput.preferredRecheckIntervalNs
     ) {
         self.backend = backend
         self.drainIntervalMs = max(1, drainIntervalMs)
+        self.preferredDeviceUIDs = preferredDeviceUIDs
         self.watchdogIntervalNs = max(1_000_000, watchdogIntervalNs)
         self.watchdogStallThresholdNs = max(1_000_000, watchdogStallThresholdNs)
         self.watchdogNowNs = watchdogNowNs
         self.watchdogCallbackCount = watchdogCallbackCount
+        self.preferredRecheckIntervalNs = max(5_000_000, preferredRecheckIntervalNs)
         self.rtStateBox = RTStateBox(
             sampleRate: Self.clientFormat.sampleRate,
             channels: Int32(Self.clientFormat.channels),
@@ -664,6 +686,7 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     private func teardownOnControlQueue() {
         hasPull = false
         suppressDrainForCommit = false
+        stopPreferredRecheckTimerOnControlQueue()
         stopWatchdogOnControlQueue()
         stopDrainTimerIfActiveOnControlQueue(emitWillStop: false)
 
@@ -1566,7 +1589,11 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         }
 
         if snap.isTornDown {
+            stopPreferredRecheckTimerOnControlQueue()
             return false
+        }
+        defer {
+            syncPreferredRecheckTimerOnControlQueue()
         }
         // R2: Process any queued event/command/result before deciding or publishing.
         if snap.hasPendingItems || snap.hasPendingWorkerResults {
@@ -1641,7 +1668,8 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                 if let wdFail {
                     controller.failedDescriptor = FailedDescriptorRecord(
                         serviceGeneration: serviceGen,
-                        deviceID: wdFail.deviceID
+                        deviceID: wdFail.deviceID,
+                        failedWhileUsable: true
                     )
                     syncDrainTimerOnControlQueue()
                     return false
@@ -1755,6 +1783,7 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         }
 
         if desc.deviceID != active.descriptor.deviceID
+            || desc.uid != active.descriptor.uid
             || desc.sampleRate != active.descriptor.sampleRate
             || desc.bufferFrameSize != active.descriptor.bufferFrameSize {
             // Live rebuild required: invoke deterministic pre-rebuild hook, then atomically verify
@@ -1959,9 +1988,11 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                 if published {
                     controller.pendingFailureCheck = nil
                     controller.clearSessionTracking()
+                    let usableAtFailure = discovery.descriptor.map { Self.isValidCapabilities($0) } ?? false
                     controller.failedDescriptor = FailedDescriptorRecord(
                         serviceGeneration: serviceGen,
-                        deviceID: pendingFailure.deviceID
+                        deviceID: pendingFailure.deviceID,
+                        failedWhileUsable: usableAtFailure
                     )
                     return false
                 }
@@ -2099,6 +2130,7 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                 && openInFlight.serviceGeneration == serviceGen
                 && openInFlight.eventGeneration == eventGen
                 && openInFlight.descriptor.deviceID == desc.deviceID
+                && openInFlight.descriptor.uid == desc.uid
                 && openInFlight.descriptor.sampleRate == desc.sampleRate
                 && openInFlight.descriptor.bufferFrameSize == desc.bufferFrameSize {
                 // Current open attempt for this exact descriptor is already running.
@@ -2162,7 +2194,8 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                     if published {
                         controller.failedDescriptor = FailedDescriptorRecord(
                             serviceGeneration: serviceGen,
-                            deviceID: desc.deviceID
+                            deviceID: desc.deviceID,
+                            failedWhileUsable: Self.isValidCapabilities(desc)
                         )
                         return false
                     }
@@ -2190,9 +2223,14 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             if let failed = controller.failedDescriptor,
                failed.serviceGeneration == serviceGen,
                failed.deviceID == desc.deviceID {
-                deviceWatch.clearInstalled()
-                controller.confirmedLiveness = nil
-                return false
+                if failed.failedWhileUsable {
+                    deviceWatch.clearInstalled()
+                    controller.confirmedLiveness = nil
+                    return false
+                }
+                // Device previously failed only because its capabilities were unreadable/invalid;
+                // now it is usable (`Self.isValidCapabilities(desc)`), so allow recovery.
+                controller.failedDescriptor = nil
             }
         } else {
             controller.reportedReturn = nil
@@ -2426,11 +2464,11 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         )
 
         let backend = self.backend
-        let requiredUID = Self.requiredDeviceUID
+        let preferredUIDs = self.preferredDeviceUIDs
         let completion = makeProbeCompletionSignalOnControlQueue()
 
         probeQueue.async { [weak self] in
-            let descriptor = backend.findDevice(exactUID: requiredUID)
+            let descriptor = backend.findDevice(orderedUIDs: preferredUIDs)
             if let descriptor, descriptor.isAlive {
                 let preWatchHook = self?.machineLock.withLock { $0.testingBeforePreOpenWatchHook }
                 preWatchHook?(descriptor.deviceID)
@@ -2598,7 +2636,8 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
         let backend = self.backend
         let rtStateBox = self.rtStateBox
         let openQueue = self.openQueue
-        let requiredUID = Self.requiredDeviceUID
+        let preferredUIDs = self.preferredDeviceUIDs
+        let requiredUID = descriptor.uid
         let clientFormat = Self.clientFormat
 
         openQueue.async { [weak self] in
@@ -2716,7 +2755,7 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
             }
 
             let postStartBoundID = unit.readBoundDeviceID()
-            let liveDescriptor = backend.findDevice(exactUID: requiredUID)
+            let liveDescriptor = backend.findDevice(orderedUIDs: preferredUIDs)
 
             guard checkStillValid() else {
                 unitResource.dispose()
@@ -2747,13 +2786,26 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
                 return
             }
 
-            if live.sampleRate != descriptor.sampleRate || live.bufferFrameSize != descriptor.bufferFrameSize {
+            let expectedBufferFrames = unit.deviceBufferFrames > 0 ? unit.deviceBufferFrames : descriptor.bufferFrameSize
+            if live.sampleRate != descriptor.sampleRate || live.bufferFrameSize != expectedBufferFrames {
                 unitResource.dispose()
                 deliverOutcome(.needsRebuild)
                 return
             }
 
-            deliverOutcome(.readyToCommit(unitResource: unitResource, descriptor: descriptor))
+            let committedDescriptor = AudioDeviceDescriptor(
+                deviceID: descriptor.deviceID,
+                uid: descriptor.uid,
+                isAlive: descriptor.isAlive,
+                outputChannels: descriptor.outputChannels,
+                sampleRate: descriptor.sampleRate,
+                streamFormatValid: descriptor.streamFormatValid,
+                bufferFrameSize: expectedBufferFrames,
+                deviceLatencyFrames: descriptor.deviceLatencyFrames,
+                safetyOffsetFrames: descriptor.safetyOffsetFrames,
+                streamLatencyFrames: descriptor.streamLatencyFrames
+            )
+            deliverOutcome(.readyToCommit(unitResource: unitResource, descriptor: committedDescriptor))
         }
     }
 
@@ -2969,10 +3021,120 @@ public final class BlackHoleOutput: LoopbackOutput, @unchecked Sendable {
     }
 
     private static func isValidCapabilities(_ descriptor: AudioDeviceDescriptor) -> Bool {
-        descriptor.isAlive
-            && descriptor.outputChannels >= 2
-            && descriptor.sampleRate > 0
-            && descriptor.streamFormatValid
+        KnownOutputDevices.isUsable(descriptor)
+    }
+
+    // MARK: - Bounded Preferred-Device Recovery Recheck (Fallback / Unavailable Only)
+
+    internal var testingIsPreferredRecheckArmed: Bool {
+        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
+            return preferredRecheckTimer != nil
+        }
+        return controlQueue.sync { preferredRecheckTimer != nil }
+    }
+
+    private func shouldRunPreferredRecheckOnControlQueue() -> Bool {
+        let primaryUID = preferredDeviceUIDs.first
+        return machineLock.withLock { m in
+            guard !m.isTornDown, m.wanted else { return false }
+            switch m.phase {
+            case .running(let active):
+                guard let primaryUID else { return false }
+                return active.descriptor.uid != primaryUID
+            case .deviceMissing, .failed:
+                return true
+            case .stopped, .starting, .detachingRunningLoss:
+                return false
+            }
+        }
+    }
+
+    private func syncPreferredRecheckTimerOnControlQueue() {
+        guard shouldRunPreferredRecheckOnControlQueue() else {
+            stopPreferredRecheckTimerOnControlQueue()
+            return
+        }
+        guard preferredRecheckTimer == nil else { return }
+
+        let timer = DispatchSource.makeTimerSource(queue: controlQueue)
+        let intervalNs = preferredRecheckIntervalNs
+        let leewayNs = min(UInt64(250_000_000), max(UInt64(1_000_000), intervalNs / 10))
+        timer.schedule(
+            deadline: .now() + .nanoseconds(Int(intervalNs)),
+            repeating: .nanoseconds(Int(intervalNs)),
+            leeway: .nanoseconds(Int(leewayNs))
+        )
+        timer.setEventHandler { [weak self] in
+            self?.handlePreferredRecheckTickOnControlQueue()
+        }
+        preferredRecheckTimer = timer
+        timer.resume()
+    }
+
+    private func stopPreferredRecheckTimerOnControlQueue() {
+        if let timer = preferredRecheckTimer {
+            timer.setEventHandler {}
+            timer.cancel()
+            preferredRecheckTimer = nil
+        }
+    }
+
+    private func handlePreferredRecheckTickOnControlQueue() {
+        guard shouldRunPreferredRecheckOnControlQueue() else {
+            stopPreferredRecheckTimerOnControlQueue()
+            return
+        }
+        guard !preferredRecheckInFlight, controller.inFlightFind == nil else {
+            return
+        }
+
+        let serviceGen = controller.serviceGeneration
+        let backend = self.backend
+        let preferredUIDs = self.preferredDeviceUIDs
+        preferredRecheckInFlight = true
+
+        probeQueue.async { [weak self] in
+            let candidate = backend.findDevice(orderedUIDs: preferredUIDs)
+            guard let self else { return }
+            self.controlQueue.async { [weak self] in
+                guard let self else { return }
+                self.preferredRecheckInFlight = false
+                guard self.controller.serviceGeneration == serviceGen,
+                      self.shouldRunPreferredRecheckOnControlQueue() else {
+                    self.syncPreferredRecheckTimerOnControlQueue()
+                    return
+                }
+                guard let candidate, KnownOutputDevices.isUsable(candidate) else {
+                    return
+                }
+
+                let phase: Phase? = self.machineLock.withLock { m in
+                    guard !m.isTornDown, m.wanted else { return nil }
+                    return m.phase
+                }
+                switch phase {
+                case .running(let active):
+                    if candidate.uid != active.descriptor.uid {
+                        self.enqueueBackendEvent(.deviceListChanged, sourceServiceGeneration: serviceGen)
+                    }
+                case .deviceMissing, .failed:
+                    if let failed = self.controller.failedDescriptor,
+                       failed.serviceGeneration == serviceGen,
+                       failed.deviceID == candidate.deviceID,
+                       failed.failedWhileUsable {
+                        return
+                    }
+                    if let reported = self.controller.reportedReturn,
+                       reported.serviceGeneration == serviceGen,
+                       reported.descriptor.deviceID == candidate.deviceID {
+                        return
+                    }
+                    self.enqueueBackendEvent(.deviceListChanged, sourceServiceGeneration: serviceGen)
+                default:
+                    break
+                }
+            }
+        }
     }
 
     // MARK: - Render Callback Watchdog (controlQueue-only, CLOCK_UPTIME_RAW)

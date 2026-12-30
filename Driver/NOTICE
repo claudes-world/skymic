@@ -1,0 +1,112 @@
+SkyMic Virtual Audio Driver — GPL-3.0 Notice and Attribution
+============================================================
+
+License: GNU General Public License, version 3 only (GPL-3.0-only)
+Full license text: Driver/LICENSE (and Contents/Resources/LICENSE inside SkyMic.driver)
+
+Separate Program Notice (GPL-3.0 Section 5)
+-------------------------------------------
+SkyMic.driver is licensed under GNU General Public License v3.0 (GPL-3.0-only).
+SkyMic.app is a separate program licensed under the license in the repository's
+LICENSE file (Apps/Mac/LICENSE), delivered together in the same installer
+package as an aggregate.
+
+Copyright
+---------
+- Upstream BlackHole source: Copyright (C) 2019-2026 Existential Audio Inc.
+- SkyMic patches, configuration, icon, build scripts, installer, and Mac app:
+  Copyright (C) 2026 Claude's World
+
+Upstream Source & Credits
+-------------------------
+The SkyMic audio driver is built from BlackHole by Existential Audio:
+- Project: https://github.com/ExistentialAudio/BlackHole
+- Support / Donate: https://github.com/sponsors/ExistentialAudio
+- License: GNU General Public License v3.0
+- Pinned release tag: v0.7.3 (annotated tag object 06f447c58a6b252fcea55b6d03e2304c1d82aaa9)
+- Pinned commit hash: fd80bb03a7e64de91f95698acff67168d28ab195
+- Upstream tree location in this repository: Driver/BlackHole/ (verbatim subtree copy)
+
+Only the virtual audio device itself has its own name ("SkyMic"), because
+BlackHole's license asks custom builds not to use the BlackHole name or branding.
+All fixes we make to BlackHole's code are kept as separate patches under
+Driver/patches/ so they can be cleanly offered upstream.
+
+SkyMic also gives thanks to:
+- Sill (https://github.com/Saffsanity/sill, Apache-2.0)
+- Remote Microphone (https://github.com/wherexml/remote-microphone, MIT)
+- WebRTC (https://webrtc.org/, BSD-3-Clause; packaged via LiveKit WebRTC
+  150.7871.10: https://github.com/livekit/webrtc-xcframework/releases/tag/150.7871.10,
+  built by https://github.com/webrtc-sdk/webrtc-build/commit/53945b3410b403cdcd1a96cd691102932d94fae6
+  from https://github.com/webrtc-sdk/webrtc/commit/45da21b2e48019b9b7c4ef158e73aad7cfb7793e;
+  complete license texts live in SkyMic.app/Contents/Resources/)
+
+Notice of Configuration / Modification (GPL-3.0 Section 5)
+----------------------------------------------------------
+Date: 2026-12-30
+
+The SkyMic virtual audio driver (SkyMic.driver, bundle ID do.claude.skymic.driver)
+is a custom-configured, patched, and renamed build of Existential Audio's
+BlackHole v0.7.3, created and modified on 2026-12-30 for SkyMic.
+
+The upstream source files under Driver/BlackHole/ are kept verbatim and unmodified.
+At build time, Driver/build-driver.sh copies Driver/BlackHole/ into a staged build
+directory and cleanly applies the following separate topic patches from
+Driver/patches/ (all dated 2026-12-30):
+1. 0001-bound-device-control-list-enumeration.patch
+   Bound kAudioObjectPropertyControlList sizing and enumeration by device,
+   scope, and pitch-control state.
+2. 0002-fix-plugin-property-buffer-size-checks.patch
+   Fix inverted CFStringRef qualifier size checks on TranslateUIDToBox and
+   TranslateUIDToDevice, and validate ResourceBundle output size against
+   sizeof(CFStringRef).
+3. 0003-retain-box-name-under-state-mutex.patch
+   Retain gBox_Name while holding gPlugIn_StateMutex in GetBoxPropertyData.
+4. 0004-check-ring-buffer-allocation.patch
+   Check ring-buffer calloc before committing StartIO running state and guard
+   DoIOOperation against a NULL ring buffer.
+5. 0005-atomic-controls-and-clock-mutex.patch
+   Make mute and master volume _Atomic (copying volume to a local scalar before
+   vDSP_vsmul) and take gDevice_IOMutex around clock writes outside that mutex,
+   leaving upstream BlackHole_GetZeroTimeStamp unchanged.
+6. 0006-configurable-box-branding-and-strings.patch
+   Make Box name, model, manufacturer, serial, host queue label, and identify
+   log string configurable via preprocessor macros (leaving upstream's default
+   plug-in manufacturer unchanged).
+7. 0007-reset-ring-state-and-lock-stop-check.patch
+   Reset ring last-output sample time and clear flag when the first client
+   starts IO and when the last client stops IO, and check StopIO running counts
+   inside gPlugIn_StateMutex.
+
+SkyMic-specific configuration and packaging live beside Driver/BlackHole/:
+- Custom build-time preprocessor configuration (Driver/config.env).
+- Custom CoreAudio AudioServerPlugIn Info.plist (Driver/Info.plist) with SkyMic's
+  own CFBundleIdentifier (do.claude.skymic.driver), CFBundleExecutable (SkyMic),
+  and unique CFPlugInFactories UUID (13891548-E3A0-491C-B157-BF6395F302E0).
+- Original SkyMic driver icon (Driver/SkyMic.icns).
+- Custom build and packaging scripts (Driver/build-driver.sh,
+  scripts/build-mac-installer.sh, Driver/installer/skymic-pkg-helper.c).
+
+Trademark and Branding Notice
+-----------------------------
+This build is NOT an official Existential Audio Inc. BlackHole distribution and
+is not endorsed by Existential Audio Inc. In compliance with BlackHole's LICENSE,
+the built SkyMic.driver bundle and SkyMic installers do not use the BlackHole
+name, logo, artwork, trademarks, or branding (only the internal C CFPlugIn
+factory symbol _BlackHole_Create remains in the binary export table).
+
+No Warranty
+-----------
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License v3.0 for more details.
+
+Corresponding Source (GPL-3.0 Section 6)
+----------------------------------------
+Source for both SkyMic.driver and SkyMic.app at the exact release tag:
+  {{CORRESPONDING_SOURCE_URL}}
+
+LiveKit WebRTC build (version 150.7871.10) used by SkyMic.app:
+  https://github.com/livekit/webrtc-xcframework/releases/tag/150.7871.10
+  https://github.com/webrtc-sdk/webrtc-build/commit/53945b3410b403cdcd1a96cd691102932d94fae6
+  https://github.com/webrtc-sdk/webrtc/commit/45da21b2e48019b9b7c4ef158e73aad7cfb7793e

@@ -149,7 +149,7 @@ public struct PairingView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                TextField("100.100.42.8 or 100.100.42.8:47611", text: $addressDraft)
+                TextField("100.100.42.8:47611", text: $addressDraft)
                     .font(.body.monospaced())
                     .keyboardType(.asciiCapable)
                     .textInputAutocapitalization(.never)

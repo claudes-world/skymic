@@ -136,6 +136,64 @@ final class iPadStateRenderTests: XCTestCase {
         XCTAssertEqual(renderedCount, 68)
     }
 
+    func testRenderPausedAndMutedAppSnapshot() throws {
+        let outputDir: URL
+        let keepOutput: Bool
+        if let configured = ProcessInfo.processInfo.environment["SKYMIC_R04C_SHOTS_DIR"],
+           !configured.isEmpty
+        {
+            outputDir = URL(fileURLWithPath: configured, isDirectory: true)
+            keepOutput = true
+        } else {
+            outputDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("skymic-r04c-ipad-\(UUID().uuidString)", isDirectory: true)
+            keepOutput = false
+        }
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        defer {
+            if !keepOutput {
+                try? FileManager.default.removeItem(at: outputDir)
+            }
+        }
+
+        let pausedMutedModel = iPadSenderModel(
+            pairedMac: SenderStateCatalog.pairedMac,
+            wanted: true,
+            muted: true,
+            everConnected: true,
+            capture: .interrupted(""),
+            connectionPhase: .connected,
+            activeLink: ActiveLinkSnapshot(
+                committed: true,
+                iceConnected: true,
+                dtlsConnected: true,
+                boundaryMatches: true,
+                selectedByMac: true,
+                macOutputAvailable: true,
+                healthy: true,
+                hasHealthReport: true,
+                lastAudioReportAgeMs: nil
+            ),
+            networkQuality: SenderStateCatalog.goodNetwork
+        )
+        XCTAssertFalse(pausedMutedModel.canToggleMuteInApp)
+        XCTAssertEqual(pausedMutedModel.unmuteDisabledReason, "Microphone is paused")
+
+        let hostContainer = try prepareHostContainer()
+        try renderView(
+            LinkedSenderView(model: pausedMutedModel),
+            spec: .ipadDefault,
+            in: hostContainer,
+            to: outputDir.appendingPathComponent("ipad-app-paused-muted.png")
+        )
+        try renderView(
+            LinkedSenderView(model: pausedMutedModel),
+            spec: .iphonePortrait,
+            in: hostContainer,
+            to: outputDir.appendingPathComponent("iphone-app-paused-muted.png")
+        )
+    }
+
     private func prepareHostContainer() throws -> UIViewController {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,

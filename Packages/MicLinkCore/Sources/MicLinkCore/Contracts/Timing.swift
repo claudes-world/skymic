@@ -73,4 +73,8 @@ public enum Timing: Sendable {
     public static let receiverOutputStopDelayMs: UInt64 = 5_000
     public static let receiverRaceHealthAckMaxAgeMs: UInt64 = 1_500
     public static let receiverSnapshotMaxAgeMs: UInt64 = 3_000
+    /// time the Mac waits for the iPad's `state` snapshot to confirm a remote mute request.
+    public static let receiverMuteConfirmTimeoutMs: UInt64 = 3_000
+    /// maximum pipeline drain grace after confirming mute before arriving sound marks mute unknown.
+    public static let receiverMutedAudioGraceMs: UInt64 = 250
 }

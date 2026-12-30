@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+import CMicLinkRT
 import Foundation
 import LiveKitWebRTC
 import MicLinkCore
@@ -58,14 +59,10 @@ public struct RTCLinkConfiguration: Sendable {
     public var interfaceChecker: any BoundaryInterfaceChecking
     /// Optional observer invoked once per link when the negotiated codec is read back from stats.
     public var onNegotiatedCodecLogged: (@Sendable (NegotiatedAudioCodec) -> Void)?
-    /// Upper bound (ns) for control-side quiescence of already-admitted capture deliveries during revocation.
-    public var revocationQuiesceTimeoutNs: UInt64 = LinkAudioAuthorization.defaultRevocationQuiesceTimeoutNs
-    /// Optional reporter invoked if a revocation's bounded quiesce wait exceeds `revocationQuiesceTimeoutNs`.
-    public var onRevocationQuiesceTimeout: (@Sendable (RevocationQuiesceResult) -> Void)?
     /// Internal monotonic nanosecond clock (injectable for deterministic tests; never wall-clock).
-    internal var monotonicClockNs: @Sendable () -> UInt64 = LinkAudioAuthorization.defaultMonotonicClockNs
+    internal var monotonicClockNs: @Sendable () -> UInt64 = { cmic_monotonic_now_ns() }
     /// Monotonic statistics cache lifetime required after revocation before a new collection can count.
-    internal var statsCacheLifetimeNs: UInt64 = LinkAudioAuthorization.defaultStatsCacheLifetimeNs
+    internal var statsCacheLifetimeNs: UInt64 = CaptureRouteMachine.defaultCacheLifetimeNs
     /// Per-request monotonic watchdog bound for native `pc.statistics` completion.
     /// Default 2,000 ms (2 s): in-memory native collection takes < 5 ms under ordinary load (even heavy
     /// scheduling spikes stay well below 2 s), while fitting inside sender verify (3 s) and recovery (5 s) budgets.
@@ -89,6 +86,10 @@ public struct RTCLinkConfiguration: Sendable {
     /// Internal test-only switch reproducing pre-fix `LKRTCRtpReceiver` `isEqual` deduplication
     /// strictly for the alternating before/after benchmark (`true` in production).
     internal var retainReceiverWrappersByIdentity: Bool = true
+    #if DEBUG
+    /// Optional testing hook invoked between consumer allocation and `configureLinkAuthorization` (M1).
+    internal var testingHookBeforeConfigureAuth: (@Sendable (any RouteAudioAuthorizing) -> Void)? = nil
+    #endif
 
     public static var defaultAllowTestControlMessages: Bool {
         #if DEBUG
@@ -140,7 +141,7 @@ private final class RTCLinkDelegateProxy: NSObject,
     LKRTCRtpReceiverDelegate,
     @unchecked Sendable
 {
-    private let invalidated = RTAtomicInt32(0)
+    private let invalidated = CMicAtomicInt32(0)
     private let ownerLock: OSAllocatedUnfairLock<WeakOwnerBox>
 
     private struct WeakOwnerBox {
@@ -264,9 +265,13 @@ public final class RTCLink: @unchecked Sendable {
 
     public let captureAdapter: CaptureDeviceAdapter?
     public let playoutAdapter: PlayoutDeviceAdapter?
-    /// Single authorization object per link owning the verdict "this link may carry audio".
-    public let authorization: LinkAudioAuthorization
-    internal let gate: CaptureAudioGate
+    /// Single-source-of-truth authorization facade owned by this link's RT route worker.
+    private let audioAuth: any RouteAudioAuthorizing
+
+    private enum CloseOrigin {
+        case local
+        case peerInduced
+    }
 
     private let workQueue: DispatchQueue
     private let workQueueKey = DispatchSpecificKey<UInt8>()
@@ -280,16 +285,17 @@ public final class RTCLink: @unchecked Sendable {
         var completionGroup: DispatchGroup?
     }
 
-    private let closeStateAtomic = RTAtomicInt32(RTCLinkCloseState.open.rawValue)
-    /// Set synchronously on explicit local `close(...)`, `deinit`, or local/protocol fail-close
+    private let closeStateAtomic = CMicAtomicInt32(RTCLinkCloseState.open.rawValue)
+    /// Set synchronously on explicit local `close(...)`, `deinit`, `.boundaryViolation`, or watchdog
     /// so queued `.channelOpen`/`.control(...)` events are suppressed immediately, while remaining
-    /// `0` during remote terminal closure so already-accepted controls deliver FIFO before `.closed`.
-    private let suppressQueuedControlEventsAtomic = RTAtomicInt32(0)
+    /// `0` during peer-induced terminal closures (including `.malformed` — `rtclink9` #6) so
+    /// already-accepted controls deliver FIFO before `.closed`.
+    private let suppressQueuedControlEventsAtomic = CMicAtomicInt32(0)
     private let closeLock = OSAllocatedUnfairLock<CloseCoordinator>(initialState: CloseCoordinator())
-    private let gatherOpCounter = RTAtomicInt64(0)
-    private let remoteDescOpCounter = RTAtomicInt64(0)
-    private let gatherCancellationWinCounter = RTAtomicInt32(0)
-    private let remoteDescriptionCancellationWinCounter = RTAtomicInt32(0)
+    private let gatherOpCounter = CMicAtomicInt64(0)
+    private let remoteDescOpCounter = CMicAtomicInt64(0)
+    private let gatherCancellationWinCounter = CMicAtomicInt32(0)
+    private let remoteDescriptionCancellationWinCounter = CMicAtomicInt32(0)
 
     /// Optional testing hook run inside `performTeardown` while in `.closing` state (after audio
     /// revocation and before completion) to deterministically test concurrent `close()` callers.
@@ -423,8 +429,10 @@ public final class RTCLink: @unchecked Sendable {
         var freshnessRetryTimer: DispatchSourceTimer?
         var firstAudioPacketRetryTimer: DispatchSourceTimer?
         var firstAudioPacketCallbackMonotonicNs: UInt64?
+        var firstAudioPacketCollectionClaimed: Bool = false
         var firstAudioPacketFollowUpPending: Bool = false
         var firstAudioPacketRetryUsed: Bool = false
+        var pendingWorkQueueSuspendCount: Int = 0
         var lastStatsReportTimestampUs: Double?
         var lastFreshStatsReportMonotonicNs: UInt64?
         // Single per-peer statistics collector state: at most one native request at a time.
@@ -465,10 +473,9 @@ public final class RTCLink: @unchecked Sendable {
               IPv4Address.isCanonical(boundary.remoteAddress) else {
             throw SignalFailure.boundaryViolation
         }
-        guard let adapter = fanOut.makeAdapter() else {
+        guard let adapter = fanOut.makeAdapter(requiresVerification: true, externalGate: !configuration.requireExplicitGate) else {
             throw SignalFailure.busy
         }
-        adapter.setGate(false)
         do {
             return try RTCLink(
                 id: id,
@@ -495,7 +502,9 @@ public final class RTCLink: @unchecked Sendable {
               IPv4Address.isCanonical(boundary.remoteAddress) else {
             throw SignalFailure.boundaryViolation
         }
-        let adapter = playoutRouter.makeAdapter()
+        guard let adapter = playoutRouter.makeAdapter(requiresVerification: true, externalGate: !configuration.requireExplicitGate) else {
+            throw SignalFailure.busy
+        }
         do {
             return try RTCLink(
                 id: id,
@@ -524,7 +533,7 @@ public final class RTCLink: @unchecked Sendable {
               IPv4Address.isCanonical(boundary.remoteAddress) else {
             throw SignalFailure.boundaryViolation
         }
-        guard let adapter = fanOut.makeAdapter() else {
+        guard let adapter = fanOut.makeAdapter(requiresVerification: true, externalGate: !configuration.requireExplicitGate) else {
             throw SignalFailure.busy
         }
         do {
@@ -553,7 +562,9 @@ public final class RTCLink: @unchecked Sendable {
               IPv4Address.isCanonical(boundary.remoteAddress) else {
             throw SignalFailure.boundaryViolation
         }
-        let adapter = playoutRouter.makeAdapter()
+        guard let adapter = playoutRouter.makeAdapter(requiresVerification: true, externalGate: !configuration.requireExplicitGate) else {
+            throw SignalFailure.busy
+        }
         do {
             return try RTCLink(
                 id: id,
@@ -585,47 +596,45 @@ public final class RTCLink: @unchecked Sendable {
         self.configuration = configuration
         self.captureAdapter = captureAdapter
         self.playoutAdapter = playoutAdapter
-        self.authorization = LinkAudioAuthorization(
-            externalGateEnabled: !configuration.requireExplicitGate,
-            statsCacheLifetimeNs: configuration.statsCacheLifetimeNs,
-            quiesceTimeoutNs: configuration.revocationQuiesceTimeoutNs,
-            onQuiesceTimeout: configuration.onRevocationQuiesceTimeout,
-            monotonicClockNs: configuration.monotonicClockNs
-        )
-        self.gate = captureAdapter?.gate ?? CaptureAudioGate(
-            label: "MicLinkRTC.Link.\(id.uuidString).gate",
-            requiresBoundaryVerification: false,
-            externalGateEnabled: !configuration.requireExplicitGate
-        )
+        let authTarget: any RouteAudioAuthorizing
+        let audioDevice: any LKRTCAudioDevice
+        if let captureAdapter {
+            authTarget = captureAdapter
+            audioDevice = captureAdapter
+        } else if let playoutAdapter {
+            authTarget = playoutAdapter
+            audioDevice = playoutAdapter
+        } else {
+            throw SignalFailure.internalError
+        }
+        self.audioAuth = authTarget
         self.workQueue = DispatchQueue(label: "MicLinkRTC.Link.\(id.uuidString).work")
         self.workQueue.setSpecific(key: workQueueKey, value: 1)
         self.eventQueue = DispatchQueue(label: "MicLinkRTC.Link.\(id.uuidString).events")
         self.eventQueue.setSpecific(key: eventQueueKey, value: 1)
         self.teardownQueue = DispatchQueue(label: "MicLinkRTC.Link.\(id.uuidString).teardown")
         self.teardownQueue.setSpecific(key: teardownQueueKey, value: 1)
-
-        let audioDevice: any LKRTCAudioDevice
-        if let captureAdapter {
-            audioDevice = captureAdapter
-        } else if let playoutAdapter {
-            // Bind the receiver link's LinkAudioAuthorization BEFORE creating WebRTC's factory/ADM
-            // so even an early route can never emit non-zero unverified audio.
-            playoutAdapter.bindLinkAuthorization(authorization)
-            audioDevice = playoutAdapter
-        } else {
-            throw SignalFailure.internalError
-        }
-
         self.stateLock = OSAllocatedUnfairLock(initialState: State())
+
+        // Configure single-source-of-truth authorization on the direction's RT worker BEFORE
+        // creating WebRTC's factory/ADM so zero unauthorized samples can ever leave or play (M1).
+        #if DEBUG
+        configuration.testingHookBeforeConfigureAuth?(authTarget)
+        #endif
+        guard authTarget.configureLinkAuthorization(
+            requiresVerification: true,
+            externalGate: !configuration.requireExplicitGate,
+            cacheLifetimeNs: configuration.statsCacheLifetimeNs,
+            onWorkerUnavailable: { [weak self] in
+                self?.close(reason: .unavailable, emitEvent: true, fromDeinit: false, origin: .peerInduced)
+            }
+        ) else {
+            throw SignalFailure.unavailable
+        }
 
         if skipNativePeerConnection {
             stateLock.withLock { state in
                 state.controlChannelAccepted = (role == .sender)
-            }
-            if let captureAdapter {
-                captureAdapter.bindLinkAuthorization(authorization) { [weak self] open in
-                    self?.setGate(open)
-                }
             }
             return
         }
@@ -700,14 +709,6 @@ public final class RTCLink: @unchecked Sendable {
             state.proxy = proxy
         }
 
-        // Bind the link's single LinkAudioAuthorization onto the sender capture adapter BEFORE
-        // opening any channels so the real-time audio callback reads authorization directly.
-        if let captureAdapter {
-            captureAdapter.bindLinkAuthorization(authorization) { [weak self] open in
-                self?.setGate(open)
-            }
-        }
-
         // Register data channel delegate OFF all locks per RTCDataChannel.h requirements.
         if let localChannel {
             installControlChannelDelegate(localChannel, proxy: proxy)
@@ -715,7 +716,7 @@ public final class RTCLink: @unchecked Sendable {
     }
 
     deinit {
-        close(reason: .cancelled, emitEvent: false, fromDeinit: true)
+        close(reason: .cancelled, emitEvent: false, fromDeinit: true, origin: .local)
     }
 
     // MARK: - Public observable properties
@@ -735,14 +736,8 @@ public final class RTCLink: @unchecked Sendable {
 
     /// Internal fast check that returns true as soon as teardown starts (`.closing` or `.closed`).
     internal var isClosingOrClosed: Bool { closeStateAtomic.load() != RTCLinkCloseState.open.rawValue }
-    public var isBoundaryVerified: Bool { authorization.isBoundaryVerified }
-    public var isAudioGateOpen: Bool {
-        guard authorization.isOpen else { return false }
-        if let captureAdapter {
-            return captureAdapter.isGateOpen
-        }
-        return true
-    }
+    public var isBoundaryVerified: Bool { audioAuth.isBoundaryVerified }
+    public var isAudioGateOpen: Bool { audioAuth.isAudioAuthorized }
     public var isControlChannelOpen: Bool { stateLock.withLock { $0.controlChannelOpen } }
     public var boundaryViolationCount: Int { stateLock.withLock { $0.boundaryViolationCount } }
     public var lastGatherDurationMs: Double? { stateLock.withLock { $0.lastGatherDurationMs } }
@@ -751,7 +746,17 @@ public final class RTCLink: @unchecked Sendable {
     public var lastNegotiatedCodec: NegotiatedAudioCodec? { stateLock.withLock { $0.lastNegotiatedCodec } }
     public var lastStatistics: RTCStatisticsSnapshot? { stateLock.withLock { $0.lastStatistics } }
     public var receivedAudioPackets: UInt64 { stateLock.withLock { $0.lastReportedRxPackets } }
-    public var revocationQuiesceTimeoutCount: Int64 { authorization.quiesceTimeoutCount }
+    internal var currentAuthEpochForTesting: UInt64 { audioAuth.currentAuthEpoch }
+    internal var freshnessDeadlineNsForTesting: UInt64 { audioAuth.freshnessDeadlineNs }
+    internal var isPermanentlyRevokedForTesting: Bool { audioAuth.isPermanentlyRevoked }
+    internal func suspendAudioAuthForTesting() {
+        let sSeq = audioAuth.requestSuspendAuthAsync(nowNs: configuration.monotonicClockNs())
+        invalidateOutstandingStatisticsCollector()
+        _ = audioAuth.completeSuspendAuthSync(suspendSeq: sSeq, nowNs: configuration.monotonicClockNs())
+    }
+    internal func beginStatisticsCollectionForTesting() -> StatisticsCollectionToken {
+        audioAuth.beginStatisticsCollection(nowNs: configuration.monotonicClockNs())
+    }
 
     // MARK: - Sender negotiation
 
@@ -1134,39 +1139,26 @@ public final class RTCLink: @unchecked Sendable {
         return workQueue.sync(execute: body)
     }
 
-    /// Sets the external machine gate using an independent monotonic sequence.
-    /// Closing (`false`) sets intent, sequence, and closed word atomically in one critical section
-    /// on the caller's thread before queuing on `workQueue`. Opening (`true`) is applied on
-    /// `workQueue` ONLY if it is still the latest issued request; pending opens before a close are dead.
+    /// Sets the external machine gate on the direction's RT worker using monotonic `gateSeq`.
+    /// Closing (`false`) immediately stops delivery/playout before even reaching the worker, clears
+    /// verification, advances `authEpoch` + `freshnessDeadlineNs`, and invalidates outstanding stats.
     public func setGate(_ open: Bool) {
-        let (seq, entryEpoch) = authorization.beginExternalGateChange(open)
+        let nowNs = configuration.monotonicClockNs()
         if !open {
             invalidateOutstandingStatisticsCollector()
         }
-        authorization.testingHookBeforeApplyExternalGate?(seq, open)
-        let quiesceTimedOut = onWorkQueueSync { () -> Bool in
-            if !open {
-                let qRes = authorization.completeRevocationQuiescence(forEpoch: entryEpoch)
-                if qRes.exceededTimeout {
-                    return true
-                }
+        guard let applied = audioAuth.setExternalGateSyncOutcome(open, nowNs: nowNs) else {
+            if !isClosingOrClosed {
+                close(reason: .unavailable, emitEvent: true, fromDeinit: false, origin: .peerInduced)
             }
-            let applied = authorization.applyExternalGateOnWorkQueue(
-                sequence: seq,
-                open: open,
-                entryEpoch: entryEpoch
-            )
-            if applied && open {
-                if authorization.isOpen {
-                    testingOnMilestone?(.audioGateOpened, DispatchTime.now().uptimeNanoseconds)
-                } else if !authorization.isBoundaryVerified && stateLock.withLock({ !$0.closing && !$0.closed && $0.peerConnectionConnected }) {
-                    scheduleBoundaryVerification()
-                }
-            }
-            return false
+            return
         }
-        if quiesceTimedOut {
-            failClosedOnQuiesceTimeout()
+        if applied && open {
+            if audioAuth.isAudioAuthorized {
+                testingOnMilestone?(.audioGateOpened, DispatchTime.now().uptimeNanoseconds)
+            } else if !audioAuth.isBoundaryVerified && stateLock.withLock({ !$0.closing && !$0.closed && $0.peerConnectionConnected }) {
+                scheduleBoundaryVerification()
+            }
         }
     }
 
@@ -1186,30 +1178,46 @@ public final class RTCLink: @unchecked Sendable {
             return state.dataChannel
         }
         guard let channel, channel.readyState == .open else {
-            close(reason: .unavailable, emitEvent: true, fromDeinit: false, preserveAcceptedControls: true)
+            close(reason: .unavailable, emitEvent: true, fromDeinit: false, origin: .peerInduced)
             return false
         }
 
         let buffer = LKRTCDataBuffer(data: payload, isBinary: false)
         let ok = channel.sendData(buffer)
         if !ok {
-            close(reason: .unavailable, emitEvent: true, fromDeinit: false, preserveAcceptedControls: true)
+            close(reason: .unavailable, emitEvent: true, fromDeinit: false, origin: .peerInduced)
         }
         return ok
     }
 
     /// Re-verifies the local interface index and live selected candidate pair / DTLS state.
-    /// Synchronously revokes authorization (recording a freshness barrier, advancing epoch,
-    /// marking outstanding stats dead, and blocking reauthorization until `workQueue` completes
-    /// quiescence and publishes invalidation) without waiting before enqueueing onto `workQueue`.
+    /// Synchronously suspends authorization without blocking the caller, then synchronizes on
+    /// `workQueue` ahead of any re-verification or invalidation notice.
     public func recheckBoundary() {
         guard !isClosingOrClosed else { return }
-        let inv = authorization.beginRevocationForWorkQueue()
-        invalidateOutstandingStatisticsCollector()
+        let sSeq = beginAuthSuspensionForWorkQueue()
         testingHookBeforeEnqueueRecheckWork?()
         workQueue.async { [weak self] in
-            self?.performBoundaryRecheckOnWorkQueue(expectedEpoch: inv.epoch)
+            self?.performBoundaryRecheckOnWorkQueue(suspendSeq: sSeq)
         }
+    }
+
+    private func beginAuthSuspensionForWorkQueue() -> UInt64 {
+        let nowNs = configuration.monotonicClockNs()
+        stateLock.withLock { $0.pendingWorkQueueSuspendCount += 1 }
+        let sSeq = audioAuth.requestSuspendAuthAsync(nowNs: nowNs)
+        invalidateOutstandingStatisticsCollector()
+        return sSeq
+    }
+
+    private func finishAuthSuspensionOnWorkQueue(suspendSeq: UInt64) -> UInt64? {
+        let res = audioAuth.completeSuspendAuthSync(suspendSeq: suspendSeq, nowNs: configuration.monotonicClockNs())
+        stateLock.withLock { $0.pendingWorkQueueSuspendCount = max(0, $0.pendingWorkQueueSuspendCount - 1) }
+        guard let res else {
+            close(reason: .unavailable, emitEvent: true, fromDeinit: false, origin: .peerInduced)
+            return nil
+        }
+        return res.epoch
     }
 
     /// Immediately gates and closes this link due to external boundary/interface loss.
@@ -1219,14 +1227,10 @@ public final class RTCLink: @unchecked Sendable {
 
     /// Fetches a fresh WebRTC statistics snapshot asynchronously through the single per-peer
     /// statistics collector (one native request at a time).
-    /// Routes the result through the exact same serialized `workQueue` epoch -> monotonic cache-lifetime ->
-    /// boundary -> packet-progress pipeline as periodic polling and verification: returns `nil` whenever
-    /// the verification handler rejects the snapshot (stale epoch, pre-cache-expiry, unverified/uncertainty,
-    /// or confirmed mismatch closing the link).
     public func fetchStatistics() async -> RTCStatisticsSnapshot? {
         guard !isClosingOrClosed else { return nil }
         return await withCheckedContinuation { continuation in
-            let resumed = RTAtomicInt32(0)
+            let resumed = CMicAtomicInt32(0)
             let finish: @Sendable (RTCStatisticsSnapshot?) -> Void = { snapshot in
                 guard resumed.compareExchange(expected: 0, desired: 1) else { return }
                 continuation.resume(returning: snapshot)
@@ -1248,37 +1252,21 @@ public final class RTCLink: @unchecked Sendable {
     }
 
     /// Race-free, idempotent teardown with explicit `.open` -> `.closing` -> `.closed` states.
-    ///
-    /// - Synchronously revokes BOTH audio paths (sender capture and receiver device playout) before
-    ///   anything else on the caller's thread.
-    /// - All external concurrent callers wait for ONE shared completion that finishes ONLY after
-    ///   all callbacks (`workQueue`, `eventQueue`, audio adapters, WebRTC delegates) are quiet and
-    ///   all resources are disposed.
-    /// - Calling `close()` from inside any callback of the link itself (`onEvent`, `workQueue`,
-    ///   `interfaceChecker`, `onNegotiatedCodecLogged`, etc.) runs teardown asynchronously off the
-    ///   callback queue without waiting on itself, preventing deadlock.
     public func close(reason: SignalFailure = .cancelled) {
-        close(reason: reason, emitEvent: true, fromDeinit: false, quiesceAlreadyTimedOut: false)
-    }
-
-    private func failClosedOnQuiesceTimeout() {
-        close(reason: .unavailable, emitEvent: true, fromDeinit: false, quiesceAlreadyTimedOut: true)
+        close(reason: reason, emitEvent: true, fromDeinit: false, origin: .local)
     }
 
     private func close(
         reason: SignalFailure,
         emitEvent: Bool,
         fromDeinit: Bool,
-        quiesceAlreadyTimedOut: Bool = false,
-        preserveAcceptedControls: Bool = false
+        origin: CloseOrigin
     ) {
-        // Step 1: Synchronously revoke BOTH audio paths (sender capture AND receiver device playout)
-        // and invalidate the WebRTC delegate proxy BEFORE anything else on every caller's thread.
-        if !preserveAcceptedControls {
+        // Step 1: Irreversible atomic revocation + delegate proxy invalidation BEFORE anything else.
+        if origin == .local {
             suppressQueuedControlEventsAtomic.store(1)
         }
-        _ = authorization.revoke(permanent: true, quiesce: false)
-        _ = captureAdapter?.gate.closeAndAdvanceGenerationSynchronously()
+        audioAuth.revokeAtomically()
         let proxyToInvalidate = stateLock.withLock { state -> RTCLinkDelegateProxy? in
             if state.inFlightStatsRequest != nil {
                 state.inFlightStatsRequest?.dead = true
@@ -1320,26 +1308,18 @@ public final class RTCLink: @unchecked Sendable {
 
         case .waitForCompletion(let group):
             if inCallback || fromDeinit {
-                // We are inside a callback that teardown is waiting to drain; do NOT deadlock on ourselves!
-                // Both audio paths were already synchronously revoked above.
                 return
             }
             group.wait()
 
         case .runTeardown(let group):
-            // Synchronously cancel any live outstanding negotiation waiters right on `.open -> .closing`
-            // so cancellation wins atomically before any queued completion can settle on `workQueue`.
             cancelOutstandingNegotiationWaiters(reason: reason)
             if inCallback {
-                // Called from a callback of the link itself (`onEvent`, `workQueue`, etc.):
-                // dispatch teardown to `teardownQueue` so the callback unwinds cleanly and teardown
-                // can drain `workQueue` and `eventQueue` without deadlocking!
                 teardownQueue.async {
                     self.performTeardown(
                         reason: reason,
                         emitEvent: emitEvent,
                         fromDeinit: false,
-                        quiesceAlreadyTimedOut: quiesceAlreadyTimedOut,
                         completionGroup: group
                     )
                 }
@@ -1348,7 +1328,6 @@ public final class RTCLink: @unchecked Sendable {
                     reason: reason,
                     emitEvent: emitEvent,
                     fromDeinit: fromDeinit,
-                    quiesceAlreadyTimedOut: quiesceAlreadyTimedOut,
                     completionGroup: group
                 )
             }
@@ -1407,18 +1386,9 @@ public final class RTCLink: @unchecked Sendable {
         reason: SignalFailure,
         emitEvent: Bool,
         fromDeinit: Bool,
-        quiesceAlreadyTimedOut: Bool,
         completionGroup: DispatchGroup
     ) {
-        // Re-assert synchronous permanent revocation and wait boundedly (once) for admitted deliveries.
-        let quiesceTimedOut: Bool
-        if quiesceAlreadyTimedOut {
-            _ = authorization.revoke(permanent: true, quiesce: false)
-            quiesceTimedOut = true
-        } else {
-            let rev = authorization.revoke(permanent: true, quiesce: true)
-            quiesceTimedOut = rev.quiesce.exceededTimeout
-        }
+        audioAuth.revokeAtomically()
         cancelOutstandingNegotiationWaiters(reason: reason)
 
         let resources = stateLock.withLockUnchecked { state -> (
@@ -1494,38 +1464,48 @@ public final class RTCLink: @unchecked Sendable {
         // before resource disposal / completion) to verify concurrent `close()` callers wait.
         testingHookDuringTeardownBeforeFinish?()
 
-        // 2. Atomically retire BOTH audio adapters and hand off to their single background
-        //    reclaimers (retaining `factory` until drained) BEFORE closing WebRTC PeerConnection (R1–R3).
-        if let captureAdapter {
-            captureAdapter.retireAndDetach(
-                synchronouslyReconcileSink: !quiesceTimedOut,
-                retainUntilReclaimed: resources.factory
-            )
-        } else {
-            gate.retireSynchronously()
-        }
-        playoutAdapter?.retireAndDetach(retainUntilReclaimed: resources.factory)
+        // 2. Retire audio adapter on its RT worker (between two 10 ms frames, S3) retaining factory.
+        //    If the worker wait timed out during a stall, run native teardown independently on the
+        //    concurrent `detachedTeardownQueue` so callers and failure
+        //    notifications never block behind WebRTC's media lock.
+        let pcBox = SendableBox(resources.pc)
+        let dcBox = SendableBox(resources.dc)
+        let trackBox = SendableBox(resources.audioTrack)
+        let receiversBox = SendableBox(resources.receivers)
+        let factoryBox = SendableBox(resources.factory)
+        let retireTimedOut = audioAuth.retireAndDetach(
+            retainUntilReleased: resources.factory
+        )
 
-        // 3. Detach audio track/senders and tear down WebRTC objects OFF all locks in safe native order:
-        //    track disable & detach -> delegates nil -> dataChannel close -> peerConnection close -> release PC -> release Factory.
-        resources.audioTrack?.isEnabled = false
-        if let pc = resources.pc {
-            for sender in pc.senders where sender.track?.kind == kLKRTCMediaStreamTrackKindAudio {
-                sender.track = nil
-                _ = pc.removeTrack(sender)
+        if retireTimedOut {
+            RouteUtilityQueues.detachedTeardownQueue.async {
+                trackBox.value?.isEnabled = false
+                for r in receiversBox.value { r.delegate = nil }
+                dcBox.value?.delegate = nil
+                dcBox.value?.close()
+                pcBox.value?.delegate = nil
+                pcBox.value?.close()
+                withExtendedLifetime(factoryBox.value) {}
             }
+        } else {
+            // Normal ordered teardown OFF all locks: track -> delegates nil -> dc close -> pc close -> release PC -> release Factory.
+            resources.audioTrack?.isEnabled = false
+            if let pc = resources.pc {
+                for sender in pc.senders where sender.track?.kind == kLKRTCMediaStreamTrackKindAudio {
+                    sender.track = nil
+                    _ = pc.removeTrack(sender)
+                }
+            }
+            for receiver in resources.receivers {
+                receiver.delegate = nil
+            }
+            resources.dc?.delegate = nil
+            resources.dc?.close()
+            resources.pc?.delegate = nil
+            resources.pc?.close()
+            _ = resources.pc
+            withExtendedLifetime(resources.factory) {}
         }
-        for receiver in resources.receivers {
-            receiver.delegate = nil
-        }
-        resources.dc?.delegate = nil
-        resources.dc?.close()
-        resources.pc?.delegate = nil
-        resources.pc?.close()
-
-        // Explicitly release PeerConnection before Factory so native threads outlive PC destruction.
-        _ = resources.pc
-        withExtendedLifetime(resources.factory) {}
 
         // 4. Quiesce `workQueue` so no queued handler remains running.
         if DispatchQueue.getSpecific(key: workQueueKey) == nil {
@@ -1620,7 +1600,7 @@ public final class RTCLink: @unchecked Sendable {
         _ snapshot: RTCStatisticsSnapshot,
         collection: StatisticsCollectionToken? = nil
     ) {
-        let token = collection ?? authorization.beginStatisticsCollection()
+        let token = collection ?? audioAuth.beginStatisticsCollection(nowNs: configuration.monotonicClockNs())
         workQueue.sync {
             _ = handleStatisticsResultOnWorkQueue(snapshot, collection: token, retryIfStale: true)
         }
@@ -1633,7 +1613,7 @@ public final class RTCLink: @unchecked Sendable {
         _ snapshot: RTCStatisticsSnapshot,
         collection: StatisticsCollectionToken? = nil
     ) {
-        let token = collection ?? authorization.beginStatisticsCollection()
+        let token = collection ?? audioAuth.beginStatisticsCollection(nowNs: configuration.monotonicClockNs())
         workQueue.sync {
             _ = handleStatisticsResultOnWorkQueue(snapshot, collection: token, retryIfStale: false)
         }
@@ -1815,14 +1795,9 @@ public final class RTCLink: @unchecked Sendable {
     fileprivate func enqueueIceConnectionStateChange(_ newState: LKRTCIceConnectionState) {
         guard !isClosingOrClosed else { return }
         let isConnected = (newState == .connected || newState == .completed)
-        let invEpoch: UInt64? = isConnected
-            ? nil
-            : authorization.beginRevocationForWorkQueue().epoch
-        if !isConnected {
-            invalidateOutstandingStatisticsCollector()
-        }
+        let suspendSeq: UInt64? = isConnected ? nil : beginAuthSuspensionForWorkQueue()
         workQueue.async { [weak self] in
-            self?.handleIceConnectionStateOnWorkQueue(newState, invalidationEpoch: invEpoch)
+            self?.handleIceConnectionStateOnWorkQueue(newState, suspendSeq: suspendSeq)
         }
     }
 
@@ -1832,14 +1807,9 @@ public final class RTCLink: @unchecked Sendable {
         if isConnected {
             testingOnMilestone?(.dtlsConnected, DispatchTime.now().uptimeNanoseconds)
         }
-        let invEpoch: UInt64? = isConnected
-            ? nil
-            : authorization.beginRevocationForWorkQueue().epoch
-        if !isConnected {
-            invalidateOutstandingStatisticsCollector()
-        }
+        let suspendSeq: UInt64? = isConnected ? nil : beginAuthSuspensionForWorkQueue()
         workQueue.async { [weak self] in
-            self?.handlePeerConnectionStateOnWorkQueue(newState, invalidationEpoch: invEpoch)
+            self?.handlePeerConnectionStateOnWorkQueue(newState, suspendSeq: suspendSeq)
         }
     }
 
@@ -1853,17 +1823,14 @@ public final class RTCLink: @unchecked Sendable {
     fileprivate func enqueueSelectedCandidatePairChange(localSDP: String, remoteSDP: String) {
         guard !isClosingOrClosed else { return }
         testingOnMilestone?(.pairSelected, DispatchTime.now().uptimeNanoseconds)
-        // Any candidate pair change revokes authorization and records a freshness deadline SYNCHRONOUSLY
-        // without blocking WebRTC's signaling thread; workQueue completes bounded quiescence and
-        // publishes invalidation ahead of reauthorization.
-        let inv = authorization.beginRevocationForWorkQueue()
-        invalidateOutstandingStatisticsCollector()
+        let wasVerified = audioAuth.isBoundaryVerified
+        let suspendSeq = beginAuthSuspensionForWorkQueue()
         workQueue.async { [weak self] in
             self?.handleSelectedCandidatePairOnWorkQueue(
                 localSDP: localSDP,
                 remoteSDP: remoteSDP,
-                expectedEpoch: inv.epoch,
-                wasVerifiedBeforeChange: inv.wasVerified
+                suspendSeq: suspendSeq,
+                wasVerifiedBeforeChange: wasVerified
             )
         }
     }
@@ -1871,9 +1838,6 @@ public final class RTCLink: @unchecked Sendable {
     fileprivate func handleIncomingDataChannelOnSignalingThread(_ channel: LKRTCDataChannel) {
         guard !isClosingOrClosed else { return }
 
-        // Strictly validate incoming wire-protocol control channel metadata on Receiver:
-        // must be reliable (both maxRetransmits and maxPacketLifeTime unset == UInt16.max),
-        // ordered, in-band (not negotiated), label "ctl", empty protocol.
         guard role == .receiver,
               channel.label == "ctl",
               channel.isOrdered,
@@ -1881,8 +1845,9 @@ public final class RTCLink: @unchecked Sendable {
               channel.maxPacketLifeTime == UInt16.max,
               channel.protocol.isEmpty,
               !channel.isNegotiated else {
+            // rtclink9 peer-induced protocol error preserves already-accepted controls FIFO.
             workQueue.async { [weak self] in
-                self?.close(reason: .malformed)
+                self?.close(reason: .malformed, emitEvent: true, fromDeinit: false, origin: .peerInduced)
             }
             return
         }
@@ -1897,14 +1862,13 @@ public final class RTCLink: @unchecked Sendable {
         }
 
         guard accepted, let proxy else {
-            // Unexpected duplicate data channel.
+            // rtclink9 duplicate channel is peer-induced; preserve already-accepted controls.
             workQueue.async { [weak self] in
-                self?.close(reason: .malformed)
+                self?.close(reason: .malformed, emitEvent: true, fromDeinit: false, origin: .peerInduced)
             }
             return
         }
 
-        // Register delegate OFF all locks per RTCDataChannel.h, then immediately read readyState.
         installControlChannelDelegate(channel, proxy: proxy)
     }
 
@@ -1939,7 +1903,7 @@ public final class RTCLink: @unchecked Sendable {
 
     fileprivate func enqueueDataChannelStateChange(_ state: LKRTCDataChannelState, from channel: LKRTCDataChannel? = nil) {
         guard !isClosingOrClosed else { return }
-        let channelBox = RTUncheckedSendable(channel)
+        let channelBox = SendableBox(channel)
         workQueue.async { [weak self] in
             self?.handleDataChannelStateOnWorkQueue(state, from: channelBox.value)
         }
@@ -1947,7 +1911,7 @@ public final class RTCLink: @unchecked Sendable {
 
     fileprivate func enqueueDataChannelMessage(data: Data, isBinary: Bool, from channel: LKRTCDataChannel? = nil) {
         guard !isClosingOrClosed else { return }
-        let channelBox = RTUncheckedSendable(channel)
+        let channelBox = SendableBox(channel)
         workQueue.async { [weak self] in
             self?.handleDataChannelMessageOnWorkQueue(data: data, isBinary: isBinary, from: channelBox.value)
         }
@@ -1977,6 +1941,11 @@ public final class RTCLink: @unchecked Sendable {
                 state.firstAudioPacketFollowUpPending = true
             }
             guard state.peerConnectionConnected else { return false }
+            // rtclink9 claim first-packet collection at most once per link once connected.
+            guard !state.firstAudioPacketCollectionClaimed else {
+                return false
+            }
+            state.firstAudioPacketCollectionClaimed = true
             state.pollPending = true
             return true
         }
@@ -1989,23 +1958,16 @@ public final class RTCLink: @unchecked Sendable {
 
     private func handleIceConnectionStateOnWorkQueue(
         _ newState: LKRTCIceConnectionState,
-        invalidationEpoch: UInt64?
+        suspendSeq: UInt64?
     ) {
         guard !isClosingOrClosed else { return }
         let isConnected = (newState == .connected || newState == .completed)
         let isCompleted = (newState == .completed)
 
-        if !isConnected, let invEpoch = invalidationEpoch {
-            // Complete control-side bounded quiescence of already-admitted deliveries BEFORE
-            // declaring the boundary transition complete; fail closed permanently on timeout.
-            let qRes = authorization.completeRevocationQuiescence(
-                forEpoch: invEpoch,
-                clearsWorkQueueRevocation: true
-            )
-            if qRes.exceededTimeout {
-                failClosedOnQuiesceTimeout()
-                return
-            }
+        var invEpoch: UInt64?
+        if !isConnected, let sSeq = suspendSeq {
+            guard let ep = finishAuthSuspensionOnWorkQueue(suspendSeq: sSeq) else { return }
+            invEpoch = ep
         }
 
         let snapshot = stateLock.withLock { state -> (peerConnReady: Bool, dtlsConnected: Bool) in
@@ -2019,11 +1981,11 @@ public final class RTCLink: @unchecked Sendable {
         }
 
         if newState == .failed {
-            close(reason: .unavailable, emitEvent: true, fromDeinit: false, preserveAcceptedControls: true)
+            close(reason: .unavailable, emitEvent: true, fromDeinit: false, origin: .peerInduced)
             return
         }
 
-        if !isConnected, let invEpoch = invalidationEpoch {
+        if !isConnected, let invEpoch {
             publishInvalidationNoticeIfUnsupersededOnWorkQueue(
                 forEpoch: invEpoch,
                 iceConnected: false,
@@ -2036,20 +1998,15 @@ public final class RTCLink: @unchecked Sendable {
 
     private func handlePeerConnectionStateOnWorkQueue(
         _ newState: LKRTCPeerConnectionState,
-        invalidationEpoch: UInt64?
+        suspendSeq: UInt64?
     ) {
         guard !isClosingOrClosed else { return }
         let isConnected = (newState == .connected)
 
-        if !isConnected, let invEpoch = invalidationEpoch {
-            let qRes = authorization.completeRevocationQuiescence(
-                forEpoch: invEpoch,
-                clearsWorkQueueRevocation: true
-            )
-            if qRes.exceededTimeout {
-                failClosedOnQuiesceTimeout()
-                return
-            }
+        var invEpoch: UInt64?
+        if !isConnected, let sSeq = suspendSeq {
+            guard let ep = finishAuthSuspensionOnWorkQueue(suspendSeq: sSeq) else { return }
+            invEpoch = ep
         }
 
         let iceConnected = stateLock.withLock { state -> Bool in
@@ -2061,11 +2018,11 @@ public final class RTCLink: @unchecked Sendable {
         }
 
         if newState == .failed {
-            close(reason: .unavailable, emitEvent: true, fromDeinit: false, preserveAcceptedControls: true)
+            close(reason: .unavailable, emitEvent: true, fromDeinit: false, origin: .peerInduced)
             return
         }
 
-        if !isConnected, let invEpoch = invalidationEpoch {
+        if !isConnected, let invEpoch {
             publishInvalidationNoticeIfUnsupersededOnWorkQueue(
                 forEpoch: invEpoch,
                 iceConnected: iceConnected,
@@ -2117,13 +2074,14 @@ public final class RTCLink: @unchecked Sendable {
     private func handleSelectedCandidatePairOnWorkQueue(
         localSDP: String,
         remoteSDP: String,
-        expectedEpoch: UInt64,
+        suspendSeq: UInt64,
         wasVerifiedBeforeChange: Bool
     ) {
         guard !isClosingOrClosed else { return }
 
         guard let local = ParsedICECandidate.parse(localSDP, requireAttributePrefix: false),
               let remote = ParsedICECandidate.parse(remoteSDP, requireAttributePrefix: false) else {
+            stateLock.withLock { $0.pendingWorkQueueSuspendCount = max(0, $0.pendingWorkQueueSuspendCount - 1) }
             recordBoundaryViolationAndClose()
             return
         }
@@ -2163,10 +2121,7 @@ public final class RTCLink: @unchecked Sendable {
         }
 
         if pair.violates(policy: snapshot.policy) {
-            // Zero grace period: any confirmed selected candidate pair
-            // violating the role-specific boundary policy immediately gates, counts, and closes
-            // through the common bounded close path preserving `.boundaryViolation`.
-            // (Note: `didChangeLocalCandidate` only fires for selected candidate pairs, never unselected checks.)
+            stateLock.withLock { $0.pendingWorkQueueSuspendCount = max(0, $0.pendingWorkQueueSuspendCount - 1) }
             emitObservedMismatchTransport(pair: pair)
             recordBoundaryViolationAndClose()
             return
@@ -2176,21 +2131,13 @@ public final class RTCLink: @unchecked Sendable {
             localAddress: boundary.localAddress,
             interfaceIndex: boundary.localInterfaceIndex
         ) else {
+            stateLock.withLock { $0.pendingWorkQueueSuspendCount = max(0, $0.pendingWorkQueueSuspendCount - 1) }
             emitObservedMismatchTransport(pair: pair)
             recordBoundaryViolationAndClose()
             return
         }
 
-        // Complete control-side bounded quiescence of already-admitted deliveries BEFORE
-        // declaring the pair-change boundary transition complete; fail closed permanently on timeout.
-        let qRes = authorization.completeRevocationQuiescence(
-            forEpoch: expectedEpoch,
-            clearsWorkQueueRevocation: true
-        )
-        if qRes.exceededTimeout {
-            failClosedOnQuiesceTimeout()
-            return
-        }
+        guard let expectedEpoch = finishAuthSuspensionOnWorkQueue(suspendSeq: suspendSeq) else { return }
 
         publishInvalidationNoticeIfUnsupersededOnWorkQueue(
             forEpoch: expectedEpoch,
@@ -2198,8 +2145,7 @@ public final class RTCLink: @unchecked Sendable {
             dtlsConnected: snapshot.dtlsConnected
         )
 
-        // Pair matches boundary so far; once DTLS is connected, re-verify via stats at the new generation.
-        if (snapshot.peerConnConnected || snapshot.wasVerified) && authorization.currentEpoch == expectedEpoch {
+        if (snapshot.peerConnConnected || snapshot.wasVerified) && audioAuth.currentAuthEpoch == expectedEpoch {
             scheduleBoundaryVerification()
         }
     }
@@ -2250,9 +2196,7 @@ public final class RTCLink: @unchecked Sendable {
             stateLock.withLock { state in
                 state.controlChannelOpen = false
             }
-            // Close on every terminal channel closure while preserving FIFO delivery of
-            // already-accepted `.channelOpen` and `.control(...)` events.
-            close(reason: .unavailable, emitEvent: true, fromDeinit: false, preserveAcceptedControls: true)
+            close(reason: .unavailable, emitEvent: true, fromDeinit: false, origin: .peerInduced)
         default:
             break
         }
@@ -2265,7 +2209,8 @@ public final class RTCLink: @unchecked Sendable {
     ) {
         guard !isClosingOrClosed, isAcceptedControlChannel(channel) else { return }
         guard !isBinary else {
-            close(reason: .malformed)
+            // rtclink9 peer-induced malformed message preserves already-accepted controls FIFO.
+            close(reason: .malformed, emitEvent: true, fromDeinit: false, origin: .peerInduced)
             return
         }
 
@@ -2275,7 +2220,8 @@ public final class RTCLink: @unchecked Sendable {
         do {
             decoded = try codec.decode(data, direction: expectedDirection)
         } catch {
-            close(reason: .malformed)
+            // rtclink9 peer-induced malformed JSON preserves already-accepted controls FIFO.
+            close(reason: .malformed, emitEvent: true, fromDeinit: false, origin: .peerInduced)
             return
         }
 
@@ -2308,10 +2254,10 @@ public final class RTCLink: @unchecked Sendable {
         dtlsConnected: Bool
     ) {
         let shouldEmit = stateLock.withLock { state -> Bool in
-            guard !state.closing, !state.closed, !authorization.isPermanentlyRevoked else {
+            guard !state.closing, !state.closed, !audioAuth.isPermanentlyRevoked else {
                 return false
             }
-            if epoch <= state.publishedReadinessEpoch || authorization.isBoundaryVerified {
+            if epoch <= state.publishedReadinessEpoch || audioAuth.isBoundaryVerified {
                 state.supersededInvalidationDropCount += 1
                 return false
             }
@@ -2326,47 +2272,35 @@ public final class RTCLink: @unchecked Sendable {
         }
     }
 
-    private func dropVerificationOnUncertainty() {
-        let inv = authorization.beginRevocationForWorkQueue()
+    private func dropVerificationOnUncertainty(collection: StatisticsCollectionToken) {
+        _ = audioAuth.submitAuthEvidenceSync(collection: collection, ok: false, nowNs: configuration.monotonicClockNs())
         invalidateOutstandingStatisticsCollector()
-        let qRes = authorization.completeRevocationQuiescence(
-            forEpoch: inv.epoch,
-            clearsWorkQueueRevocation: true
-        )
-        if qRes.exceededTimeout {
-            failClosedOnQuiesceTimeout()
-            return
-        }
+        let epoch = audioAuth.currentAuthEpoch
         let transportState = stateLock.withLock { state -> (ice: Bool, dtls: Bool) in
             (state.iceConnected, state.dtlsConnected)
         }
         publishInvalidationNoticeIfUnsupersededOnWorkQueue(
-            forEpoch: inv.epoch,
+            forEpoch: epoch,
             iceConnected: transportState.ice,
             dtlsConnected: transportState.dtls
         )
     }
 
-    private func performBoundaryRecheckOnWorkQueue(expectedEpoch: UInt64) {
-        guard !isClosingOrClosed else { return }
-        // Immediately check local interface index first so a confirmed boundary loss enters the
-        // common bounded `.boundaryViolation` close path even if a capture callback is stalled.
+    private func performBoundaryRecheckOnWorkQueue(suspendSeq: UInt64) {
+        guard !isClosingOrClosed else {
+            stateLock.withLock { $0.pendingWorkQueueSuspendCount = max(0, $0.pendingWorkQueueSuspendCount - 1) }
+            return
+        }
         guard configuration.interfaceChecker.verify(
             localAddress: boundary.localAddress,
             interfaceIndex: boundary.localInterfaceIndex
         ) else {
+            stateLock.withLock { $0.pendingWorkQueueSuspendCount = max(0, $0.pendingWorkQueueSuspendCount - 1) }
             recordBoundaryViolationAndClose()
             return
         }
-        let qRes = authorization.completeRevocationQuiescence(
-            forEpoch: expectedEpoch,
-            clearsWorkQueueRevocation: true
-        )
-        if qRes.exceededTimeout {
-            failClosedOnQuiesceTimeout()
-            return
-        }
-        guard !isClosingOrClosed, !authorization.isPermanentlyRevoked else { return }
+        guard let expectedEpoch = finishAuthSuspensionOnWorkQueue(suspendSeq: suspendSeq) else { return }
+        guard !isClosingOrClosed, !audioAuth.isPermanentlyRevoked else { return }
 
         let transportState = stateLock.withLock { ($0.iceConnected, $0.dtlsConnected) }
         publishInvalidationNoticeIfUnsupersededOnWorkQueue(
@@ -2374,10 +2308,7 @@ public final class RTCLink: @unchecked Sendable {
             iceConnected: transportState.0,
             dtlsConnected: transportState.1
         )
-        // Authorization was already revoked synchronously in `recheckBoundary()`, quiesced on
-        // `workQueue`, and its invalidation notice was published ahead of any reauthorization.
-        // Schedule fresh stats verification tagged with the new epoch once the cache lifetime elapses.
-        if authorization.currentEpoch == expectedEpoch {
+        if audioAuth.currentAuthEpoch == expectedEpoch {
             scheduleBoundaryVerification()
         }
     }
@@ -2399,8 +2330,7 @@ public final class RTCLink: @unchecked Sendable {
         if let overrideMs = configuration.testingFreshnessRetryDelayMs {
             delayNs = max(1, overrideMs) * 1_000_000
         } else {
-            let remaining = waitNs ?? authorization.remainingFreshnessWaitNs()
-            // Add a 1 ms margin above the exact monotonic deadline and clamp to [1 ms, 1 s].
+            let remaining = waitNs ?? audioAuth.remainingFreshnessWaitNs(nowNs: configuration.monotonicClockNs())
             let clamped = min(UInt64(1_000_000_000), max(UInt64(1_000_000), remaining &+ 1_000_000))
             delayNs = Int(clamped)
         }
@@ -2425,10 +2355,8 @@ public final class RTCLink: @unchecked Sendable {
 
     // MARK: - Single per-peer statistics collector
 
-    /// Marks any outstanding native statistics request dead so its result is drained and dropped
-    /// before any fresh native request is issued, and fails any pending fetch waiters from older epochs.
     private func invalidateOutstandingStatisticsCollector() {
-        let currentEpoch = authorization.currentEpoch
+        let currentEpoch = audioAuth.currentAuthEpoch
         let stalePending: [PendingFetchWaiter] = stateLock.withLock { state in
             state.lastAuthorizedPair = nil
             if state.inFlightStatsRequest != nil {
@@ -2478,10 +2406,10 @@ public final class RTCLink: @unchecked Sendable {
     private func enqueueExplicitStatisticsFetchOnWorkQueue(
         finish: @escaping @Sendable (RTCStatisticsSnapshot?) -> Void
     ) {
+        let pendingSuspend = stateLock.withLock { $0.pendingWorkQueueSuspendCount > 0 }
         guard !isClosingOrClosed,
-              !authorization.isPermanentlyRevoked,
-              !authorization.isRevocationDraining,
-              !authorization.hasPendingWorkQueueRevocation else {
+              !audioAuth.isPermanentlyRevoked,
+              !pendingSuspend else {
             finish(nil)
             return
         }
@@ -2491,7 +2419,7 @@ public final class RTCLink: @unchecked Sendable {
             return
         }
 
-        let probe = authorization.beginStatisticsCollection()
+        let probe = audioAuth.beginStatisticsCollection(nowNs: configuration.monotonicClockNs())
         guard probe.isEligibleForFreshness else {
             stateLock.withLock { $0.staleCacheRejectCount += 1 }
             scheduleFreshnessRetryOnWorkQueue(waitNs: probe.remainingCacheWaitNs)
@@ -2507,15 +2435,11 @@ public final class RTCLink: @unchecked Sendable {
             if var active = state.inFlightStatsRequest {
                 let activeDead = active.dead || active.collection.epoch != probe.epoch
                 if activeDead {
-                    // Outstanding native collection is dead: NEVER issue a second native request yet
-                    // (WebRTC would coalesce into the stalled pre-revocation collection!).
-                    // Queue this fresh fetch behind draining & dropping the dead request.
                     active.dead = true
                     state.inFlightStatsRequest = active
                     state.pendingFetchWaiters.append(waiter)
                     return (false, false)
                 } else {
-                    // Live current-epoch post-freshness request is already in flight: share its result.
                     active.fetchWaiters.append(waiter)
                     state.inFlightStatsRequest = active
                     return (false, false)
@@ -2534,13 +2458,9 @@ public final class RTCLink: @unchecked Sendable {
         }
     }
 
-    /// Single serialized dispatch loop on `workQueue` for verification, periodic polling, and explicit
-    /// `fetchStatistics()`. Guarantees at most ONE native statistics request is outstanding per peer
-    /// connection at any moment; invalidated requests are drained and dropped before issuing a fresh one.
     private func driveStatisticsCollectorOnWorkQueue() {
-        let currentEpoch = authorization.currentEpoch
-        let permanentlyRevoked = authorization.isPermanentlyRevoked
-        let drainingOrPendingInvalidation = authorization.isRevocationDraining || authorization.hasPendingWorkQueueRevocation
+        let currentEpoch = audioAuth.currentAuthEpoch
+        let permanentlyRevoked = audioAuth.isPermanentlyRevoked
 
         let preCheck = stateLock.withLock { state -> (
             canIssue: Bool,
@@ -2567,9 +2487,7 @@ public final class RTCLink: @unchecked Sendable {
                 state.pendingFetchWaiters = keep
             }
 
-            if drainingOrPendingInvalidation {
-                // Do not issue fresh stats requests while admitted callbacks are still draining
-                // or a workQueue invalidation notice is still pending ahead of reauthorization.
+            if state.pendingWorkQueueSuspendCount > 0 {
                 let drop = stale + state.pendingFetchWaiters
                 state.pendingFetchWaiters = []
                 return (false, drop)
@@ -2580,7 +2498,6 @@ public final class RTCLink: @unchecked Sendable {
                     active.dead = true
                     state.inFlightStatsRequest = active
                 }
-                // Wait until the outstanding native request drains before issuing any new one.
                 return (false, stale)
             }
 
@@ -2599,7 +2516,7 @@ public final class RTCLink: @unchecked Sendable {
         }
         guard preCheck.canIssue else { return }
 
-        let collection = authorization.beginStatisticsCollection()
+        let collection = audioAuth.beginStatisticsCollection(nowNs: configuration.monotonicClockNs())
         guard collection.isEligibleForFreshness else {
             let droppedFetchWaiters: [PendingFetchWaiter] = stateLock.withLock { state in
                 state.staleCacheRejectCount += 1
@@ -2629,7 +2546,7 @@ public final class RTCLink: @unchecked Sendable {
             target: NativeDispatchTarget?,
             rejectedWaiters: [PendingFetchWaiter]
         ) in
-            guard !state.closing, !state.closed, !authorization.isPermanentlyRevoked,
+            guard !state.closing, !state.closed, !audioAuth.isPermanentlyRevoked,
                   state.peerConnectionConnected, state.inFlightStatsRequest == nil else {
                 return (0, nil, [])
             }
@@ -2762,8 +2679,7 @@ public final class RTCLink: @unchecked Sendable {
         Self.logger.error(
             "Native statistics request watchdog expired: requestID=\(requestID, privacy: .public) timeoutMs=\(Double(self.configuration.statsRequestTimeoutNs) / 1_000_000.0, privacy: .public)"
         )
-        _ = authorization.revoke(permanent: true, quiesce: false)
-        _ = captureAdapter?.gate.closeAndAdvanceGenerationSynchronously()
+        audioAuth.revokeAtomically()
         close(reason: .unavailable)
     }
 
@@ -2771,8 +2687,8 @@ public final class RTCLink: @unchecked Sendable {
         requestID: UInt64,
         snapshot: RTCStatisticsSnapshot?
     ) {
-        let currentEpoch = authorization.currentEpoch
-        let permanentlyRevoked = authorization.isPermanentlyRevoked
+        let currentEpoch = audioAuth.currentAuthEpoch
+        let permanentlyRevoked = audioAuth.isPermanentlyRevoked
 
         let finished = stateLock.withLock { state -> (
             collection: StatisticsCollectionToken,
@@ -2912,7 +2828,7 @@ public final class RTCLink: @unchecked Sendable {
         if let overrideMs = configuration.testingFreshnessRetryDelayMs {
             delayNs = max(1, overrideMs) * 1_000_000
         } else {
-            let waitNs = max(action.waitNs, authorization.remainingFreshnessWaitNs())
+            let waitNs = max(action.waitNs, audioAuth.remainingFreshnessWaitNs(nowNs: configuration.monotonicClockNs()))
             let clamped = min(UInt64(1_000_000_000), max(UInt64(1_000_000), waitNs &+ 1_000_000))
             delayNs = Int(clamped)
         }
@@ -2934,7 +2850,7 @@ public final class RTCLink: @unchecked Sendable {
                         return (t, false)
                     }
                     state.pollPending = true
-                    if !self.authorization.isBoundaryVerified {
+                    if !self.audioAuth.isBoundaryVerified {
                         state.verificationPending = true
                     }
                     return (t, true)
@@ -2975,21 +2891,17 @@ public final class RTCLink: @unchecked Sendable {
         retryIfStale: Bool
     ) -> Bool {
         guard !isClosingOrClosed else { return false }
-        // 1. Discard outstanding statistics collections from any earlier epoch BEFORE mutating readiness or publishing packets.
-        guard !authorization.isRevocationDraining, !authorization.hasPendingWorkQueueRevocation else {
-            return false
-        }
-        guard authorization.currentEpoch == collection.epoch else {
+        let pendingSuspend = stateLock.withLock { $0.pendingWorkQueueSuspendCount > 0 }
+        guard !pendingSuspend else { return false }
+        guard audioAuth.currentAuthEpoch == collection.epoch else {
             stateLock.withLock { $0.staleEpochDiscardCount += 1 }
             return false
         }
 
-        // 2. Monotonic freshness barrier: only a collection requested strictly after the statistics
-        //    cache lifetime has passed on the monotonic clock can count (zero dependence on wall clock).
-        guard collection.requestedAtMonotonicNs > authorization.freshnessDeadlineNs else {
+        guard collection.requestedAtMonotonicNs > audioAuth.freshnessDeadlineNs else {
             stateLock.withLock { $0.staleCacheRejectCount += 1 }
             if retryIfStale {
-                scheduleFreshnessRetryOnWorkQueue(waitNs: authorization.remainingFreshnessWaitNs())
+                scheduleFreshnessRetryOnWorkQueue(waitNs: audioAuth.remainingFreshnessWaitNs(nowNs: configuration.monotonicClockNs()))
             }
             return false
         }
@@ -3001,7 +2913,6 @@ public final class RTCLink: @unchecked Sendable {
         let statsRemoteFP = transport?.remoteCertificateFingerprint
         let statsICEConnected = transport?.isICEConnected ?? false
 
-        // Keep delegate ICE readiness (`state.iceConnected`) strictly independent of statistics.
         let current = stateLock.withLock { state -> (
             hasAppliedAnswer: Bool,
             delegateICEConnected: Bool,
@@ -3028,29 +2939,22 @@ public final class RTCLink: @unchecked Sendable {
 
         let dtlsConnected = statsDTLS && current.peerConnConnected
 
-        // 3a. Confirmed selected-pair mismatch -> revoke and close immediately (NEVER publish packets).
         if let pair = statsPair, pair.violates(policy: current.policy) {
             emitObservedMismatchTransport(pair: pair)
             recordBoundaryViolationAndClose()
             return false
         }
 
-        // 3b. Remote DTLS certificate SHA-256 mismatch -> revoke and close immediately (NEVER publish packets).
         if let observedFP = statsRemoteFP, let expectedFP = current.expectedRemoteFP, observedFP != expectedFP {
             recordBoundaryViolationAndClose()
             return false
         }
 
-        // 3c. Require all positive boundary verification evidence before opening audio authorization or publishing packets.
-        // Note: During steady-state playback, libwebrtc sends periodic RFC 7675 ICE consent-freshness STUN pings on
-        // the already-verified, nominated selected candidate pair, momentarily reporting `state == "in-progress"`
-        // while `iceState` remains connected/completed and `dtlsState` remains connected. Initial authorization
-        // (and any post-revocation re-authorization) strictly requires `state == "succeeded"`.
         let pairAuthorized: Bool
         if let pair = statsPair {
             if pair.isAuthorized(for: current.policy) {
                 pairAuthorized = true
-            } else if authorization.isBoundaryVerified,
+            } else if audioAuth.isBoundaryVerified,
                       pair.state == "in-progress",
                       pair.nominated == true,
                       !current.policy.expectedLocalPorts.isEmpty,
@@ -3073,11 +2977,10 @@ public final class RTCLink: @unchecked Sendable {
               dtlsConnected,
               let pair = statsPair,
               pairAuthorized else {
-            dropVerificationOnUncertainty()
+            dropVerificationOnUncertainty(collection: collection)
             return false
         }
 
-        // 3d. Local interface index mismatch -> revoke and close immediately (NEVER publish packets).
         guard configuration.interfaceChecker.verify(
             localAddress: boundary.localAddress,
             interfaceIndex: boundary.localInterfaceIndex
@@ -3087,16 +2990,19 @@ public final class RTCLink: @unchecked Sendable {
             return false
         }
 
-        // 3e. Positive remote certificate fingerprint match required.
         guard let expectedFP = current.expectedRemoteFP,
               let observedFP = statsRemoteFP,
               observedFP == expectedFP else {
-            dropVerificationOnUncertainty()
+            dropVerificationOnUncertainty(collection: collection)
             return false
         }
 
-        // 3f. Commit authorization atomically on `workQueue` against exact monotonic epoch & collection token!
-        let commit = authorization.tryAuthorizeOnWorkQueue(collection: collection)
+        // synchronous commit acknowledgement from RT worker BEFORE publishing readiness or packets!
+        let commit = audioAuth.submitAuthEvidenceSync(
+            collection: collection,
+            ok: true,
+            nowNs: configuration.monotonicClockNs()
+        )
         switch commit {
         case .authorized(let newlyVerified, let opened):
             let verifiedKey = (pair.isSucceeded && pair.nominated) ? AuthorizedPairKey(pair) : nil
@@ -3132,7 +3038,6 @@ public final class RTCLink: @unchecked Sendable {
             return false
         }
 
-        // 4. Publish statistics snapshot, packet progress, and measured codec LAST (only after boundary & auth passed!).
         publishVerifiedStatisticsOnWorkQueue(snapshot)
         return true
     }
@@ -3148,8 +3053,7 @@ public final class RTCLink: @unchecked Sendable {
     }
 
     private func recordBoundaryViolationAndClose() {
-        _ = authorization.revoke(permanent: true, quiesce: false)
-        _ = captureAdapter?.gate.closeAndAdvanceGenerationSynchronously()
+        audioAuth.revokeAtomically()
         invalidateOutstandingStatisticsCollector()
         stateLock.withLock { state in
             state.boundaryViolationCount += 1
@@ -3227,7 +3131,7 @@ public final class RTCLink: @unchecked Sendable {
             if !state.loggedNegotiatedCodec,
                let codec = snapshot.negotiatedCodec,
                codec.hasMeasuredMedia,
-               (snapshot.transport?.isDTLSConnected == true || authorization.isBoundaryVerified) {
+               (snapshot.transport?.isDTLSConnected == true || audioAuth.isBoundaryVerified) {
                 state.loggedNegotiatedCodec = true
                 codecToLog = codec
             }
@@ -3253,7 +3157,7 @@ public final class RTCLink: @unchecked Sendable {
 
     private func createOffer(on pc: LKRTCPeerConnection) async -> Result<String, SignalFailure> {
         await withCheckedContinuation { continuation in
-            let resumed = RTAtomicInt32(0)
+            let resumed = CMicAtomicInt32(0)
             pc.offer(for: RTCFactoryConfig.makeEmptyConstraints()) { [weak self] desc, error in
                 guard resumed.compareExchange(expected: 0, desired: 1) else { return }
                 guard let self, !self.isClosingOrClosed else {
@@ -3271,7 +3175,7 @@ public final class RTCLink: @unchecked Sendable {
 
     private func createAnswer(on pc: LKRTCPeerConnection) async -> Result<String, SignalFailure> {
         await withCheckedContinuation { continuation in
-            let resumed = RTAtomicInt32(0)
+            let resumed = CMicAtomicInt32(0)
             pc.answer(for: RTCFactoryConfig.makeEmptyConstraints()) { [weak self] desc, error in
                 guard resumed.compareExchange(expected: 0, desired: 1) else { return }
                 guard let self, !self.isClosingOrClosed else {
@@ -3293,7 +3197,7 @@ public final class RTCLink: @unchecked Sendable {
     ) async -> Result<Void, SignalFailure> {
         let opID = UInt64(bitPattern: remoteDescOpCounter.addAndFetch(1))
         return await withCheckedContinuation { continuation in
-            let resumed = RTAtomicInt32(0)
+            let resumed = CMicAtomicInt32(0)
             let finish: @Sendable (Result<Void, SignalFailure>) -> Void = { result in
                 guard resumed.compareExchange(expected: 0, desired: 1) else { return }
                 continuation.resume(returning: result)
@@ -3361,7 +3265,7 @@ public final class RTCLink: @unchecked Sendable {
         let opID = UInt64(bitPattern: gatherOpCounter.addAndFetch(1))
 
         return await withCheckedContinuation { continuation in
-            let resumed = RTAtomicInt32(0)
+            let resumed = CMicAtomicInt32(0)
             let finish: @Sendable (Result<Double, SignalFailure>) -> Void = { result in
                 guard resumed.compareExchange(expected: 0, desired: 1) else { return }
                 continuation.resume(returning: result)
@@ -3403,7 +3307,7 @@ public final class RTCLink: @unchecked Sendable {
                 return
             }
 
-            let pcBox = RTUncheckedSendable(pc)
+            let pcBox = SendableBox(pc)
             pc.setLocalDescription(description) { [weak self] error in
                 guard let self else {
                     finish(.failure(.cancelled))
@@ -3463,8 +3367,9 @@ public final class RTCLink: @unchecked Sendable {
 
     private static func sequenceNumber(of control: Control) -> UInt64 {
         switch control {
-        case .state(let seq, _, _, _): return seq
+        case .state(let seq, _, _, _, _): return seq
         case .health(let seq, _, _, _, _): return seq
+        case .muteRequest(let seq, _, _, _): return seq
         case .bye(let seq, _): return seq
         case .ping(let seq, _): return seq
         case .pong(let seq, _): return seq

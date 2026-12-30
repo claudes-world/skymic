@@ -573,7 +573,7 @@ private final class ConnectedFloatingHarness {
 
     func sendFreshHealth(on link: FloatingLinkedRTCLinkFake, selected: Bool = true, output: Bool = true) {
         let ackSeq: UInt64 = link.sentControls.compactMap { ctrl -> UInt64? in
-            if case let .state(seq, _, _, _) = ctrl { return seq }
+            if case let .state(seq, _, _, _, _) = ctrl { return seq }
             return nil
         }.max() ?? 0
         let seq = nextHealthSeq
@@ -591,7 +591,7 @@ private final class ConnectedFloatingHarness {
             }
         }
         return link.sentControls.compactMap { ctrl -> UInt64? in
-            if case let .state(seq, _, _, _) = ctrl { return seq }
+            if case let .state(seq, _, _, _, _) = ctrl { return seq }
             return nil
         }.max() ?? 0
     }
@@ -2818,7 +2818,7 @@ final class FloatingControlTests: XCTestCase {
         XCTAssertFalse(h.composer.model.isSending)
         XCTAssertEqual(floating.displayState, .paused, "Local mic running before Mac confirms audio must show PAUSED, never MIC ON")
 
-        // 4. Connected & selected, but Mac BlackHole 2ch output is unavailable -> PAUSED!
+        // 4. Connected & selected, but Mac audio device output is unavailable -> PAUSED!
         let link = try await h.requireLink(selected: true, outputAvailable: false)
         await h.assertEventually {
             h.composer.model.activeLink?.macOutputAvailable == false
@@ -2826,7 +2826,7 @@ final class FloatingControlTests: XCTestCase {
         XCTAssertFalse(h.composer.model.isSending)
         XCTAssertEqual(floating.displayState, .paused, "Mac output unavailable must show PAUSED, never MIC ON")
 
-        // 5. Mac BlackHole 2ch becomes available with fresh advancing audio -> MIC ON!
+        // 5. Mac audio device output becomes available with fresh advancing audio -> MIC ON!
         h.clock.advanceMs(500)
         h.sendFreshHealth(on: link, selected: true, output: true)
         await h.assertEventually { h.composer.model.isSending && floating.displayState == .micOn }

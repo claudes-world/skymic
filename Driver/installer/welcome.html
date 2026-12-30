@@ -1,0 +1,46 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; font-size: 13px; line-height: 1.5; color: #1d1d1f; margin: 16px; }
+  h1 { font-size: 18px; margin-bottom: 8px; }
+  h2 { font-size: 14px; margin-top: 14px; margin-bottom: 6px; }
+  p { margin: 6px 0; }
+  ul { margin: 6px 0 8px 18px; padding: 0; }
+  li { margin: 3px 0; }
+  a { color: #0066cc; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .notice { background: #fff4e5; border: 1px solid #f0c36d; border-radius: 6px; padding: 9px 12px; margin: 10px 0; }
+  .credits { background: #f5f5f7; border: 1px solid #d2d2d7; border-radius: 6px; padding: 10px 12px; margin: 10px 0; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>Install SkyMic</h1>
+  <p>This package installs both components needed to use your iPad or iPhone as a microphone on this Mac:</p>
+  <ul>
+    <li><strong>SkyMic.app</strong> in <code>/Applications</code></li>
+    <li><strong>SkyMic.driver</strong> virtual audio driver in <code>/Library/Audio/Plug-Ins/HAL</code></li>
+  </ul>
+
+  <div class="notice">
+    <strong>Sound stops for a few seconds — end active recordings and calls first:</strong>
+    Every install, upgrade, or repair restarts macOS's system audio service (<code>coreaudiod</code>) once so the <strong>SkyMic</strong> audio device is active immediately. Sound stops for a few seconds for <strong>all logged-in users</strong> on this Mac, and active recordings or calls should be ended before continuing. Affected audio or recording apps may need to be reopened afterward. <strong>You do not need to restart your Mac.</strong>
+  </div>
+
+  <div class="credits">
+    <h2>Credits &amp; Open-Source Thanks</h2>
+    <p><strong>The SkyMic audio driver is built from BlackHole by Existential Audio</strong> (<a href="https://github.com/ExistentialAudio/BlackHole">github.com/ExistentialAudio/BlackHole</a>). If you find it useful, please consider supporting their work on the <a href="https://github.com/sponsors/ExistentialAudio">Existential Audio GitHub Sponsors page</a>. Only the virtual audio device itself has its own name, because BlackHole's license asks custom builds not to use the BlackHole name or branding.</p>
+    <p>SkyMic is also grateful to the open-source projects it builds upon:</p>
+    <ul>
+      <li><a href="https://github.com/Saffsanity/sill">Sill</a> — iPad microphone capture and restart recovery (Apache-2.0)</li>
+      <li><a href="https://github.com/wherexml/remote-microphone">Remote Microphone</a> — background audio session and loopback approach (MIT)</li>
+      <li><a href="https://webrtc.org/">WebRTC</a> (via <a href="https://github.com/livekit/webrtc-xcframework/releases/tag/150.7871.10">LiveKit WebRTC 150.7871.10</a>) — encrypted low-latency Opus audio transport (BSD-3-Clause)</li>
+    </ul>
+  </div>
+
+  <p>Running copies of SkyMic are closed before installation. Downgrades over a newer installed version are refused. Your Mac's default input and output audio devices are not changed.</p>
+</body>
+</html>

@@ -714,9 +714,10 @@ final class DiagnosticsStoreTests: XCTestCase {
             bundle.object(forInfoDictionaryKey: "CFBundleURLTypes"),
             "Linked app does not register an unused URL scheme"
         )
-        XCTAssertNil(
-            bundle.object(forInfoDictionaryKey: "ITSAppUsesNonExemptEncryption"),
-            "Export compliance question must be answered by the owner in App Store Connect, not pre-set by build config"
+        XCTAssertEqual(
+            bundle.object(forInfoDictionaryKey: "ITSAppUsesNonExemptEncryption") as? Bool,
+            false,
+            "Export compliance must declare ITSAppUsesNonExemptEncryption = false (docs/ENCRYPTION.md)"
         )
         let hasIcons = (bundle.object(forInfoDictionaryKey: "CFBundleIcons") != nil)
             || (bundle.object(forInfoDictionaryKey: "CFBundleIcons~ipad") != nil)
@@ -791,7 +792,7 @@ final class DiagnosticsStoreTests: XCTestCase {
         vm.runSessionTimerTickForTesting()
 
         // Mute, enter background, run 30:15 while muted, return to foreground, and Stop.
-        vm.toggleMute()
+        vm.setMute(true)
         XCTAssertTrue(vm.muted)
         vm.handleDidEnterBackground()
         stub.simulateGoodCallbacks(durationSeconds: 1815.0)

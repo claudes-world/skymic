@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import SwiftUI
+import UIKit
 
 public extension IndicatorTone {
     var foregroundColor: Color {
@@ -77,12 +78,19 @@ public struct GuidanceBannerView: View {
         self.onAction = onAction
     }
 
+    private var resolvedSymbolName: String {
+        if banner.symbolName == "ipad", UIDevice.current.userInterfaceIdiom == .phone {
+            return "iphone"
+        }
+        return banner.symbolName
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if dynamicTypeSize.isAccessibilitySize {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Image(systemName: banner.symbolName)
+                        Image(systemName: resolvedSymbolName)
                             .foregroundStyle(banner.tone.foregroundColor)
                             .font(.body.weight(.semibold))
                             .accessibilityHidden(true)
@@ -100,7 +108,7 @@ public struct GuidanceBannerView: View {
                 }
             } else {
                 HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: banner.symbolName)
+                    Image(systemName: resolvedSymbolName)
                         .foregroundStyle(banner.tone.foregroundColor)
                         .font(.body.weight(.semibold))
                         .accessibilityHidden(true)

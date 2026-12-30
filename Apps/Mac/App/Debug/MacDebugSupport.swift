@@ -138,6 +138,16 @@ extension ReceiverEffectRunner {
         }
     }
 
+    func debugActiveLinkAuthSnapshot() -> (verified: Bool, gateOpen: Bool) {
+        performOnRunnerSync {
+            guard let id = self.machine.state.active?.id ?? self.machine.state.staged?.id,
+                  let prod = self.links[id]?.rtcLink as? ProductionReceiverRTCLink else {
+                return (false, false)
+            }
+            return (prod.link.isBoundaryVerified, prod.link.isAudioGateOpen)
+        }
+    }
+
     func debugActiveLinkRawStats() -> (linkID: UUID?, stats: RTCStatisticsSnapshot?, rttIsOld: Bool, pairResponseAgeMs: UInt64?) {
         performOnRunnerSync {
             guard let id = self.machine.state.active?.id ?? self.machine.state.staged?.id else {
@@ -168,8 +178,15 @@ extension MacAppComposer {
     func wireDebugPlayoutInstallObserver() {
         let runnerRef = self.runner
         let analyzedRef = self.analyzedOutput
-        playoutRouter.debugOnPullInstalled = { adapter, installedHostNs in
-            let gen = analyzedRef.currentRouteGeneration
+        playoutRouter.debugOnPullInstalled = { adapter, _ in
+            let installedHostNs = DebugHostClock.nowNs()
+            let gen: UInt64
+            if adapter != nil {
+                gen = analyzedRef.advanceRouteGeneration()
+            } else {
+                analyzedRef.clearRouteGeneration()
+                gen = 0
+            }
             runnerRef.markDebugRoutePullInstalled(for: adapter, routeGeneration: gen, installedHostNs: installedHostNs)
         }
     }
@@ -230,6 +247,7 @@ extension MacAppComposer {
             let bhMetrics = blackHoleOutput.metricsSnapshot()
             let bhCounters = BlackHoleOutput.resourceCounters()
             let routerCounters = PlayoutRouter.resourceCounters()
+            let activeLinkAuth = runner.debugActiveLinkAuthSnapshot()
             let timings = runner.debugStageTimingsSnapshot(probe: probe)
             return [
                 "ok": true,
@@ -252,24 +270,35 @@ extension MacAppComposer {
                 "bhMaxRunningCoreAudioUnits": bhCounters.maxRunningCoreAudioUnits,
                 "bhActivePullInvocations": bhCounters.activePullInvocations,
                 "bhMaxActivePullInvocations": bhCounters.maxActivePullInvocations,
-                "routerInstalledPulls": routerCounters.installedRouterPulls,
-                "routerMaxInstalledPulls": routerCounters.maxInstalledRouterPulls,
-                "routerActiveDeviceRenderLeases": routerCounters.activeDeviceRenderLeases,
-                "routerMaxActiveDeviceRenderLeases": routerCounters.maxActiveDeviceRenderLeases,
+                "routerInstalledPulls": routerCounters.installedBindings,
+                "routerMaxInstalledPulls": routerCounters.maxInstalledBindings,
+                "routerActiveDeviceRenderLeases": routerCounters.activeRoutes,
+                "routerMaxActiveDeviceRenderLeases": routerCounters.maxActiveRoutes,
                 "routerConcurrentDevicePulls": routerCounters.concurrentDevicePulls,
                 "routerMaxConcurrentDevicePulls": routerCounters.maxConcurrentDevicePulls,
+                "playoutHealthState": "\(playoutRouter.healthState)",
+                "playoutCallerTimeouts": playoutRouter.debugCallerTimeoutCount,
+                "playoutWorkerProgress": playoutRouter.debugWorkerProgressCount,
+                "playoutOutputAttached": playoutRouter.debugIsOutputAttached,
+                "playoutPhysicalRunning": playoutRouter.isOutputRunning,
+                "playoutRoutedConsumerID": playoutRouter.debugRoutedConsumerID,
+                "playoutRoutedVerified": playoutRouter.debugRoutedVerified,
+                "playoutRoutedAuthorized": playoutRouter.debugRoutedAuthorized,
+                "playoutLastPopNs": playoutRouter.debugPlayoutLastPopNs,
+                "activeLinkVerified": activeLinkAuth.verified,
+                "activeLinkGateOpen": activeLinkAuth.gateOpen,
                 "connectionTitle": model.connectionStateTitle,
                 "statusBadge": model.statusBadgeText,
                 "controlDelayed": snap.machine.isControlDelayed,
                 "pairedDeviceName": pairedDeviceSummary?.name as Any,
                 "pairedDeviceRevision": pairedDeviceSummary?.revision.uuidString as Any,
                 "activeLinkID": st.active?.id.uuidString as Any,
-                "activePhase": st.active?.phase.descriptionForDiag as Any,
+                "activePhase": st.active.map { $0.phase.descriptionForDiag } as Any,
                 "stagedLinkID": st.staged?.id.uuidString as Any,
-                "stagedPhase": st.staged?.phase.descriptionForDiag as Any,
+                "stagedPhase": st.staged.map { $0.phase.descriptionForDiag } as Any,
                 "routedLinkID": snap.machine.routedLinkID?.uuidString as Any,
-                "activeRouteCount": routerCounters.installedRouterPulls,
-                "maxConcurrentRoutes": routerCounters.maxInstalledRouterPulls,
+                "activeRouteCount": routerCounters.activeRoutes,
+                "maxConcurrentRoutes": routerCounters.maxActiveRoutes,
                 "activeOutputCount": bhCounters.runningOutputUnits,
                 "maxConcurrentOutputs": bhCounters.maxRunningOutputUnits,
                 "rxPackets": st.active?.rx ?? 0,
@@ -565,6 +594,168 @@ extension MacAppComposer {
             debugState.quitBlockTarget.withLock { $0 = target }
             return ["ok": true, "target": target as Any]
 
+        case "request_mute":
+            guard let muted = request["muted"] as? Bool else {
+                return ["ok": false, "error": "missing muted bool"]
+            }
+            let reqHostNs = DebugHostClock.nowNs()
+            requestMuteFromMac(muted)
+            return ["ok": true, "muted": muted, "requestedHostNs": reqHostNs]
+
+        case "toggle_mute":
+            let reqHostNs = DebugHostClock.nowNs()
+            let explicitReq = floatingIslandController.viewState.model.muteControl.explicitRequest
+            requestMuteFromMac(explicitReq)
+            return ["ok": true, "desiredMuted": explicitReq.desiredMuted, "requestedHostNs": reqHostNs]
+
+        case "island_state":
+            let snap = runner.currentSnapshot()
+            applyRunnerSnapshot(snap)
+            let ctrl = floatingIslandController!
+            let panel = ctrl.panel
+            let popoverPanel = menuPopoverController.panel
+            let frameDict: [String: Any]? = panel.map { p in
+                [
+                    "x": Double(p.frame.origin.x),
+                    "y": Double(p.frame.origin.y),
+                    "width": Double(p.frame.width),
+                    "height": Double(p.frame.height),
+                ]
+            }
+            let popoverFrameDict: [String: Any]? = popoverPanel.flatMap { p in
+                guard p.isVisible else { return nil }
+                return [
+                    "x": Double(p.frame.origin.x),
+                    "y": Double(p.frame.origin.y),
+                    "width": Double(p.frame.width),
+                    "height": Double(p.frame.height),
+                ]
+            }
+            let activeMuted = snap.machine.state.active?.muted ?? false
+            return [
+                "ok": true,
+                "hostNs": DebugHostClock.nowNs(),
+                "showIsland": ctrl.isEnabled,
+                "isPanelVisible": ctrl.isPanelVisible,
+                "isExpanded": ctrl.isExpanded,
+                "horizontalRatio": ctrl.horizontalRatio,
+                "visualState": "\(ctrl.viewState.model.visualState)",
+                "statusTitle": ctrl.viewState.model.statusTitle,
+                "statusBadge": ctrl.viewState.model.statusBadge,
+                "menuBarIconState": model.iconState.rawValue,
+                "deviceName": ctrl.viewState.model.deviceName,
+                "waveBars": ctrl.viewState.waveBars,
+                "waveRedrawCount": ctrl.waveRedrawCount,
+                "waveTickCount": ctrl.waveTickCount,
+                "activeMuted": activeMuted,
+                "activeMuteRevision": snap.machine.state.active?.muteRevision ?? 0,
+                "isMuteStateUnknown": model.muteStateUnknown,
+                "versionMismatch": model.versionMismatch,
+                "canRequestMute": snap.machine.canRequestMute,
+                "mutePending": snap.machine.pendingMuteRequest != nil,
+                "mutePendingDesired": snap.machine.pendingMuteRequest?.desiredMuted as Any,
+                "muteError": snap.machine.lastMuteError?.displayText as Any,
+                "panelFrame": frameDict as Any,
+                "panelCanBecomeKey": panel?.canBecomeKey ?? false,
+                "panelCanBecomeMain": panel?.canBecomeMain ?? false,
+                "panelIsKeyWindow": panel?.isKeyWindow ?? false,
+                "panelIgnoresMouseEvents": panel?.ignoresMouseEvents ?? false,
+                "panelLevel": panel?.level.rawValue ?? 0,
+                "isMenuPopoverVisible": menuPopoverController.isVisible,
+                "menuPopoverFrame": popoverFrameDict as Any,
+                "menuPopoverCanBecomeKey": popoverPanel?.canBecomeKey ?? false,
+                "menuPopoverIsKeyWindow": popoverPanel?.isKeyWindow ?? false,
+                "appIsActive": NSApplication.shared.isActive,
+                "activationPolicy": NSApplication.shared.activationPolicy().rawValue,
+            ]
+
+        case "island_set":
+            let ctrl = floatingIslandController!
+            if let enabled = request["showIsland"] as? Bool {
+                setShowIsland(enabled)
+            }
+            if let expanded = request["expanded"] as? Bool {
+                let animated = (request["animated"] as? Bool) ?? false
+                ctrl.setExpanded(expanded, animated: animated)
+            }
+            if let ratio = request["horizontalRatio"] as? Double {
+                ctrl.setHorizontalRatio(ratio, persist: true)
+            }
+            if let action = request["action"] as? String {
+                switch action {
+                case "toggle_expanded":
+                    ctrl.toggleExpanded()
+                case "mute_click":
+                    let clickHostNs = DebugHostClock.nowNs()
+                    ctrl.triggerMuteAction()
+                    return ["ok": true, "clickedHostNs": clickHostNs]
+                case "open_menu":
+                    let opened = openMenuBarPanel()
+                    return [
+                        "ok": true,
+                        "openedMenuBar": opened,
+                        "isMenuPopoverVisible": menuPopoverController.isVisible,
+                        "appIsActive": NSApplication.shared.isActive,
+                    ]
+                case "close_menu":
+                    closeMenuBarPanel()
+                    return ["ok": true, "isMenuPopoverVisible": menuPopoverController.isVisible]
+                case "screen_changed":
+                    ctrl.handleScreenParametersChanged()
+                case "panel_mouse_click":
+                    guard let panel = ctrl.panel, panel.isVisible else {
+                        return ["ok": false, "error": "island panel not visible"]
+                    }
+                    let normX = min(max((request["normX"] as? Double) ?? 0.5, 0.05), 0.95)
+                    let normY = min(max((request["normY"] as? Double) ?? 0.5, 0.05), 0.95)
+                    let bounds = panel.contentView?.bounds ?? CGRect(origin: .zero, size: panel.frame.size)
+                    let pt = CGPoint(x: bounds.width * normX, y: bounds.height * normY)
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let clickHostNs = DebugHostClock.nowNs()
+                    if let down = NSEvent.mouseEvent(
+                        with: .leftMouseDown,
+                        location: pt,
+                        modifierFlags: [],
+                        timestamp: now,
+                        windowNumber: panel.windowNumber,
+                        context: nil,
+                        eventNumber: 1,
+                        clickCount: 1,
+                        pressure: 1.0
+                    ), let up = NSEvent.mouseEvent(
+                        with: .leftMouseUp,
+                        location: pt,
+                        modifierFlags: [],
+                        timestamp: now + 0.02,
+                        windowNumber: panel.windowNumber,
+                        context: nil,
+                        eventNumber: 2,
+                        clickCount: 1,
+                        pressure: 0.0
+                    ) {
+                        panel.sendEvent(down)
+                        panel.sendEvent(up)
+                    }
+                    return [
+                        "ok": true,
+                        "clickedHostNs": clickHostNs,
+                        "isExpanded": ctrl.isExpanded,
+                        "panelIsKeyWindow": panel.isKeyWindow,
+                        "panelCanBecomeKey": panel.canBecomeKey,
+                        "appIsActive": NSApplication.shared.isActive,
+                    ]
+                default:
+                    return ["ok": false, "error": "unknown island action \(action)"]
+                }
+            }
+            return [
+                "ok": true,
+                "isPanelVisible": ctrl.isPanelVisible,
+                "isExpanded": ctrl.isExpanded,
+                "showIsland": ctrl.isEnabled,
+                "horizontalRatio": ctrl.horizontalRatio,
+            ]
+
         case "quit":
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(20))
@@ -602,6 +793,16 @@ extension MacAppComposer {
     private func captureOrRenderLiveViewPNG(kind: String, to url: URL) -> (Bool, String) {
         if kind == "pairing" {
             return (renderLiveViewPNG(kind: "pairing", to: url), "rendered_masked")
+        }
+        if kind == "island" {
+            if let panel = floatingIslandController.panel, panel.isVisible {
+                panel.layoutIfNeeded()
+                panel.displayIfNeeded()
+                if captureInProcessWindow(panel, to: url) {
+                    return (true, "real_island_panel")
+                }
+            }
+            return (renderLiveViewPNG(kind: "island", to: url), "rendered_island")
         }
         if let realWindow = findVisibleRealWindow(for: kind) {
             realWindow.layoutIfNeeded()
@@ -670,6 +871,16 @@ extension MacAppComposer {
                 SheetPreviewFrame(colorScheme: .light) {
                     ReceiverDiagnosticsView(text: diagText, onRefresh: {}, onClose: {})
                 }
+            )
+        case "island":
+            let ctrl = floatingIslandController!
+            content = AnyView(
+                FloatingIslandPreviewFrame(
+                    model: ctrl.viewState.model,
+                    isExpanded: ctrl.isExpanded,
+                    waveBars: ctrl.viewState.waveBars,
+                    backdrop: .dark
+                )
             )
         default:
             content = AnyView(

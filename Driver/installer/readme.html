@@ -1,0 +1,31 @@
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; font-size: 13px; line-height: 1.5; color: #1d1d1f; margin: 16px; }
+  h2 { font-size: 15px; margin-top: 14px; margin-bottom: 6px; }
+  a { color: #0066cc; text-decoration: none; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h2>Before You Install</h2>
+  <ul>
+    <li><strong>Sound stops for a few seconds — end recordings and calls first:</strong> Every install, upgrade, or repair restarts macOS's system audio service (<code>coreaudiod</code>) once for all logged-in users, then verifies both installed versions match this package. Affected audio or recording apps may need to be reopened afterward. No Mac reboot is required.</li>
+    <li><strong>Upgrades and repairs:</strong> Running copies of <code>/Applications/SkyMic.app</code> are closed for all users before installation. Downgrading over a newer installed version is refused. If a previous upgrade was interrupted, re-running this installer completes and activates it.</li>
+    <li><strong>Coexistence:</strong> SkyMic uses its own bundle identifier, factory UUID, and device UIDs, never modifies <code>/Library/Audio/Plug-Ins/HAL</code> permissions, and lives cleanly beside an existing BlackHole installation without changing your default audio devices.</li>
+  </ul>
+
+  <h2>Licenses, Credits &amp; Source Links</h2>
+  <p><strong>SkyMic.driver</strong> is licensed under the <strong>GNU General Public License, version 3 only (GPL-3.0-only)</strong>. <strong>SkyMic.app</strong> is a separate program licensed under the license in the repository's <code>LICENSE</code> file (<code>Apps/Mac/LICENSE</code>), delivered in the same package.</p>
+  <p>The SkyMic audio driver is built from <a href="https://github.com/ExistentialAudio/BlackHole">BlackHole by Existential Audio</a> (<a href="https://github.com/sponsors/ExistentialAudio">donate / sponsor Existential Audio</a>). Only the device itself has its own name, because BlackHole's license asks custom builds not to use the BlackHole name or branding. Upstream BlackHole source is kept verbatim, and fixes we make to BlackHole's code are kept as separate patches that can be offered upstream.</p>
+  <p>Source for both SkyMic.driver and SkyMic.app at release tag <code>{{RELEASE_TAG}}</code>: <a href="{{CORRESPONDING_SOURCE_URL}}">{{CORRESPONDING_SOURCE_URL}}</a>.</p>
+  <p>LiveKit WebRTC build (<code>150.7871.10</code>) used by SkyMic.app: <a href="https://github.com/livekit/webrtc-xcframework/releases/tag/150.7871.10">webrtc-xcframework 150.7871.10</a>, built by <a href="https://github.com/webrtc-sdk/webrtc-build/commit/53945b3410b403cdcd1a96cd691102932d94fae6">webrtc-build@53945b3</a> from <a href="https://github.com/webrtc-sdk/webrtc/commit/45da21b2e48019b9b7c4ef158e73aad7cfb7793e">webrtc@45da21b2e4</a>.</p>
+  <p>Complete license texts are included in this installer's License step. On disk, <code>/Library/Audio/Plug-Ins/HAL/SkyMic.driver/Contents/Resources/</code> contains the driver's <code>LICENSE</code> and <code>NOTICE</code>, and <code>/Applications/SkyMic.app/Contents/Resources/</code> contains the app license, BlackHole license, driver notice, WebRTC and LiveKit WebRTC licenses, bundled WebRTC component licenses, complete Apache 2.0 and LLVM Exception texts, and third-party notices.</p>
+
+  <h2>Uninstalling</h2>
+  <p>To remove both SkyMic.app and SkyMic.driver cleanly at any time, run <code>SkyMic-Uninstaller-{{VERSION}}.pkg</code>.</p>
+</body>
+</html>

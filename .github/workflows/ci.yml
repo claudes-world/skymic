@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
+    paths-ignore:
+      - 'site/**'
   pull_request:
+    paths-ignore:
+      - 'site/**'
 
 permissions:
   contents: read
@@ -12,20 +16,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  packages:
-    name: Build and test packages (macOS)
+  build-and-test:
+    name: Build and test SkyMic (macOS)
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 28
 
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Static product rules check
         run: ./scripts/check-rules.sh
 
       - name: Verify protocol test vectors
         run: python3 Tools/sigcheck/vectors.py | diff -u Tools/sigcheck/vectors.json -
+
+      - name: Verify protocol v1 and v2 interop
+        run: python3 Tools/v1-interop-check.py
 
       - name: Test MicLinkCore
         working-directory: Packages/MicLinkCore
@@ -43,3 +52,70 @@ jobs:
         run: |
           (cd Tools/defaults-watch && swift test)
           (cd Tools/tone-out && swift test)
+
+      - name: Build SkyMic virtual audio driver (unsigned / ad-hoc)
+        run: ./Driver/build-driver.sh "${RUNNER_TEMP:-/tmp/skymic-ci}/driver-build"
+
+      - name: Run driver patch proofs (UBSan, GuardMalloc, Simulator ASan/TSan)
+        run: ./Driver/tests/run-driver-proofs.sh "${RUNNER_TEMP:-/tmp/skymic-ci}/driver-proofs"
+
+      - name: Run Mac installer build and helper checks (no system install)
+        run: ./scripts/tests/test-installer-build-checks.sh "${RUNNER_TEMP:-/tmp/skymic-ci}/installer-checks"
+
+      - name: Generate Xcode project
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install xcodegen
+          fi
+          xcodegen generate --spec project.yml
+
+      - name: Build and test Mac app (island, remote mute, receiver)
+        run: |
+          xcodebuild -project SkyMic.xcodeproj -scheme MicLinkMac -configuration Debug \
+            -derivedDataPath "${RUNNER_TEMP:-/tmp/skymic-ci}/dd-mac" \
+            test
+
+      - name: Build iPad/iPhone app with Live Activity widget and run simulator tests
+        run: |
+          set -euo pipefail
+          DD_IOS="${RUNNER_TEMP:-/tmp/skymic-ci}/dd-ios"
+          CREATED_SIM=""
+          cleanup_sim() {
+            if [ -n "$CREATED_SIM" ]; then
+              xcrun simctl shutdown "$CREATED_SIM" 2>/dev/null || true
+              xcrun simctl delete "$CREATED_SIM" 2>/dev/null || true
+            fi
+          }
+          trap cleanup_sim EXIT
+
+          SIM_INFO="$(python3 - <<'PY'
+          import json, subprocess, sys
+          data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "-j", "runtimes", "devicetypes"], text=True))
+          runtimes = [r for r in data.get("runtimes", []) if r.get("isAvailable") and r.get("identifier", "").startswith("com.apple.CoreSimulator.SimRuntime.iOS-")]
+          if not runtimes:
+              sys.exit("ERROR: No available iOS Simulator runtime found")
+          runtimes.sort(key=lambda r: [int(x) for x in r.get("version", "0").split(".") if x.isdigit()], reverse=True)
+          rt = runtimes[0]
+          supported = {d.get("identifier") for d in rt.get("supportedDeviceTypes", [])}
+          devtypes = [d["identifier"] for d in data.get("devicetypes", []) if d.get("identifier") in supported and ("iPad" in d.get("name", "") or "iPhone" in d.get("name", ""))]
+          if not devtypes:
+              devtypes = [d["identifier"] for d in data.get("devicetypes", []) if d.get("identifier") in supported]
+          if not devtypes:
+              sys.exit("ERROR: No supported iOS Simulator device type found")
+          print(devtypes[0])
+          print(rt["identifier"])
+          PY
+          )"
+          SIM_DEVTYPE="$(printf '%s\n' "$SIM_INFO" | sed -n '1p')"
+          SIM_RUNTIME="$(printf '%s\n' "$SIM_INFO" | sed -n '2p')"
+          SIM_UDID="$(xcrun simctl create "SkyMic-CI-Sim-$$" "$SIM_DEVTYPE" "$SIM_RUNTIME")"
+          CREATED_SIM="$SIM_UDID"
+
+          xcodebuild -project SkyMic.xcodeproj -scheme iPadMic -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIM_UDID" \
+            -derivedDataPath "$DD_IOS" \
+            CODE_SIGNING_ALLOWED=NO \
+            OTHER_SWIFT_FLAGS='$(inherited) -DMICLINK_SIMULATOR_TONE' \
+            test
+
+          test -d "$DD_IOS/Build/Products/Debug-iphonesimulator/SkyMic.app/PlugIns/SkyMicWidgets.appex"

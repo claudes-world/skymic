@@ -112,7 +112,7 @@ final class TwoNodeRunnerTests: XCTestCase {
             case .control(let ctrl):
                 let seqToSend: (seq: UInt64, ack: UInt64)? = lock.withLock { state in
                     state.ctlReceivedCount += 1
-                    if case .state(let seq, _, _, _) = ctrl {
+                    if case .state(let seq, _, _, _, _) = ctrl {
                         state.ctlSeqSent += 1
                         return (state.ctlSeqSent, seq)
                     }
@@ -224,7 +224,7 @@ final class TwoNodeRunnerTests: XCTestCase {
                     return true
                 }
                 if shouldSend {
-                    _ = link.sendControl(.state(seq: 1, ack: 0, capture: "running", muted: false))
+                    _ = link.sendControl(.state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0))
                 }
             case .transport(_, _, let selected):
                 if let selected, selected != link.boundary {

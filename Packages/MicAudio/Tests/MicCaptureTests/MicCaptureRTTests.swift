@@ -3,6 +3,7 @@
 import AudioToolbox
 import AVFoundation
 import CMicCaptureRT
+import Darwin
 import XCTest
 @testable import MicCapture
 import MicLinkCore
@@ -593,5 +594,144 @@ final class MicCaptureRTTests: XCTestCase {
         XCTAssertEqual(rates, [48_000.0, 48_000.0, 48_000.0], "Rejected format changes must not alter runtime sample rate")
         XCTAssertEqual(channels, [1, 1, 1], "Runtime must never accept or deliver non-mono channel counts")
         XCTAssertFalse(mic_rt_resize_buffer(rt, UInt32.max), "Overflowing buffer capacity must be rejected")
+    }
+
+    // MARK: - M3: Pre-render monotonic hostTime fallback when Core Audio omits hostTime
+
+    private final class M3RenderTestState: @unchecked Sendable {
+        static let shared = M3RenderTestState()
+        let lock = NSLock()
+        var insideRenderHostTime: UInt64 = 0
+        var openingHostTime: UInt64 = 0
+        var delayAfterOpenUs: UInt32 = 0
+        var fillValue: Int16 = -7777
+    }
+
+    private static let m3TestRenderProc: MicRTRenderProc = { _, _, _, _, frameCount, ioData in
+        let st = M3RenderTestState.shared
+        let insideHT = mach_absolute_time()
+        st.lock.lock()
+        st.insideRenderHostTime = insideHT
+        let delayUs = st.delayAfterOpenUs
+        let fill = st.fillValue
+        st.lock.unlock()
+        if let raw = ioData.pointee.mBuffers.mData {
+            let ptr = raw.assumingMemoryBound(to: Int16.self)
+            for i in 0..<Int(frameCount) { ptr[i] = fill }
+        }
+        if delayUs > 0 {
+            usleep(2_000)
+            let openHT = mach_absolute_time()
+            st.lock.lock()
+            st.openingHostTime = openHT
+            st.lock.unlock()
+            usleep(delayUs)
+        }
+        return noErr
+    }
+
+    func testM3InputCallbackCapturesPreRenderMonotonicHostTimeWhenCoreAudioOmitsTimestamp() throws {
+        final class HostTimeRecorder {
+            let lock = NSLock()
+            var hostTimes: [UInt64] = []
+            var firstSamples: [Int16] = []
+        }
+
+        let trampoline: MicRTSinkTrampoline = { ctx, samples, frames, _, _, hostTime in
+            let rec = Unmanaged<HostTimeRecorder>.fromOpaque(ctx).takeUnretainedValue()
+            rec.lock.lock()
+            rec.hostTimes.append(hostTime)
+            rec.firstSamples.append(frames > 0 ? samples[0] : 0)
+            rec.lock.unlock()
+        }
+
+        guard let rt = mic_rt_state_create(1024, trampoline) else {
+            XCTFail("Failed to create MicRTState")
+            return
+        }
+        defer { mic_rt_state_destroy(rt) }
+
+        let fakeUnit = AudioUnit(bitPattern: 0x4000)!
+        XCTAssertTrue(mic_rt_attach_unit(rt, fakeUnit, 48_000.0, 1))
+        mic_rt_set_render_proc_for_testing(rt, Self.m3TestRenderProc)
+        defer { mic_rt_set_render_proc_for_testing(rt, nil) }
+
+        let recorder = HostTimeRecorder()
+        let ctxPtr = Unmanaged.passRetained(recorder).toOpaque()
+        _ = mic_rt_replace_sink_context(rt, ctxPtr)
+        defer {
+            if let prev = mic_rt_replace_sink_context(rt, nil) {
+                Unmanaged<HostTimeRecorder>.fromOpaque(prev).release()
+            }
+        }
+
+        // 1. Callback WITHOUT Core Audio host time that renders before opening and delivers >20 ms after it.
+        var tb = mach_timebase_info_data_t()
+        mach_timebase_info(&tb)
+        let ticksToMs: (UInt64) -> Double = { Double($0) * Double(tb.numer) / Double(tb.denom) / 1_000_000.0 }
+
+        M3RenderTestState.shared.lock.lock()
+        M3RenderTestState.shared.insideRenderHostTime = 0
+        M3RenderTestState.shared.openingHostTime = 0
+        M3RenderTestState.shared.delayAfterOpenUs = 28_000 // > 20 ms after opening!
+        M3RenderTestState.shared.fillValue = -7777
+        M3RenderTestState.shared.lock.unlock()
+
+        var flags: AudioUnitRenderActionFlags = []
+        var untimestamped = AudioTimeStamp() // mFlags = 0 (no kAudioTimeStampHostTimeValid)
+        let st1 = mic_rt_input_callback(UnsafeMutableRawPointer(rt), &flags, &untimestamped, 1, 480, nil)
+        let deliveredAt = mach_absolute_time()
+        XCTAssertEqual(st1, noErr)
+
+        M3RenderTestState.shared.lock.lock()
+        let insideHT1 = M3RenderTestState.shared.insideRenderHostTime
+        let openingHT1 = M3RenderTestState.shared.openingHostTime
+        M3RenderTestState.shared.delayAfterOpenUs = 0
+        M3RenderTestState.shared.lock.unlock()
+
+        XCTAssertGreaterThan(ticksToMs(deliveredAt - openingHT1), 20.0, "Delivery must occur >20 ms after opening")
+
+        // 2. AudioTimeStamp with only sampleTimeValid (no hostTimeValid) -> fallback to pre-render mach_absolute_time().
+        var sampleOnly = AudioTimeStamp()
+        sampleOnly.mFlags = .sampleTimeValid
+        sampleOnly.mSampleTime = 480
+        let st2 = mic_rt_input_callback(UnsafeMutableRawPointer(rt), &flags, &sampleOnly, 1, 480, nil)
+        XCTAssertEqual(st2, noErr)
+        M3RenderTestState.shared.lock.lock()
+        let insideHT2 = M3RenderTestState.shared.insideRenderHostTime
+        M3RenderTestState.shared.lock.unlock()
+
+        // 3. hostTimeValid flag set with mHostTime == 0 -> fallback to pre-render mach_absolute_time().
+        var zeroValid = AudioTimeStamp()
+        zeroValid.mFlags = .hostTimeValid
+        zeroValid.mHostTime = 0
+        let st3 = mic_rt_input_callback(UnsafeMutableRawPointer(rt), &flags, &zeroValid, 1, 480, nil)
+        XCTAssertEqual(st3, noErr)
+        M3RenderTestState.shared.lock.lock()
+        let insideHT3 = M3RenderTestState.shared.insideRenderHostTime
+        M3RenderTestState.shared.lock.unlock()
+
+        // 4. Valid non-zero Core Audio hostTime -> passed through unchanged.
+        var validTS = AudioTimeStamp()
+        validTS.mFlags = .hostTimeValid
+        validTS.mHostTime = 987_654_321
+        let st4 = mic_rt_input_callback(UnsafeMutableRawPointer(rt), &flags, &validTS, 1, 480, nil)
+        XCTAssertEqual(st4, noErr)
+
+        recorder.lock.lock()
+        let hostTimes = recorder.hostTimes
+        let firstSamples = recorder.firstSamples
+        recorder.lock.unlock()
+
+        XCTAssertEqual(hostTimes.count, 4)
+        XCTAssertEqual(firstSamples[0], -7777)
+        XCTAssertNotEqual(hostTimes[0], 0, "M3: untimestamped callback must receive non-zero acquisition hostTime")
+        XCTAssertLessThanOrEqual(hostTimes[0], insideHT1, "M3: fallback hostTime must be taken BEFORE AudioUnitRender")
+        XCTAssertLessThan(hostTimes[0], openingHT1, "M3: delayed untimestamped callback must retain its pre-opening hostTime")
+        XCTAssertNotEqual(hostTimes[1], 0)
+        XCTAssertLessThanOrEqual(hostTimes[1], insideHT2)
+        XCTAssertNotEqual(hostTimes[2], 0)
+        XCTAssertLessThanOrEqual(hostTimes[2], insideHT3)
+        XCTAssertEqual(hostTimes[3], 987_654_321, "M3: valid Core Audio hostTime must be preserved")
     }
 }

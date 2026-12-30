@@ -564,6 +564,10 @@ internal final class FakeOutputBackend: OutputBackend, @unchecked Sendable {
     // MARK: - OutputBackend
 
     func findDevice(exactUID: String) -> AudioDeviceDescriptor? {
+        findDevice(orderedUIDs: [exactUID])
+    }
+
+    func findDevice(orderedUIDs: [String]) -> AudioDeviceDescriptor? {
         let isMain = Thread.isMainThread
         let (callIndex, hook) = lock.withLock { state -> (Int, (@Sendable (Int) -> Void)?) in
             state.findDeviceMainThreadChecks.append(isMain)
@@ -572,7 +576,7 @@ internal final class FakeOutputBackend: OutputBackend, @unchecked Sendable {
         }
         hook?(callIndex)
         let (result, resultHook) = lock.withLock { state -> (AudioDeviceDescriptor?, (@Sendable (AudioDeviceDescriptor?) -> Void)?) in
-            let desc = state.devices.first { $0.uid == exactUID }
+            let desc = KnownOutputDevices.selectPreferred(from: state.devices, orderedUIDs: orderedUIDs)
             if let observer = state.atomicFindDeviceObserver {
                 let nowNs = DispatchTime.now().uptimeNanoseconds
                 let observedLID: UInt64? = {

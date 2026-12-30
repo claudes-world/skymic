@@ -298,6 +298,7 @@ private final class FakeSenderRTCLink: SenderRTCLinkHandle, @unchecked Sendable 
     var applyResult: Result<Void, SignalFailure> = .success(())
     var applyHandler: (@Sendable (FakeSenderRTCLink, Data) async -> Result<Void, SignalFailure>)?
     var onClose: (@Sendable (SignalFailure) -> Void)?
+    var onSendControl: (@Sendable (Control) -> Void)?
     var sendControlSucceeds = true
 
     init(id: UUID, boundary: LinkBoundary) {
@@ -324,7 +325,11 @@ private final class FakeSenderRTCLink: SenderRTCLinkHandle, @unchecked Sendable 
     }
 
     func sendControl(_ control: Control) -> Bool {
-        lock.withLock { sentControls.append(control) }
+        let hook = lock.withLock { () -> (@Sendable (Control) -> Void)? in
+            sentControls.append(control)
+            return onSendControl
+        }
+        hook?(control)
         return sendControlSucceeds
     }
 
@@ -459,7 +464,7 @@ final class SenderEffectRunnerTests: XCTestCase {
 
         let sentState = await waitUntil {
             fakeLink.sentControls.contains {
-                if case .state(seq: 1, ack: 0, capture: "running", muted: false) = $0 { return true }
+                if case .state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0) = $0 { return true }
                 return false
             }
         }
@@ -1357,7 +1362,7 @@ final class SenderEffectRunnerTests: XCTestCase {
         runner.sendSync(.mute(true))
         let stateSentAfterPing = await waitUntil {
             link.sentControls.contains { ctrl in
-                if case let .state(seq, _, _, muted) = ctrl {
+                if case let .state(seq, _, _, muted, _) = ctrl {
                     return muted && seq > maxPingSeq
                 }
                 return false
@@ -2982,6 +2987,95 @@ final class SenderEffectRunnerTests: XCTestCase {
         XCTAssertEqual(postDealloc.pcmDeliveredFrames, 59_040)
         XCTAssertEqual(postDealloc.rtpPacketsSent, 89)
     }
+
+    // MARK: - M2: Real RTCLink.setGate(true) timeout closes link with .unavailable and drives SenderEffectRunner recovery
+
+    func testM2TimedOutRealSetGateTrueClosesLinkWithUnavailableAndRecoversSenderRunner() async throws {
+        final class RealGateTestLink: SenderRTCLinkHandle, @unchecked Sendable {
+            let id: UUID
+            let rtcLink: RTCLink
+            private let lock = NSLock()
+            private var _onEvent: (@Sendable (LinkEvent) -> Void)?
+            var onEvent: (@Sendable (LinkEvent) -> Void)? {
+                get { lock.withLock { _onEvent } }
+                set {
+                    lock.withLock { _onEvent = newValue }
+                    rtcLink.onEvent = newValue
+                }
+            }
+            var lastStatistics: RTCStatisticsSnapshot? { rtcLink.lastStatistics }
+            var lastNegotiatedCodec: NegotiatedAudioCodec? { rtcLink.lastNegotiatedCodec }
+            init(id: UUID, rtcLink: RTCLink) { self.id = id; self.rtcLink = rtcLink }
+            func prepareOffer() async -> Result<Data, SignalFailure> { .success(Data("v=0\r\n".utf8)) }
+            func applyAnswer(_ answerData: Data) async -> Result<Void, SignalFailure> { .success(()) }
+            func setGate(_ open: Bool) { rtcLink.setGate(open) }
+            @discardableResult func sendControl(_ control: Control) -> Bool { true }
+            func recheckBoundary() { rtcLink.recheckBoundary() }
+            func close(reason: SignalFailure) { rtcLink.close(reason: reason) }
+            func emit(_ event: LinkEvent) { lock.withLock { _onEvent }?(event) }
+        }
+        final class RealGateTestFactory: SenderRTCLinkCreating, @unchecked Sendable {
+            let fanOut: CaptureFanOut
+            private let lock = NSLock()
+            private var created: [UUID: RealGateTestLink] = [:]
+            init(fanOut: CaptureFanOut) { self.fanOut = fanOut }
+            func makeSenderLink(id: UUID, boundary: LinkBoundary) throws -> any SenderRTCLinkHandle {
+                let cfg = RTCLinkConfiguration(requireExplicitGate: true, statsPollIntervalMs: 0)
+                let realLink = try RTCLink.makeSender(id: id, boundary: boundary, fanOut: fanOut, configuration: cfg)
+                let wrap = RealGateTestLink(id: id, rtcLink: realLink)
+                lock.withLock { created[id] = wrap }
+                return wrap
+            }
+            func link(for id: UUID) -> RealGateTestLink? { lock.withLock { created[id] } }
+        }
+
+        let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
+        let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
+        fanOut.debugSetCallerTimeoutNs(60_000_000)
+
+        let store = InMemoryPairingStore()
+        let peer = makePeer()
+        try store.replaceLocal(peer)
+        let clock = FakeSenderClock(startMs: 5_000)
+        let alarms = FakeSenderAlarmScheduler()
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let signaling = FakeSenderSignaling(boundary: boundary)
+        let factory = RealGateTestFactory(fanOut: fanOut)
+
+        let runner = SenderEffectRunner(
+            localID: localID, store: store, capture: capture, signaling: signaling,
+            rtcFactory: factory, clock: clock, alarmScheduler: alarms, requestRecordPermission: { true }
+        )
+        defer { runner.shutdown() }
+
+        runner.sendSync(.credential(active: peer.revision))
+        runner.sendSync(.foreground(true))
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+
+        let reachedVerifying = await waitUntil { runner.currentSnapshot().machine.state.staged?.phase == .verifying }
+        XCTAssertTrue(reachedVerifying)
+        let linkID = try XCTUnwrap(runner.currentSnapshot().machine.state.staged?.id)
+        let linkWrap = try XCTUnwrap(factory.link(for: linkID))
+
+        // Stall the real capture RT worker right before SenderEffectRunner emits `.gate(true)`!
+        let stallRelease = fanOut.debugBeginWorkerStall()
+        defer { stallRelease() }
+
+        // Deliver verified transport + ctl open + selected health -> SenderMachine promotes link and emits `.gate(true)`!
+        linkWrap.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
+        linkWrap.emit(.channelOpen)
+        clock.advance(by: 50)
+        linkWrap.emit(.control(.health(seq: 1, ack: 1, rx: 5, selected: true, output: true)))
+
+        // Real `RTCLink.setGate(true)` times out on stalled worker -> closes with `.unavailable` ->
+        // emits `.closed(.unavailable)` to `SenderEffectRunner` -> runner drops broken link (never stuck sending with dead gate)!
+        let failedAndDropped = await waitUntil(timeoutSeconds: 3.0) {
+            linkWrap.rtcLink.isClosed && runner.currentSnapshot().machine.state.active?.id != linkID
+        }
+        XCTAssertTrue(failedAndDropped, "M2: timed-out setGate(true) must close real RTCLink and move SenderEffectRunner out of broken active link")
+        XCTAssertFalse(linkWrap.rtcLink.isAudioGateOpen)
+        stallRelease()
+    }
     #endif
 
     // MARK: - Island-Compatible Session-Scoped Epoch-Checked Mute
@@ -3008,6 +3102,11 @@ final class SenderEffectRunnerTests: XCTestCase {
         )
         defer { runner.shutdown() }
 
+        let suspendGate = OSAllocatedUnfairLock<Bool>(initialState: false)
+        runner.setObserver { _ in
+            _ = suspendGate.withLock { $0 }
+        }
+
         runner.sendSync(.credential(active: peer.revision))
         runner.sendSync(.foreground(true))
         runner.sendSync(.start(peer.id, revision: peer.revision))
@@ -3022,6 +3121,8 @@ final class SenderEffectRunnerTests: XCTestCase {
         XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: session1Epoch, muted: true))
         XCTAssertTrue(capture.muted)
         XCTAssertTrue(runner.currentSnapshot().machine.state.muted)
+
+        suspendGate.withLock { $0 = true }
 
         let unmuteAccepted = OSAllocatedUnfairLock<Bool?>(initialState: nil)
         runner.send(.stop)
@@ -3041,6 +3142,70 @@ final class SenderEffectRunnerTests: XCTestCase {
         }
         XCTAssertTrue(restarted)
         XCTAssertEqual(capture.mutedAtStart.last, true)
+        XCTAssertTrue(capture.muted)
+        XCTAssertTrue(runner.currentSnapshot().machine.state.muted)
+    }
+
+    func testSessionScopedMuteTrueFromOldSessionDoesNothingWhileCurrentSessionActsAtOnce() async throws {
+        let store = InMemoryPairingStore()
+        let peer = makePeer()
+        try store.replaceLocal(peer)
+
+        let clock = FakeSenderClock(startMs: 60_000)
+        let alarms = FakeSenderAlarmScheduler()
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let signaling = FakeSenderSignaling(boundary: boundary)
+        let rtcFactory = FakeSenderRTCLinkFactory()
+
+        let runner = SenderEffectRunner(
+            localID: localID,
+            store: store,
+            capture: capture,
+            signaling: signaling,
+            rtcFactory: rtcFactory,
+            clock: clock,
+            alarmScheduler: alarms
+        )
+        defer { runner.shutdown() }
+
+        runner.sendSync(.credential(active: peer.revision))
+        runner.sendSync(.foreground(true))
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let running = await waitUntil {
+            let st = runner.currentSnapshot().machine.state
+            return st.wanted && st.captureStarted && st.capture == .running
+        }
+        XCTAssertTrue(running)
+        let epoch1 = runner.currentSnapshot().machine.state.epoch
+        XCTAssertFalse(capture.muted)
+
+        let oldMuteAccepted = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        runner.send(.stop)
+        runner.setMuteIfCurrentSession(expectedEpoch: epoch1, muted: true) { accepted in
+            oldMuteAccepted.withLock { $0 = accepted }
+        }
+        let oldMuteDone = await waitUntil { oldMuteAccepted.withLock { $0 != nil } }
+        XCTAssertTrue(oldMuteDone)
+        XCTAssertEqual(oldMuteAccepted.withLock { $0 }, false)
+        XCTAssertFalse(runner.currentSnapshot().machine.state.muted)
+
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let running2 = await waitUntil {
+            let st = runner.currentSnapshot().machine.state
+            return st.wanted && st.captureStarted && st.capture == .running
+        }
+        XCTAssertTrue(running2)
+        let epoch2 = runner.currentSnapshot().machine.state.epoch
+        XCTAssertNotEqual(epoch2, epoch1)
+        XCTAssertFalse(capture.muted)
+
+        XCTAssertFalse(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: true))
+        XCTAssertFalse(capture.muted)
+
+        capture.emitState(.interrupted("Phone call"))
+        let paused = await waitUntil { runner.currentSnapshot().machine.state.capture != .running }
+        XCTAssertTrue(paused)
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch2, muted: true))
         XCTAssertTrue(capture.muted)
         XCTAssertTrue(runner.currentSnapshot().machine.state.muted)
     }
@@ -3424,5 +3589,829 @@ final class SenderEffectRunnerTests: XCTestCase {
                 && !snap.isAudioInterrupted
         }
         XCTAssertTrue(clearedByNewStart)
+    }
+
+    // MARK: - Runner Acquires Background Stop Assertion Strictly Before capture.stop()
+
+    func testRunnerAcquiresBackgroundStopAssertionStrictlyBeforeCaptureStop() async throws {
+        final class RecordingAsserter: BackgroundExecutionAsserting, @unchecked Sendable {
+            let log: OSAllocatedUnfairLock<[String]>
+            init(log: OSAllocatedUnfairLock<[String]>) { self.log = log }
+            func beginTask(named name: String, onExpiration: @escaping @Sendable () -> Void) -> (@Sendable () -> Void) {
+                log.withLock { $0.append("beginTask") }
+                return { [log] in log.withLock { $0.append("endTask") } }
+            }
+        }
+
+        final class RecordingStopCapture: SenderCaptureDriving, @unchecked Sendable {
+            var onState: (@MainActor @Sendable (CaptureState) -> Void)?
+            var onInterruptionOnset: (@Sendable (UInt64) -> Void)?
+            var onCaptureRecovered: (@Sendable (UInt64) -> Void)?
+            var muted: Bool = false
+            var levelDBFS: Float = -20.0
+            var isSimulatorToneEnabled: Bool = true
+            let log: OSAllocatedUnfairLock<[String]>
+            init(log: OSAllocatedUnfairLock<[String]>) { self.log = log }
+            func setAppActive(_ active: Bool) {}
+            func start(_ settings: CaptureSettings) throws {
+                let cb = onState
+                Task { @MainActor in cb?(.running) }
+            }
+            func apply(_ settings: CaptureSettings) {}
+            func retryNow() {}
+            func stop() {
+                log.withLock { $0.append("capture.stop") }
+            }
+        }
+
+        let store = InMemoryPairingStore()
+        let peer = makePeer()
+        try store.replaceLocal(peer)
+
+        let log = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let asserter = RecordingAsserter(log: log)
+        let coordinator = BackgroundStopAssertionCoordinator(asserter: asserter)
+        let capture = RecordingStopCapture(log: log)
+
+        let runner = SenderEffectRunner(
+            localID: localID,
+            store: store,
+            capture: capture,
+            signaling: FakeSenderSignaling(boundary: boundary),
+            rtcFactory: FakeSenderRTCLinkFactory(),
+            clock: FakeSenderClock(startMs: 80_000),
+            alarmScheduler: FakeSenderAlarmScheduler(),
+            backgroundStopCoordinator: coordinator
+        )
+        defer { runner.shutdown() }
+
+        runner.sendSync(.credential(active: peer.revision))
+        runner.sendSync(.foreground(true))
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+        let running = await waitUntil { runner.currentSnapshot().machine.state.capture == .running }
+        XCTAssertTrue(running)
+
+        runner.sendSync(.stop)
+
+        // Immediately after stop: beginTask MUST have occurred strictly before capture.stop,
+        // and the assertion MUST still be held (not ended yet) until LiveActivityManager claims & releases it!
+        XCTAssertEqual(log.withLock { $0 }, ["beginTask", "capture.stop"])
+
+        let release = coordinator.claimOrAcquireForActivityEnd()
+        XCTAssertEqual(log.withLock { $0 }, ["beginTask", "capture.stop"])
+        release()
+        XCTAssertEqual(log.withLock { $0 }, ["beginTask", "capture.stop", "endTask"])
+    }
+
+    // MARK: - Next-Fix Merge Regression Tests (Remote Mac Mute Unified with Single Runner Owner)
+
+    func testRemoteMacMuteUnification_StaleUnmuteAfterAppAndPiP_RedundantMute_PersistBeforeConfirm_Interruption_Restart_Replacement() async throws {
+        final class OrderedLogMuteStore: MuteStatePersisting, @unchecked Sendable {
+            private let lock = NSLock()
+            var state: PersistedMuteState
+            var events: [String] = []
+
+            init(initial: PersistedMuteState = PersistedMuteState(muted: false, requiresTwoTapUnmute: false)) {
+                self.state = initial
+            }
+
+            func load() -> PersistedMuteState {
+                lock.withLock { state }
+            }
+
+            func save(muted: Bool, requiresTwoTapUnmute: Bool) {
+                lock.withLock {
+                    state = PersistedMuteState(muted: muted, requiresTwoTapUnmute: requiresTwoTapUnmute)
+                    events.append("store:save(\(muted),\(requiresTwoTapUnmute))")
+                }
+            }
+
+            func appendEvent(_ label: String) {
+                lock.withLock { events.append(label) }
+            }
+
+            func snapshotEvents() -> [String] {
+                lock.withLock { events }
+            }
+
+            func clearEvents() {
+                lock.withLock { events.removeAll() }
+            }
+        }
+
+        let pairingStore = InMemoryPairingStore()
+        let peer = makePeer()
+        try pairingStore.replaceLocal(peer)
+
+        let muteStore = OrderedLogMuteStore()
+        let clock = FakeSenderClock(startMs: 100_000)
+        let alarms = FakeSenderAlarmScheduler()
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let rtcFactory = FakeSenderRTCLinkFactory()
+
+        let runner = SenderEffectRunner(
+            localID: localID,
+            store: pairingStore,
+            capture: capture,
+            signaling: FakeSenderSignaling(boundary: boundary),
+            rtcFactory: rtcFactory,
+            clock: clock,
+            alarmScheduler: alarms,
+            muteStateStore: muteStore
+        )
+        defer { runner.shutdown() }
+
+        runner.sendSync(.credential(active: peer.revision))
+        runner.sendSync(.foreground(true))
+        runner.sendSync(.start(peer.id, revision: peer.revision))
+
+        let link1Ready = await waitUntil {
+            runner.currentSnapshot().machine.state.staged?.committed == true
+        }
+        XCTAssertTrue(link1Ready)
+        let link1 = try XCTUnwrap(rtcFactory.createdLinks.last)
+        link1.onSendControl = { ctrl in
+            if case let .state(_, _, _, muted, muteRev) = ctrl {
+                muteStore.appendEvent("wire:state(muted=\(muted),rev=\(muteRev),capMuted=\(capture.muted),storeMuted=\(muteStore.load().muted))")
+            }
+        }
+
+        func promoteLink(_ link: FakeSenderRTCLink, healthSeq: inout UInt64, rx: inout UInt64) async -> Bool {
+            link.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
+            link.emit(.channelOpen)
+            let stateSent = await waitUntil {
+                link.sentControls.contains { if case .state = $0 { return true }; return false }
+            }
+            guard stateSent else { return false }
+            let ack = link.sentControls.compactMap { ctrl -> UInt64? in
+                if case let .state(s, _, _, _, _) = ctrl { return s }
+                return nil
+            }.max() ?? 1
+            healthSeq += 1
+            rx += 25
+            link.emit(.control(.health(seq: healthSeq, ack: ack, rx: rx, selected: true, output: true)))
+            return await waitUntil {
+                runner.currentSnapshot().machine.state.active?.id == link.id
+                    && runner.currentSnapshot().machine.state.active?.healthy == true
+            }
+        }
+
+        var seq1: UInt64 = 0
+        var rx1: UInt64 = 0
+        let promoted1 = await promoteLink(link1, healthSeq: &seq1, rx: &rx1)
+        XCTAssertTrue(promoted1)
+
+        // 1. Single counter check: muteOrder == machine.state.muteRevision == 0 initially.
+        var snap = runner.currentSnapshot()
+        XCTAssertEqual(snap.muteOrder, 0)
+        XCTAssertEqual(snap.machine.state.muteRevision, 0)
+        let epoch1 = snap.machine.state.epoch
+
+        // 2. Remote Mac MUTE (id=1, observedMuteRev=0) -> applies capture.muted=true AND persists BEFORE sending wire .state!
+        muteStore.clearEvents()
+        seq1 += 1
+        link1.emit(.control(.muteRequest(seq: seq1, id: 1, muted: true, muteRev: 0)))
+        let macMuted = await waitUntil {
+            let s = runner.currentSnapshot()
+            return s.machine.state.muted && s.muteOrder == 1 && s.machine.state.muteRevision == 1
+        }
+        XCTAssertTrue(macMuted)
+        XCTAssertTrue(capture.muted)
+        XCTAssertTrue(muteStore.load().muted)
+        let events1 = muteStore.snapshotEvents()
+        let saveIdx = try XCTUnwrap(events1.firstIndex(of: "store:save(true,false)"), "Expected store save in \(events1)")
+        let wireIdx = try XCTUnwrap(
+            events1.firstIndex(of: "wire:state(muted=true,rev=1,capMuted=true,storeMuted=true)"),
+            "Expected wire confirmation with capture & store already muted in \(events1)"
+        )
+        XCTAssertLessThan(saveIdx, wireIdx, "Capture mute and persistence MUST complete BEFORE sending wire confirmation")
+
+        // 3. Stale Floating-Window Play unmute after Mac Mute (stale expectedMuteOrder: 0 != 1) -> REJECTED!
+        XCTAssertFalse(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: epoch1,
+                muted: false,
+                expectedMuteOrder: 0,
+                requireActiveAudioPath: true,
+                origin: .floatingWindowPlay(twoTapConfirmed: true, knownCaptureInterruptionGeneration: 0)
+            )
+        )
+        XCTAssertTrue(capture.muted)
+        XCTAssertEqual(runner.currentSnapshot().muteOrder, 1)
+
+        // 4. Redundant Mac MUTE (already muted, stale observedMuteRev=0, fresh id=2) -> STILL ACCEPTED, advances single counter 1 -> 2, confirms on wire!
+        seq1 += 1
+        link1.emit(.control(.muteRequest(seq: seq1, id: 2, muted: true, muteRev: 0)))
+        let redundantConfirmed = await waitUntil {
+            let s = runner.currentSnapshot()
+            return s.muteOrder == 2 && s.machine.state.muteRevision == 2
+                && link1.sentControls.contains {
+                    if case .state(_, _, _, muted: true, muteRev: 2) = $0 { return true }
+                    return false
+                }
+        }
+        XCTAssertTrue(redundantConfirmed)
+
+        // Stale Floating-Window Play carrying pre-redundant-mute order 1 -> REJECTED!
+        XCTAssertFalse(
+            runner.setMuteIfCurrentSessionSync(
+                expectedEpoch: epoch1,
+                muted: false,
+                expectedMuteOrder: 1,
+                requireActiveAudioPath: true,
+                origin: .floatingWindowPlay(twoTapConfirmed: true, knownCaptureInterruptionGeneration: 0)
+            )
+        )
+        XCTAssertTrue(capture.muted)
+
+        // 5. Duplicate request ID (id=2 again with fresh seq) -> IGNORED completely (counter stays 2)!
+        let sentCountBeforeDup = link1.sentControls.count
+        seq1 += 1
+        link1.emit(.control(.muteRequest(seq: seq1, id: 2, muted: true, muteRev: 2)))
+        _ = runner.currentSnapshot()
+        XCTAssertEqual(runner.currentSnapshot().muteOrder, 2)
+        XCTAssertEqual(link1.sentControls.count, sentCountBeforeDup)
+
+        // 6. Stale Mac UNMUTE after App Mute & after Floating-Window Pause -> REJECTED, counter stays unchanged, answered with current state!
+        //    First App unmutes (2 -> 3), then Floating-Window Pause mutes (3 -> 4).
+        XCTAssertTrue(runner.setMuteIfCurrentSessionSync(expectedEpoch: epoch1, muted: false, expectedMuteOrder: 2, origin: .appButton))
+        XCTAssertEqual(runner.currentSnapshot().muteOrder, 3)
+        runner.setMute(true, origin: .floatingWindowPause)
+        let pipMuted = await waitUntil { runner.currentSnapshot().muteOrder == 4 && runner.currentSnapshot().machine.state.muted }
+        XCTAssertTrue(pipMuted)
+
+        let statesBeforeRefusal = link1.sentControls.count
+        seq1 += 1
+        link1.emit(.control(.muteRequest(seq: seq1, id: 3, muted: false, muteRev: 2))) // stale order 2 != 4!
+        let refusalReplied = await waitUntil { link1.sentControls.count > statesBeforeRefusal }
+        XCTAssertTrue(refusalReplied)
+        XCTAssertTrue(capture.muted, "Stale Mac unmute after floating-window mute must NOT open capture")
+        XCTAssertEqual(runner.currentSnapshot().muteOrder, 4, "Refused Mac unmute must NOT advance muteOrder")
+        XCTAssertEqual(runner.currentSnapshot().machine.state.muteRevision, 4)
+        if case let .state(_, _, _, muted, rev) = link1.sentControls.last {
+            XCTAssertTrue(muted)
+            XCTAssertEqual(rev, 4)
+        } else {
+            XCTFail("Expected immediate refusal state reply, got \(String(describing: link1.sentControls.last))")
+        }
+
+        // 7. Interruption blocks Mac UNMUTE even with matching muteOrder == 4, while Mac MUTE still acts during interruption!
+        runner.recordAudioInterruptionBegan()
+        let intGen = capture.emitInterruptionOnset()
+        capture.emitState(.interrupted("Call"))
+        let interrupted = await waitUntil { runner.currentSnapshot().isAudioInterrupted }
+        XCTAssertTrue(interrupted)
+
+        let statesBeforeIntRefusal = link1.sentControls.count
+        seq1 += 1
+        link1.emit(.control(.muteRequest(seq: seq1, id: 4, muted: false, muteRev: 4))) // exact order, but interrupted!
+        let intRefused = await waitUntil { link1.sentControls.count > statesBeforeIntRefusal }
+        XCTAssertTrue(intRefused)
+        XCTAssertTrue(capture.muted, "Mac unmute during interruption must be rejected")
+        XCTAssertEqual(runner.currentSnapshot().muteOrder, 4)
+
+        // Recover from interruption via generation-matched capture recovery (without `.ended`!) and refresh health.
+        capture.emitCaptureRecovered(gen: intGen)
+        capture.emitState(.running)
+        let recovered = await waitUntil { !runner.currentSnapshot().isAudioInterrupted && runner.currentSnapshot().machine.state.capture == .running }
+        XCTAssertTrue(recovered)
+        let latestAck = link1.sentControls.compactMap { ctrl -> UInt64? in
+            if case let .state(s, _, _, _, _) = ctrl { return s }; return nil
+        }.max() ?? 1
+        seq1 += 1
+        rx1 += 25
+        link1.emit(.control(.health(seq: seq1, ack: latestAck, rx: rx1, selected: true, output: true)))
+        _ = await waitUntil { runner.currentSnapshot().machine.isSending(at: clock.nowMs()) == false && runner.currentSnapshot().machine.state.active?.rx == rx1 }
+
+        // 8. Valid Mac UNMUTE with matching link, credential, epoch, order==4, running, active path -> ACCEPTED (4 -> 5) and clears two-tap!
+        seq1 += 1
+        link1.emit(.control(.muteRequest(seq: seq1, id: 5, muted: false, muteRev: 4)))
+        let macUnmuted = await waitUntil {
+            let s = runner.currentSnapshot()
+            return !s.machine.state.muted && s.muteOrder == 5 && s.machine.state.muteRevision == 5
+        }
+        XCTAssertTrue(macUnmuted)
+        XCTAssertFalse(capture.muted)
+        XCTAssertFalse(runner.currentSnapshot().requiresTwoTapUnmute)
+        XCTAssertFalse(muteStore.load().muted)
+        XCTAssertFalse(muteStore.load().requiresTwoTapUnmute)
+
+        // 9. Replacement link: Mac mutes on link1 (5 -> 6), then link1 closes and link2 replaces it.
+        //    Late Mac UNMUTE arriving on old link1 (id=7, muteRev=6) MUST DO NOTHING!
+        seq1 += 1
+        link1.emit(.control(.muteRequest(seq: seq1, id: 6, muted: true, muteRev: 5)))
+        let mutedBeforeReplace = await waitUntil { runner.currentSnapshot().muteOrder == 6 && runner.currentSnapshot().machine.state.muted }
+        XCTAssertTrue(mutedBeforeReplace)
+
+        link1.emit(.closed(.timeout))
+        let link2Created = await waitUntil {
+            rtcFactory.createdLinks.count >= 2 && runner.currentSnapshot().machine.state.staged?.committed == true
+        }
+        XCTAssertTrue(link2Created)
+        let link2 = try XCTUnwrap(rtcFactory.createdLinks.last)
+        XCTAssertNotEqual(link2.id, link1.id)
+        var seq2: UInt64 = 0
+        var rx2: UInt64 = 0
+        let promoted2 = await promoteLink(link2, healthSeq: &seq2, rx: &rx2)
+        XCTAssertTrue(promoted2)
+
+        // Deliver late unmute from OLD link1 directly into SenderMachine/runner -> MUST BE IGNORED!
+        runner.sendSync(.link(epoch: epoch1, id: link1.id, .control(.muteRequest(seq: seq1 + 1, id: 7, muted: false, muteRev: 6))))
+        XCTAssertTrue(capture.muted, "Late Mac unmute from replaced link1 must NEVER open capture")
+        XCTAssertEqual(runner.currentSnapshot().muteOrder, 6)
+
+        // 10. Restart persistence: shutdown while muted by Mac -> recreate runner with same MuteStateStore ->
+        //     starts muted (muteOrder resets to 0 on new process) -> fresh Mac Unmute(muteRev: 0) succeeds!
+        runner.shutdown()
+        XCTAssertTrue(muteStore.load().muted)
+
+        let capture2 = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let rtcFactory2 = FakeSenderRTCLinkFactory()
+        let saved = muteStore.load()
+        var initState2 = MachineState()
+        initState2.muted = saved.muted
+        let runner2 = SenderEffectRunner(
+            localID: localID,
+            store: pairingStore,
+            capture: capture2,
+            signaling: FakeSenderSignaling(boundary: boundary),
+            rtcFactory: rtcFactory2,
+            clock: FakeSenderClock(startMs: 200_000),
+            alarmScheduler: FakeSenderAlarmScheduler(),
+            initialMachine: SenderMachine(state: initState2),
+            muteStateStore: muteStore,
+            initialRequiresTwoTapUnmute: saved.requiresTwoTapUnmute
+        )
+        defer { runner2.shutdown() }
+
+        XCTAssertTrue(capture2.muted, "Reconstructed runner must start muted after Mac mute + restart")
+        runner2.sendSync(.credential(active: peer.revision))
+        runner2.sendSync(.foreground(true))
+        runner2.sendSync(.start(peer.id, revision: peer.revision))
+        let restartedReady = await waitUntil { runner2.currentSnapshot().machine.state.staged?.committed == true }
+        XCTAssertTrue(restartedReady)
+        let link3 = try XCTUnwrap(rtcFactory2.createdLinks.last)
+        link3.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
+        link3.emit(.channelOpen)
+        _ = await waitUntil { link3.sentControls.contains { if case .state = $0 { return true }; return false } }
+        let ack3 = link3.sentControls.compactMap { ctrl -> UInt64? in
+            if case let .state(s, _, _, _, _) = ctrl { return s }; return nil
+        }.max() ?? 1
+        link3.emit(.control(.health(seq: 1, ack: ack3, rx: 25, selected: true, output: true)))
+        let active3 = await waitUntil { runner2.currentSnapshot().machine.state.active?.healthy == true }
+        XCTAssertTrue(active3)
+        XCTAssertTrue(capture2.muted)
+        XCTAssertEqual(runner2.currentSnapshot().muteOrder, 0)
+
+        // Fresh Mac Unmute carrying muteRev=0 opens mic after restart!
+        link3.emit(.control(.muteRequest(seq: 2, id: 1, muted: false, muteRev: 0)))
+        let unmutedAfterRestart = await waitUntil { !runner2.currentSnapshot().machine.state.muted && runner2.currentSnapshot().muteOrder == 1 }
+        XCTAssertTrue(unmutedAfterRestart)
+        XCTAssertFalse(capture2.muted)
+    }
+
+    /// regression (macisland3-review): User presses and holds iPad Unmute at order 1,
+    /// Mac sends Mute (advancing order 1 -> 2), the iPad receives that snapshot on MainActor
+    /// BEFORE the user releases the button, and SwiftUI re-renders the button with order 2.
+    /// Releasing the held Unmute MUST still submit the press-time order 1 and be REFUSED so the
+    /// microphone stays muted; a subsequent fresh Unmute press+release at order 2 succeeds.
+    @MainActor
+    func testHeldIPadUnmuteRefusedWhenMacMuteSnapshotArrivesBeforeRelease() async throws {
+        let pairingStore = InMemoryPairingStore()
+        let peer = makePeer()
+        try pairingStore.replaceLocal(peer)
+
+        let muteStore = InMemoryMuteStoreForTests()
+        let clock = FakeSenderClock(startMs: 280_000)
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let rtcFactory = FakeSenderRTCLinkFactory()
+
+        let suiteName = "do.claude.skymic.tests.heldunmute.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let composer = iPadAppComposer(
+            localID: localID,
+            localName: "iPad Pro",
+            pairingStore: pairingStore,
+            capture: capture,
+            signaling: FakeSenderSignaling(boundary: boundary),
+            rtcFactory: rtcFactory,
+            clock: clock,
+            alarmScheduler: FakeSenderAlarmScheduler(),
+            muteStateStore: muteStore,
+            userDefaults: defaults,
+            isApplicationActive: { true },
+            installSystemMonitors: false,
+            startRefreshTimer: false,
+            initialPeerForTesting: peer
+        )
+        defer { composer.shutdown() }
+
+        composer.start()
+        let ready = await waitUntil { composer.runner.currentSnapshot().machine.state.staged?.committed == true }
+        XCTAssertTrue(ready)
+        let link = try XCTUnwrap(rtcFactory.createdLinks.last)
+        link.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
+        link.emit(.channelOpen)
+        _ = await waitUntil { link.sentControls.contains { if case .state = $0 { return true }; return false } }
+        let ack = link.sentControls.compactMap { ctrl -> UInt64? in
+            if case let .state(s, _, _, _, _) = ctrl { return s }; return nil
+        }.max() ?? 1
+        link.emit(.control(.health(seq: 1, ack: ack, rx: 25, selected: true, output: true)))
+        let active = await waitUntil { composer.model.isSending }
+        XCTAssertTrue(active)
+
+        // 1. Mute so iPad UI renders "Unmute" at muteOrder == 1 in the running session.
+        composer.setMute(true, origin: .appButton)
+        let uiSawOrder1 = await waitUntil {
+            composer.model.muted
+                && composer.model.muteOrder == 1
+                && composer.lastAppliedRunnerMuteOrderForTesting == 1
+        }
+        XCTAssertTrue(uiSawOrder1)
+        let epoch1 = composer.model.captureEpoch
+
+        // 2. iPad user presses and holds "Unmute" at order 1.
+        let tracker = MuteButtonPressTracker()
+        let pressBeginBinding = LinkedSenderView.makeMuteButtonBinding(
+            model: composer.model,
+            tracker: tracker,
+            onSetMute: composer.senderActions.onSetMute
+        )
+        XCTAssertEqual(
+            pressBeginBinding.renderedRequest,
+            MuteButtonRequest(targetMuted: false, captureEpoch: epoch1, muteOrder: 1, wasRunning: true)
+        )
+        pressBeginBinding.handlePressChanged(true)
+        XCTAssertEqual(tracker.capturedRequestForTesting, pressBeginBinding.renderedRequest)
+
+        // 3. While the button is still held, Mac sends Mute -> iPad accepts it and advances order 1 -> 2,
+        //    AND the iPad MainActor receives that snapshot BEFORE the user releases the button!
+        link.emit(.control(.muteRequest(seq: 2, id: 1, muted: true, muteRev: 1)))
+        let uiReceivedMacMuteSnapshotBeforeRelease = await waitUntil {
+            composer.model.muted
+                && composer.model.muteOrder == 2
+                && composer.lastAppliedRunnerMuteOrderForTesting == 2
+        }
+        XCTAssertTrue(
+            uiReceivedMacMuteSnapshotBeforeRelease,
+            "Snapshot of Mac's mute (order 2) must arrive on MainActor BEFORE button release"
+        )
+
+        // 4. SwiftUI re-renders the button from the updated model (order 2), and the user releases!
+        //    The held press MUST submit the press-time order 1 and be REFUSED by the runner.
+        let reRenderedBeforeRelease = LinkedSenderView.makeMuteButtonBinding(
+            model: composer.model,
+            tracker: tracker,
+            onSetMute: composer.senderActions.onSetMute
+        )
+        XCTAssertEqual(reRenderedBeforeRelease.renderedRequest.muteOrder, 2)
+        reRenderedBeforeRelease.activate()
+        reRenderedBeforeRelease.handlePressChanged(false)
+        _ = composer.runner.currentSnapshot()
+        try? await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertTrue(capture.muted, "Held Unmute released after Mac mute snapshot arrived MUST be refused")
+        XCTAssertTrue(composer.runner.currentSnapshot().machine.state.muted)
+        XCTAssertEqual(composer.runner.currentSnapshot().muteOrder, 2)
+        XCTAssertTrue(composer.model.muted)
+
+        // 5. Liveness: a fresh Unmute press+release started AFTER seeing order 2 succeeds cleanly.
+        let freshUnmuteBinding = LinkedSenderView.makeMuteButtonBinding(
+            model: composer.model,
+            tracker: tracker,
+            onSetMute: composer.senderActions.onSetMute
+        )
+        XCTAssertEqual(freshUnmuteBinding.renderedRequest.muteOrder, 2)
+        freshUnmuteBinding.handlePressChanged(true)
+        freshUnmuteBinding.activate()
+        let unmutedCleanly = await waitUntil {
+            !composer.runner.currentSnapshot().machine.state.muted
+                && !capture.muted
+                && composer.model.muteOrder == 3
+        }
+        XCTAssertTrue(unmutedCleanly, "Fresh Unmute started at order 2 must succeed")
+    }
+
+    @MainActor
+    func testRemoteMacMuteWithDelayedSnapshotDeliveryDisarmsFloatingControlAndRejectsStaleAppUnmute() async throws {
+        let pairingStore = InMemoryPairingStore()
+        let peer = makePeer()
+        try pairingStore.replaceLocal(peer)
+
+        let muteStore = InMemoryMuteStoreForTests()
+        let clock = FakeSenderClock(startMs: 300_000)
+        let capture = FakeSenderCapture(isSimulatorToneEnabled: true)
+        let rtcFactory = FakeSenderRTCLinkFactory()
+
+        let suiteName = "do.claude.skymic.tests.delayedmac.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let gateLock = OSAllocatedUnfairLock<(hold: Bool, buffered: [SenderRunnerSnapshot])>(initialState: (false, []))
+        var deliverNow: (@Sendable (SenderRunnerSnapshot) -> Void)?
+        var floatingDriver: TestDelayedFloatingControlDriver?
+
+        let composer = iPadAppComposer(
+            localID: localID,
+            localName: "iPad Pro",
+            pairingStore: pairingStore,
+            capture: capture,
+            signaling: FakeSenderSignaling(boundary: boundary),
+            rtcFactory: rtcFactory,
+            clock: clock,
+            alarmScheduler: FakeSenderAlarmScheduler(),
+            muteStateStore: muteStore,
+            userDefaults: defaults,
+            floatingControlDriverFactory: {
+                let drv = TestDelayedFloatingControlDriver(nowNs: { clock.nowMs() &* 1_000_000 })
+                floatingDriver = drv
+                return drv
+            },
+            isApplicationActive: { true },
+            installSystemMonitors: false,
+            startRefreshTimer: false,
+            initialPeerForTesting: peer,
+            snapshotObserverInterceptor: { base in
+                deliverNow = base
+                return { snap in
+                    let shouldHold = gateLock.withLock { st -> Bool in
+                        if st.hold {
+                            st.buffered.append(snap)
+                            return true
+                        }
+                        return false
+                    }
+                    if !shouldHold {
+                        base(snap)
+                    }
+                }
+            }
+        )
+        defer { composer.shutdown() }
+
+        composer.start()
+        let ready = await waitUntil { composer.runner.currentSnapshot().machine.state.staged?.committed == true }
+        XCTAssertTrue(ready)
+        let link = try XCTUnwrap(rtcFactory.createdLinks.last)
+        link.emit(.transport(iceConnected: true, dtlsConnected: true, selected: boundary))
+        link.emit(.channelOpen)
+        _ = await waitUntil { link.sentControls.contains { if case .state = $0 { return true }; return false } }
+        var inboundSeq: UInt64 = 0
+        var inboundRx: UInt64 = 0
+        func refreshMacHealth() async {
+            let ack = link.sentControls.compactMap { ctrl -> UInt64? in
+                if case let .state(s, _, _, _, _) = ctrl { return s }; return nil
+            }.max() ?? 1
+            inboundSeq += 1
+            inboundRx += 25
+            link.emit(.control(.health(seq: inboundSeq, ack: ack, rx: inboundRx, selected: true, output: true)))
+            let targetRx = inboundRx
+            _ = await waitUntil { composer.runner.currentSnapshot().machine.state.active?.rx == targetRx }
+        }
+        await refreshMacHealth()
+        let active = await waitUntil { composer.model.isSending }
+        XCTAssertTrue(active)
+
+        // Enable & open the floating control window, advance past the 1.5 s post-open guard,
+        // require two-tap via an interruption + recovery cycle, and mute at muteOrder=1.
+        composer.floatingControlEnabled = true
+        let drv = try XCTUnwrap(floatingDriver)
+        drv.simulateOpen(userInitiated: true)
+        clock.advance(by: 1_600)
+        drv.simulatePostOpenGuardExpired()
+
+        composer.setMute(true, origin: .appButton)
+        let uiSawMuted = await waitUntil { composer.model.muted && composer.lastAppliedRunnerMuteOrderForTesting == 1 }
+        XCTAssertTrue(uiSawMuted)
+
+        composer.handleAudioInterruptionBegan()
+        let intGen = capture.emitInterruptionOnset()
+        capture.emitState(.interrupted("Phone call"))
+        let interrupted = await waitUntil { composer.runner.currentSnapshot().isAudioInterrupted }
+        XCTAssertTrue(interrupted)
+
+        capture.emitCaptureRecovered(gen: intGen)
+        capture.emitState(.running)
+        composer.handleAudioInterruptionEnded()
+        let captureRecoveredRunning = await waitUntil {
+            let snap = composer.runner.currentSnapshot()
+            return snap.machine.state.capture == .running && !snap.isAudioInterrupted
+        }
+        XCTAssertTrue(captureRecoveredRunning)
+        await refreshMacHealth()
+        let readyForTwoTap = await waitUntil {
+            !composer.runner.currentSnapshot().isAudioInterrupted
+                && drv.requiresTwoTapUnmute
+                && drv.playEligibility == .needsTwoTapsToUnmute
+        }
+        XCTAssertTrue(readyForTwoTap, "Floating control must require two-tap unmute after interruption recovery")
+
+        // Arm the floating control's two-tap unmute prompt (first Play tap).
+        drv.simulateSetPlaying(true)
+        XCTAssertEqual(drv.playEligibility, .tapAgainToUnmute, "First Play tap must arm the floating control")
+        let disarmCountBeforeMacMute = drv.notifyExternalMuteCount
+
+        // Hold snapshots to MainActor! Meanwhile Mac sends redundant MUTE (advances muteOrder 1 -> 2)!
+        gateLock.withLock { $0.hold = true }
+        inboundSeq += 1
+        link.emit(.control(.muteRequest(seq: inboundSeq, id: 1, muted: true, muteRev: 1)))
+        let runnerAdvanced = await waitUntil { composer.runner.currentSnapshot().muteOrder == 2 }
+        XCTAssertTrue(runnerAdvanced)
+        XCTAssertEqual(composer.lastAppliedRunnerMuteOrderForTesting, 1, "UI snapshot is still delayed at order 1")
+
+        // User taps App Unmute based on stale UI snapshot (order 1) -> MUST BE REJECTED because Mac mute advanced order to 2!
+        composer.setMute(false, origin: .appButton)
+        _ = composer.runner.currentSnapshot()
+        XCTAssertTrue(capture.muted, "Stale App Unmute captured before Mac mute snapshot arrived must NOT open mic")
+        XCTAssertTrue(composer.runner.currentSnapshot().machine.state.muted)
+        XCTAssertEqual(composer.runner.currentSnapshot().muteOrder, 2)
+
+        // Release delayed snapshots -> MainActor receives order 2 AND MUST DISARM the floating control!
+        let buffered = gateLock.withLock { st -> [SenderRunnerSnapshot] in
+            st.hold = false
+            let out = st.buffered
+            st.buffered.removeAll()
+            return out
+        }
+        for s in buffered { deliverNow?(s) }
+        let caughtUp = await waitUntil { composer.lastAppliedRunnerMuteOrderForTesting == 2 }
+        XCTAssertTrue(caughtUp)
+        XCTAssertGreaterThan(
+            drv.notifyExternalMuteCount,
+            disarmCountBeforeMacMute,
+            "Arriving Mac mute snapshot must invoke notifyExternalMute() to disarm floating control"
+        )
+        XCTAssertEqual(
+            drv.playEligibility,
+            .needsTwoTapsToUnmute,
+            "Floating control must be disarmed (not .tapAgainToUnmute) after delayed Mac mute snapshot arrives"
+        )
+
+        // Behavioral proof of disarming: a single Play tap after 500 ms only re-arms (does NOT unmute),
+        // and only a second Play tap after another 500 ms unmutes!
+        clock.advance(by: 500)
+        await refreshMacHealth()
+        drv.simulateSetPlaying(true)
+        _ = composer.runner.currentSnapshot()
+        XCTAssertEqual(drv.playEligibility, .tapAgainToUnmute, "First tap after disarm must only re-arm")
+        XCTAssertTrue(capture.muted, "Single tap after Mac-mute disarm must NOT unmute microphone")
+        XCTAssertEqual(composer.runner.currentSnapshot().muteOrder, 2)
+
+        clock.advance(by: 500)
+        await refreshMacHealth()
+        drv.simulateSetPlaying(true)
+        let unmutedAfterTwoFreshTaps = await waitUntil {
+            !composer.runner.currentSnapshot().machine.state.muted
+                && !capture.muted
+                && composer.runner.currentSnapshot().muteOrder == 3
+        }
+        XCTAssertTrue(unmutedAfterTwoFreshTaps, "Two fresh Play taps after disarm must unmute cleanly")
+    }
+}
+
+@MainActor
+private final class TestDelayedFloatingControlDriver: FloatingControlDriving {
+    private var sm: FloatingControlStateMachine
+    private let nowNs: () -> UInt64
+
+    private(set) var notifyExternalMuteCount: Int = 0
+    private(set) var isAwaitingStopTeardown: Bool = false
+
+    var isEnabled: Bool = false {
+        didSet {
+            guard isEnabled != oldValue else { return }
+            execute(sm.setEnabled(isEnabled, isSupported: true, nowNs: nowNs()))
+            if isEnabled {
+                isAwaitingStopTeardown = false
+            } else if sm.pipLifecycle == .active || sm.pipLifecycle == .starting || sm.pipLifecycle == .stopping {
+                isAwaitingStopTeardown = true
+            } else {
+                isAwaitingStopTeardown = false
+                let completion = onDisableTeardownCompleted
+                onDisableTeardownCompleted = nil
+                completion?()
+            }
+        }
+    }
+
+    var isPictureInPictureSupported: Bool { sm.isSupported }
+    var isPictureInPicturePossible: Bool { isEnabled && sm.isSupported }
+    var windowStatus: FloatingWindowStatus { sm.windowStatus }
+    var isWindowOpen: Bool { sm.windowStatus.isOpen }
+    var playEligibility: FloatingPlayEligibility { sm.playEligibility(nowNs: nowNs()) }
+    var requiresTwoTapUnmute: Bool { sm.requiresTwoTapUnmute }
+    var isAudioInterrupted: Bool { sm.isAudioInterrupted }
+
+    var onRequestMuted: ((Bool) -> Void)?
+    var onMuteAction: ((FloatingMuteAction) -> Void)?
+    var onWindowStatusChanged: ((FloatingWindowStatus) -> Void)?
+    var onRequiresTwoTapUnmuteChanged: ((Bool) -> Void)?
+    var onCallback: ((FloatingCallbackRecord) -> Void)?
+    var onDisableTeardownCompleted: (() -> Void)?
+
+    private var lastPublishedStatus: FloatingWindowStatus = .disabled
+    private var lastPublishedRequiresTwoTap: Bool = false
+
+    init(nowNs: @escaping () -> UInt64) {
+        self.sm = FloatingControlStateMachine(isSupported: true)
+        self.nowNs = nowNs
+    }
+
+    func update(_ input: FloatingControlInput) {
+        execute(sm.applyConfirmedInput(input, nowNs: nowNs()))
+    }
+
+    func setAppInBackground(_ inBackground: Bool) {
+        execute(sm.setAppInBackground(inBackground, nowNs: nowNs()))
+    }
+
+    func restorePersistedTwoTapRequirement(_ required: Bool) {
+        execute(sm.restorePersistedTwoTapRequirement(required))
+    }
+
+    func notifyAudioInterruptionBegan() {
+        execute(sm.handleAudioInterruptionBegan(nowNs: nowNs()))
+    }
+
+    func notifyAudioInterruptionEnded() {
+        execute(sm.handleAudioInterruptionEnded(nowNs: nowNs()))
+    }
+
+    func notifyMediaServicesReset() {
+        execute(sm.handleMediaServicesReset(nowNs: nowNs()))
+    }
+
+    func notifyExternalMute() {
+        notifyExternalMuteCount += 1
+        execute(sm.handleExternalMute(nowNs: nowNs()))
+    }
+
+    func openFloatingWindow() {
+        simulateOpen(userInitiated: true)
+    }
+
+    func closeFloatingWindow() {
+        execute(sm.handlePiPWillStop(nowNs: nowNs()))
+        execute(sm.handlePiPDidStop())
+    }
+
+    func forceCompletePendingTeardown() {
+        isAwaitingStopTeardown = false
+        onDisableTeardownCompleted = nil
+        if sm.pipLifecycle != .inactive {
+            _ = sm.handlePiPDidStop()
+        }
+    }
+
+    func simulateOpen(userInitiated: Bool) {
+        if userInitiated {
+            sm.noteUserInitiatedPiPStart(nowNs: nowNs())
+        }
+        execute(sm.handlePiPWillStart(nowNs: nowNs()))
+        execute(sm.handlePiPDidStart(nowNs: nowNs()))
+    }
+
+    func simulateSetPlaying(_ playing: Bool) {
+        execute(sm.handlePiPSetPlaying(playing, nowNs: nowNs()))
+    }
+
+    func simulatePostOpenGuardExpired() {
+        execute(sm.handlePostOpenGuardExpired(nowNs: nowNs()))
+    }
+
+    private func execute(_ effects: FloatingStateEffects) {
+        if let frame = effects.renderFrame {
+            _ = sm.handleFrameEnqueued(frame, nowNs: nowNs())
+        }
+        if let action = effects.muteAction {
+            if let onMuteAction {
+                onMuteAction(action)
+            } else {
+                onRequestMuted?(action.requestedMuted)
+            }
+        } else if let requestedMuted = effects.requestMuted {
+            onRequestMuted?(requestedMuted)
+        }
+        let currentTwoTap = sm.requiresTwoTapUnmute
+        if currentTwoTap != lastPublishedRequiresTwoTap {
+            lastPublishedRequiresTwoTap = currentTwoTap
+            onRequiresTwoTapUnmuteChanged?(currentTwoTap)
+        }
+        let currentStatus = sm.windowStatus
+        if currentStatus != lastPublishedStatus {
+            lastPublishedStatus = currentStatus
+            onWindowStatusChanged?(currentStatus)
+        }
+    }
+}
+
+private final class InMemoryMuteStoreForTests: MuteStatePersisting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var state = PersistedMuteState(muted: false, requiresTwoTapUnmute: false)
+    func load() -> PersistedMuteState { lock.withLock { state } }
+    func save(muted: Bool, requiresTwoTapUnmute: Bool) {
+        lock.withLock { state = PersistedMuteState(muted: muted, requiresTwoTapUnmute: requiresTwoTapUnmute) }
     }
 }

@@ -10,6 +10,7 @@ public enum MenuBarIconState: String, CaseIterable, Equatable, Sendable {
     case connecting
     case receiving
     case senderMuted
+    case muteUnknown
     case paused
     case stalled
     case attention
@@ -27,6 +28,8 @@ public enum MenuBarIconState: String, CaseIterable, Equatable, Sendable {
             return "mic.fill"
         case .senderMuted:
             return "mic.slash"
+        case .muteUnknown:
+            return "questionmark.circle"
         case .paused:
             return "pause.circle"
         case .stalled:
@@ -50,6 +53,8 @@ public enum MenuBarIconState: String, CaseIterable, Equatable, Sendable {
             return "Receiving"
         case .senderMuted:
             return "Muted"
+        case .muteUnknown:
+            return "Mute unknown"
         case .paused:
             return "Paused"
         case .stalled:
@@ -70,9 +75,11 @@ public enum MenuBarIconState: String, CaseIterable, Equatable, Sendable {
         case .connecting:
             return "SkyMic: Connecting to paired device"
         case .receiving:
-            return "SkyMic: Receiving audio into BlackHole 2ch"
+            return "SkyMic: Receiving audio"
         case .senderMuted:
             return "SkyMic: Connected, muted on device"
+        case .muteUnknown:
+            return "SkyMic: Mute unknown"
         case .paused:
             return "SkyMic: Connected, paused on device"
         case .stalled:
@@ -171,7 +178,7 @@ public enum SenderPauseReason: Equatable, Sendable {
             if let detail, !detail.isEmpty {
                 return "Interrupted on your device (\(detail)). Audio resumes automatically when the interruption ends."
             }
-            return "Interrupted by a call, Siri, or another app on your device. Audio resumes automatically when it ends."
+            return "Microphone capture is paused on your device. Audio resumes automatically when it ends."
         case .noInputAvailable:
             return "No microphone input is available on your device. Audio resumes automatically when one is connected."
         case .microphoneCoveredOrMuted(let detail):
@@ -181,6 +188,29 @@ public enum SenderPauseReason: Equatable, Sendable {
             return "Your device's cover is closed or its hardware microphone switch is muted."
         case .needsForeground:
             return "iOS paused background recording. Open SkyMic on your device to resume."
+        }
+    }
+
+    public var unmuteDisabledReason: String {
+        switch self {
+        case .starting:
+            return "Starting microphone on device"
+        case .recovering:
+            return "Restarting microphone on device"
+        case .interrupted(let detail):
+            if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Paused on device (\(detail))"
+            }
+            return "Microphone is paused on device"
+        case .noInputAvailable:
+            return "No microphone available on device"
+        case .microphoneCoveredOrMuted(let detail):
+            if let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return detail
+            }
+            return "Microphone is covered or muted on device"
+        case .needsForeground:
+            return "Open SkyMic on device to resume"
         }
     }
 }
@@ -375,79 +405,326 @@ public struct PairingSheetModel: Equatable, Sendable {
     }
 }
 
+/// Explicit remote mute intent captured when a button/control press begins.
+/// Never recomputes "the opposite" after press time.
+public struct ExplicitMuteRequest: Equatable, Sendable {
+    public let desiredMuted: Bool
+    public let expectedLinkID: UUID?
+    public let expectedMuteRevision: UInt64?
+
+    public init(
+        desiredMuted: Bool,
+        expectedLinkID: UUID? = nil,
+        expectedMuteRevision: UInt64? = nil
+    ) {
+        self.desiredMuted = desiredMuted
+        self.expectedLinkID = expectedLinkID
+        self.expectedMuteRevision = expectedMuteRevision
+    }
+}
+
+/// Receiver-side view of remote mute availability, pending confirmation, uncertainty, and 3 s timeout error.
+public struct RemoteMuteControlState: Equatable, Sendable {
+    public let isMuted: Bool
+    public let isMuteUnknown: Bool
+    public let isPending: Bool
+    public let pendingDesiredMuted: Bool?
+    public let canToggle: Bool
+    public let disabledReason: String?
+    public let errorMessage: String?
+    public let linkID: UUID?
+    public let muteRevision: UInt64?
+
+    public init(
+        isMuted: Bool = false,
+        isMuteUnknown: Bool = false,
+        isPending: Bool = false,
+        pendingDesiredMuted: Bool? = nil,
+        canToggle: Bool = false,
+        disabledReason: String? = nil,
+        errorMessage: String? = nil,
+        linkID: UUID? = nil,
+        muteRevision: UInt64? = nil
+    ) {
+        self.isMuted = isMuted
+        self.isMuteUnknown = isMuteUnknown
+        self.isPending = isPending
+        self.pendingDesiredMuted = pendingDesiredMuted
+        self.canToggle = canToggle
+        self.disabledReason = disabledReason
+        self.errorMessage = errorMessage
+        self.linkID = linkID
+        self.muteRevision = muteRevision
+    }
+
+    /// Explicit boolean target shown by the mute button's label.
+    /// When mute state is unknown, always offers explicit `Mute` (`true`), never `Unmute`.
+    public var buttonTargetMuted: Bool {
+        if isMuteUnknown {
+            return true
+        }
+        return !isMuted
+    }
+
+    /// Explicit request snapshot captured at press begin and validated on `ReceiverEffectRunner`.
+    public var explicitRequest: ExplicitMuteRequest {
+        ExplicitMuteRequest(
+            desiredMuted: buttonTargetMuted,
+            expectedLinkID: linkID,
+            expectedMuteRevision: muteRevision
+        )
+    }
+
+    public static func defaultFor(
+        asleep: Bool,
+        connection: ReceiverConnectionStatus,
+        output: OutputState = .running,
+        outputDeviceName: String = "SkyMic",
+        isMuted: Bool? = nil,
+        isMuteUnknown: Bool = false,
+        canRequestMute: Bool? = nil,
+        canRequestUnmute: Bool? = nil,
+        pending: ReceiverPendingMuteRequest? = nil,
+        error: ReceiverMuteError? = nil,
+        linkID: UUID? = nil,
+        muteRevision: UInt64? = nil
+    ) -> RemoteMuteControlState {
+        let confirmedMuted: Bool
+        if let isMuted {
+            confirmedMuted = isMuted
+        } else if case .receiving(let senderMuted) = connection {
+            confirmedMuted = senderMuted
+        } else {
+            confirmedMuted = false
+        }
+
+        let targetIsMute = isMuteUnknown ? true : !confirmedMuted
+
+        let baseEligible: Bool
+        if let canRequestMute {
+            baseEligible = canRequestMute
+        } else if asleep {
+            baseEligible = false
+        } else {
+            switch connection {
+            case .receiving, .paused:
+                baseEligible = true
+            case .idle, .answering, .verifying, .stalled:
+                baseEligible = false
+            }
+        }
+
+        let pauseReason: SenderPauseReason?
+        if case .paused(let reason) = connection {
+            pauseReason = reason
+        } else {
+            pauseReason = nil
+        }
+
+        let outputUnavailable = (output != .running)
+        let isOutputProblem: Bool
+        switch output {
+        case .deviceMissing, .failed:
+            isOutputProblem = true
+        case .stopped, .starting, .running:
+            isOutputProblem = false
+        }
+
+        let eligible: Bool
+        if !baseEligible {
+            eligible = false
+        } else if targetIsMute {
+            // Mute stays available whenever the link can carry remote mute requests.
+            eligible = true
+        } else {
+            let unmuteRuleOK = canRequestUnmute ?? true
+            eligible = unmuteRuleOK && pauseReason == nil && !outputUnavailable
+        }
+
+        let disabledReason: String?
+        if eligible {
+            disabledReason = nil
+        } else if !baseEligible {
+            if asleep {
+                disabledReason = "Unavailable while Mac is asleep"
+            } else {
+                switch connection {
+                case .idle:
+                    disabledReason = "No active connection to device"
+                case .answering, .verifying:
+                    disabledReason = "Connecting to device"
+                case .stalled(.missingAudio, _):
+                    disabledReason = "Unavailable while audio is stalled"
+                case .stalled(.missingControl, _):
+                    disabledReason = "Unavailable while connection is stalled"
+                case .receiving, .paused:
+                    disabledReason = "Verifying connection to device"
+                }
+            }
+        } else if isOutputProblem {
+            disabledReason = "\(outputDeviceName) output is not available"
+        } else if let pauseReason {
+            disabledReason = pauseReason.unmuteDisabledReason
+        } else if output == .starting {
+            disabledReason = "Starting \(outputDeviceName) output"
+        } else if output == .stopped {
+            disabledReason = "\(outputDeviceName) output is not ready"
+        } else {
+            disabledReason = "Cannot unmute right now"
+        }
+
+        return RemoteMuteControlState(
+            isMuted: confirmedMuted,
+            isMuteUnknown: isMuteUnknown,
+            isPending: pending != nil,
+            pendingDesiredMuted: pending?.desiredMuted,
+            canToggle: eligible,
+            disabledReason: disabledReason,
+            errorMessage: error?.displayText,
+            linkID: linkID,
+            muteRevision: muteRevision
+        )
+    }
+}
+
 /// Plain immutable model read by all Mac views.
 public struct MacReceiverModel: Equatable, Sendable {
+    public static let audioOverloadedPlugInThreshold = 200
+    public static let audioOverloadedStatusLine = "macOS audio is overloaded. Restart your Mac."
+
+    public static func isAudioOverloaded(plugInCount: Int?) -> Bool {
+        guard let plugInCount else { return false }
+        return plugInCount >= audioOverloadedPlugInThreshold
+    }
+
     public let asleep: Bool
     public let listener: ListenerState
     public let output: OutputState
+    public let outputDeviceName: String
     public let connection: ReceiverConnectionStatus
     public let replacement: ReplacementLinkStatus
     /// True when the active link's control channel is delayed while audio playout continues.
     public let controlDelayed: Bool
+    /// True when mute state cannot be trusted.
+    public let muteStateUnknown: Bool
+    /// True when a peer session `Hello` was refused due to protocol version mismatch.
+    public let versionMismatch: Bool
     public let pairedDevice: PairedDeviceSummary?
     public let telemetry: AudioLinkTelemetry
     public let microphonePermission: MicrophonePermissionState
     public let boundaryViolations: Int
     public let statusMessage: String?
     public let credentialErrorMessage: String?
+    public let audioOverloaded: Bool
+    public let routeRestartNotice: String?
     public let launchAtLogin: Bool
+    public let showIsland: Bool
+    public let muteControl: RemoteMuteControlState
     public let pairingSheet: PairingSheetModel?
 
     public init(
         asleep: Bool = false,
         listener: ListenerState = .stopped,
         output: OutputState = .stopped,
+        outputDeviceName: String = "SkyMic",
         connection: ReceiverConnectionStatus = .idle,
         replacement: ReplacementLinkStatus = .none,
         controlDelayed: Bool = false,
+        muteStateUnknown: Bool? = nil,
+        versionMismatch: Bool = false,
         pairedDevice: PairedDeviceSummary? = nil,
         telemetry: AudioLinkTelemetry = .empty,
         microphonePermission: MicrophonePermissionState = .granted,
         boundaryViolations: Int = 0,
         statusMessage: String? = nil,
         credentialErrorMessage: String? = nil,
+        audioOverloaded: Bool = false,
+        routeRestartNotice: String? = nil,
         launchAtLogin: Bool = true,
+        showIsland: Bool = true,
+        muteControl: RemoteMuteControlState? = nil,
         pairingSheet: PairingSheetModel? = nil
     ) {
         self.asleep = asleep
         self.listener = listener
         self.output = output
+        self.outputDeviceName = outputDeviceName
         self.connection = connection
         self.replacement = replacement
         self.controlDelayed = controlDelayed
+        let isActiveMediaConnection: Bool
+        switch connection {
+        case .receiving, .paused:
+            isActiveMediaConnection = !asleep
+        default:
+            isActiveMediaConnection = false
+        }
+        let resolvedMuteUnknown = muteStateUnknown ?? (isActiveMediaConnection && controlDelayed)
+        self.muteStateUnknown = resolvedMuteUnknown
+        self.versionMismatch = versionMismatch
         self.pairedDevice = pairedDevice
         self.telemetry = telemetry
         self.microphonePermission = microphonePermission
         self.boundaryViolations = boundaryViolations
         self.statusMessage = statusMessage
         self.credentialErrorMessage = credentialErrorMessage
+        self.audioOverloaded = audioOverloaded
+        self.routeRestartNotice = routeRestartNotice
         self.launchAtLogin = launchAtLogin
+        self.showIsland = showIsland
+        self.muteControl = muteControl ?? RemoteMuteControlState.defaultFor(
+            asleep: asleep,
+            connection: connection,
+            output: output,
+            outputDeviceName: outputDeviceName,
+            isMuteUnknown: resolvedMuteUnknown
+        )
         self.pairingSheet = pairingSheet
     }
 
-    /// Maps a live `MicLinkCore.ReceiverMachine` (including delayed-control state and
-    /// authoritative stall cause) into the view model without keeping any secret key material.
+    /// Maps a live `MicLinkCore.ReceiverMachine` (including late-control handling delayed-control state,
+    /// authoritative stall cause, and remote mute / Mute unknown state) into the view model
+    /// without keeping any secret key material.
     public static func from(
         receiver: ReceiverMachine,
         pairedDevice: PairedDeviceSummary?,
         telemetry: AudioLinkTelemetry,
         microphonePermission: MicrophonePermissionState,
         launchAtLogin: Bool,
+        showIsland: Bool = true,
         pairingSheet: PairingSheetModel? = nil,
         credentialErrorMessage: String? = nil,
-        nowMs: UInt64 = 0
+        outputDeviceName: String = "SkyMic",
+        audioOverloaded: Bool = false,
+        routeRestartNotice: String? = nil,
+        nowMs: UInt64 = 0,
+        muteStateUnknownOverride: Bool? = nil,
+        versionMismatch: Bool = false
     ) -> MacReceiverModel {
-        from(
+        let machineMuteUnknown = nowMs > 0
+            ? receiver.isMuteStateUnknown(at: nowMs)
+            : receiver.isMuteStateUnknown
+        return from(
             machineState: receiver.state,
             pairedDevice: pairedDevice,
             telemetry: telemetry,
             microphonePermission: microphonePermission,
             launchAtLogin: launchAtLogin,
+            showIsland: showIsland,
             pairingSheet: pairingSheet,
             credentialErrorMessage: credentialErrorMessage,
+            outputDeviceName: outputDeviceName,
+            audioOverloaded: audioOverloaded,
+            routeRestartNotice: routeRestartNotice,
             nowMs: nowMs,
             controlDelayed: receiver.isControlDelayed,
-            stallCause: receiver.activeStallCause
+            muteStateUnknown: (muteStateUnknownOverride ?? false) || machineMuteUnknown,
+            versionMismatch: versionMismatch,
+            stallCause: receiver.activeStallCause,
+            canRequestMute: receiver.canRequestMute,
+            canRequestUnmute: receiver.canRequestUnmute,
+            pendingMuteRequest: receiver.pendingMuteRequest,
+            muteError: receiver.lastMuteError
         )
     }
 
@@ -458,11 +735,21 @@ public struct MacReceiverModel: Equatable, Sendable {
         telemetry: AudioLinkTelemetry,
         microphonePermission: MicrophonePermissionState,
         launchAtLogin: Bool,
+        showIsland: Bool = true,
         pairingSheet: PairingSheetModel? = nil,
         credentialErrorMessage: String? = nil,
+        outputDeviceName: String = "SkyMic",
+        audioOverloaded: Bool = false,
+        routeRestartNotice: String? = nil,
         nowMs: UInt64 = 0,
         controlDelayed: Bool = false,
-        stallCause: ReceiverStallCause? = nil
+        muteStateUnknown: Bool = false,
+        versionMismatch: Bool = false,
+        stallCause: ReceiverStallCause? = nil,
+        canRequestMute: Bool? = nil,
+        canRequestUnmute: Bool? = nil,
+        pendingMuteRequest: ReceiverPendingMuteRequest? = nil,
+        muteError: ReceiverMuteError? = nil
     ) -> MacReceiverModel {
         let connection: ReceiverConnectionStatus
         let replacement: ReplacementLinkStatus
@@ -527,6 +814,16 @@ public struct MacReceiverModel: Equatable, Sendable {
             replacement = .none
         }
 
+        let effectiveControlDelayed = !machineState.asleep && machineState.active != nil && controlDelayed
+        let isReceivingOrPaused: Bool
+        switch connection {
+        case .receiving, .paused:
+            isReceivingOrPaused = !machineState.asleep && machineState.active != nil
+        default:
+            isReceivingOrPaused = false
+        }
+        let effectiveMuteUnknown = isReceivingOrPaused && (muteStateUnknown || effectiveControlDelayed)
+
         let effectiveTelemetry: AudioLinkTelemetry
         switch connection {
         case .idle, .answering:
@@ -541,7 +838,19 @@ public struct MacReceiverModel: Equatable, Sendable {
             )
         case .receiving(senderMuted: false):
             effectiveTelemetry = telemetry
-        case .receiving(senderMuted: true), .paused, .stalled:
+        case .receiving(senderMuted: true):
+            if effectiveMuteUnknown {
+                effectiveTelemetry = telemetry
+            } else {
+                effectiveTelemetry = AudioLinkTelemetry(
+                    levelDBFS: nil,
+                    roundTripMs: telemetry.roundTripMs,
+                    roundTripStale: telemetry.roundTripStale,
+                    jitterMs: telemetry.jitterMs,
+                    packetLossPercent: telemetry.packetLossPercent
+                )
+            }
+        case .paused, .stalled:
             effectiveTelemetry = AudioLinkTelemetry(
                 levelDBFS: nil,
                 roundTripMs: telemetry.roundTripMs,
@@ -551,22 +860,45 @@ public struct MacReceiverModel: Equatable, Sendable {
             )
         }
 
-        let effectiveControlDelayed = !machineState.asleep && machineState.active != nil && controlDelayed
+        let activeMuted = machineState.active?.muted ?? false
+        let activeLinkID = machineState.active?.id
+        let activeMuteRev = machineState.active?.muteRevision
+        let effectiveMuteControl = RemoteMuteControlState.defaultFor(
+            asleep: machineState.asleep,
+            connection: connection,
+            output: machineState.output,
+            outputDeviceName: outputDeviceName,
+            isMuted: activeMuted,
+            isMuteUnknown: effectiveMuteUnknown,
+            canRequestMute: canRequestMute,
+            canRequestUnmute: canRequestUnmute,
+            pending: pendingMuteRequest,
+            error: muteError,
+            linkID: activeLinkID,
+            muteRevision: activeMuteRev
+        )
 
         return MacReceiverModel(
             asleep: machineState.asleep,
             listener: machineState.listener,
             output: machineState.output,
+            outputDeviceName: outputDeviceName,
             connection: connection,
             replacement: replacement,
             controlDelayed: effectiveControlDelayed,
+            muteStateUnknown: effectiveMuteUnknown,
+            versionMismatch: !machineState.asleep && versionMismatch,
             pairedDevice: pairedDevice,
             telemetry: effectiveTelemetry,
             microphonePermission: microphonePermission,
             boundaryViolations: machineState.violations,
             statusMessage: machineState.message,
             credentialErrorMessage: credentialErrorMessage,
+            audioOverloaded: audioOverloaded,
+            routeRestartNotice: routeRestartNotice,
             launchAtLogin: launchAtLogin,
+            showIsland: showIsland,
+            muteControl: effectiveMuteControl,
             pairingSheet: pairingSheet
         )
     }
@@ -607,8 +939,16 @@ public struct MacReceiverModel: Equatable, Sendable {
         if isListenerProblem || isOutputProblem || microphonePermission != .granted {
             return .attention
         }
-        if boundaryViolations > 0 && connection == .idle {
+        if (boundaryViolations > 0 || versionMismatch) && connection == .idle {
             return .attention
+        }
+        if muteStateUnknown {
+            switch connection {
+            case .receiving, .paused:
+                return .muteUnknown
+            default:
+                break
+            }
         }
         switch connection {
         case .receiving(senderMuted: false):
@@ -640,7 +980,7 @@ public struct MacReceiverModel: Equatable, Sendable {
         }
         switch output {
         case .deviceMissing:
-            return "BlackHole 2ch Not Found"
+            return "\(outputDeviceName) Not Found"
         case .failed:
             return "Audio Output Error"
         case .stopped, .starting, .running:
@@ -648,6 +988,14 @@ public struct MacReceiverModel: Equatable, Sendable {
         }
         if microphonePermission != .granted {
             return "Permission Needed"
+        }
+        if muteStateUnknown {
+            switch connection {
+            case .receiving, .paused:
+                return "Mute unknown"
+            default:
+                break
+            }
         }
         switch connection {
         case .receiving(senderMuted: false):
@@ -663,6 +1011,9 @@ public struct MacReceiverModel: Equatable, Sendable {
         case .answering:
             return "Connecting…"
         case .idle:
+            if versionMismatch {
+                return "Update SkyMic"
+            }
             if boundaryViolations > 0 {
                 return "Connection Blocked"
             }
@@ -680,6 +1031,14 @@ public struct MacReceiverModel: Equatable, Sendable {
         if isListenerProblem || isOutputProblem || microphonePermission != .granted {
             return "Attention"
         }
+        if muteStateUnknown {
+            switch connection {
+            case .receiving, .paused:
+                return "Mute unknown"
+            default:
+                break
+            }
+        }
         switch connection {
         case .receiving(senderMuted: false):
             return controlDelayed ? "Impaired" : "Live"
@@ -692,6 +1051,9 @@ public struct MacReceiverModel: Equatable, Sendable {
         case .answering, .verifying:
             return "Connecting"
         case .idle:
+            if versionMismatch {
+                return "Update"
+            }
             if boundaryViolations > 0 {
                 return "Blocked"
             }
@@ -712,6 +1074,14 @@ public struct MacReceiverModel: Equatable, Sendable {
         if microphonePermission != .granted {
             return .warning
         }
+        if muteStateUnknown {
+            switch connection {
+            case .receiving, .paused:
+                return .caution
+            default:
+                break
+            }
+        }
         switch connection {
         case .receiving(senderMuted: false):
             return controlDelayed ? .caution : .live
@@ -724,25 +1094,52 @@ public struct MacReceiverModel: Equatable, Sendable {
         case .answering, .verifying:
             return .active
         case .idle:
-            return boundaryViolations > 0 ? .critical : .neutral
+            if versionMismatch || boundaryViolations > 0 {
+                return .critical
+            }
+            return .neutral
         }
+    }
+
+    public var menuBarAccessibilityLabel: String {
+        if iconState == .receiving {
+            return "SkyMic: Receiving audio into \(outputDeviceName)"
+        }
+        return iconState.accessibilityLabel
     }
 
     public var connectionStateSubtitle: String? {
         if asleep {
             return "Listener and audio output are stopped while this Mac is asleep."
         }
+        if audioOverloaded {
+            return Self.audioOverloadedStatusLine
+        }
         if isListenerProblem {
             return nil
         }
         if isOutputProblem {
             if hasCommittedLink {
-                return "Connected to your device, but audio is discarded until BlackHole 2ch is available."
+                return "Connected to your device, but audio is discarded until \(outputDeviceName) is available."
             }
             return nil
         }
         if microphonePermission != .granted {
             return nil
+        }
+        if muteStateUnknown {
+            switch connection {
+            case .receiving, .paused:
+                if controlDelayed {
+                    return "Status updates from your device are delayed. Waves show real audio arriving."
+                }
+                if muteControl.errorMessage != nil {
+                    return "Mute state could not be confirmed from device. Waves show real audio arriving."
+                }
+                return "Audio is arriving while device last reported muted. Waves show real audio arriving."
+            default:
+                break
+            }
         }
         switch connection {
         case .receiving(senderMuted: false):
@@ -750,9 +1147,9 @@ public struct MacReceiverModel: Equatable, Sendable {
                 return note
             }
             if controlDelayed {
-                return "Playing into BlackHole 2ch. Status updates from your device are delayed."
+                return "Playing into \(outputDeviceName). Status updates from your device are delayed."
             }
-            return "Playing into BlackHole 2ch."
+            return "Playing into \(outputDeviceName)."
         case .receiving(senderMuted: true):
             if controlDelayed {
                 return "Connection is active, but status updates from your device are delayed. Your device's microphone is muted."
@@ -770,6 +1167,9 @@ public struct MacReceiverModel: Equatable, Sendable {
         case .answering:
             return "Negotiating encrypted media link with your paired device."
         case .idle:
+            if versionMismatch {
+                return "Update SkyMic on both devices"
+            }
             if boundaryViolations > 0 {
                 return nil
             }
@@ -777,7 +1177,7 @@ public struct MacReceiverModel: Equatable, Sendable {
                 return "Checking Tailscale identity and opening listener."
             }
             if pairedDevice == nil {
-                return "Pair your iPad or iPhone to send microphone audio to BlackHole 2ch."
+                return "Pair your iPad or iPhone to send microphone audio to \(outputDeviceName)."
             }
             return "Start SkyMic on your paired device to begin sending audio."
         }
@@ -850,10 +1250,14 @@ public struct MacReceiverModel: Equatable, Sendable {
     /// True when the audio level meter should actively display signal level.
     public var showsLiveAudioLevel: Bool {
         guard !asleep, !isOutputProblem else { return false }
-        if case .receiving(senderMuted: false) = connection {
+        switch connection {
+        case .receiving(senderMuted: false):
             return telemetry.levelDBFS != nil
+        case .receiving(senderMuted: true):
+            return muteStateUnknown && telemetry.levelDBFS != nil
+        default:
+            return false
         }
-        return false
     }
 
     public var canStartPairing: Bool {
@@ -863,6 +1267,11 @@ public struct MacReceiverModel: Equatable, Sendable {
     public var listenerEndpointText: String? {
         guard case let .listening(address, _, port) = listener else { return nil }
         return "\(address):\(port)"
+    }
+
+    public var versionMismatchNotice: String? {
+        guard versionMismatch else { return nil }
+        return "Update SkyMic on both devices"
     }
 
     public var boundaryViolationNotice: String? {
@@ -885,8 +1294,11 @@ public struct MacReceiverActions: Sendable {
     public var onDismissPermissionPrompt: @MainActor () -> Void
     public var onOpenMicrophoneSettings: @MainActor () -> Void
     public var onToggleLaunchAtLogin: @MainActor (Bool) -> Void
+    public var onToggleShowIsland: @MainActor (Bool) -> Void
+    public var onRequestMute: @MainActor (ExplicitMuteRequest) -> Void
     public var onRetryCredentialLoad: @MainActor () -> Void
     public var onOpenDiagnostics: (@MainActor () -> Void)?
+    public var onOpenAbout: (@MainActor () -> Void)?
     public var onQuit: @MainActor () -> Void
 
     public init(
@@ -899,8 +1311,11 @@ public struct MacReceiverActions: Sendable {
         onDismissPermissionPrompt: @escaping @MainActor () -> Void = {},
         onOpenMicrophoneSettings: @escaping @MainActor () -> Void = {},
         onToggleLaunchAtLogin: @escaping @MainActor (Bool) -> Void = { _ in },
+        onToggleShowIsland: @escaping @MainActor (Bool) -> Void = { _ in },
+        onRequestMute: @escaping @MainActor (ExplicitMuteRequest) -> Void = { _ in },
         onRetryCredentialLoad: @escaping @MainActor () -> Void = {},
         onOpenDiagnostics: (@MainActor () -> Void)? = nil,
+        onOpenAbout: (@MainActor () -> Void)? = nil,
         onQuit: @escaping @MainActor () -> Void = {}
     ) {
         self.onOpenPairing = onOpenPairing
@@ -912,8 +1327,11 @@ public struct MacReceiverActions: Sendable {
         self.onDismissPermissionPrompt = onDismissPermissionPrompt
         self.onOpenMicrophoneSettings = onOpenMicrophoneSettings
         self.onToggleLaunchAtLogin = onToggleLaunchAtLogin
+        self.onToggleShowIsland = onToggleShowIsland
+        self.onRequestMute = onRequestMute
         self.onRetryCredentialLoad = onRetryCredentialLoad
         self.onOpenDiagnostics = onOpenDiagnostics
+        self.onOpenAbout = onOpenAbout
         self.onQuit = onQuit
     }
 

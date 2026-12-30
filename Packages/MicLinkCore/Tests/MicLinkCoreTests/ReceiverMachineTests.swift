@@ -64,7 +64,7 @@ final class ReceiverMachineTests: XCTestCase {
         )
         driver.sendRaw(.link(epoch: epoch, id: linkID, .channelOpen), at: startMs + 70)
         driver.sendRaw(
-            .link(epoch: epoch, id: linkID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false))),
+            .link(epoch: epoch, id: linkID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0))),
             at: startMs + 80
         )
         driver.sendRaw(.link(epoch: epoch, id: linkID, .packets(1)), at: startMs + 90)
@@ -365,7 +365,7 @@ final class ReceiverMachineTests: XCTestCase {
             driver.sendRaw(.link(epoch: epoch, id: bID, .answerReady(ticket: ticket, revision: TestFixtures.revision1, .success(TestFixtures.answerSDP))), at: 1_040)
             driver.sendRaw(.output(token: driver.machine.state.outputToken, .running), at: 1_045)
             driver.sendRaw(.link(epoch: epoch, id: bID, .channelOpen), at: 1_050)
-            driver.sendRaw(.link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 0, capture: "running", muted: false))), at: 1_060)
+            driver.sendRaw(.link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0))), at: 1_060)
 
             // Packets arrive while NOT yet verified -> updates baseline only, NEVER routes!
             let preVerifyPackets = driver.sendRaw(.link(epoch: epoch, id: bID, .packets(10)), at: 1_070)
@@ -388,7 +388,7 @@ final class ReceiverMachineTests: XCTestCase {
         do {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 1_000)
             let bID = stageVerifiedB(in: &driver, baseMs: 1_200)
-            driver.sendRaw(.link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false))), at: 1_250)
+            driver.sendRaw(.link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0))), at: 1_250)
 
             let bWinEffects = driver.sendRaw(.link(epoch: epoch, id: bID, .packets(1)), at: 1_260)
             XCTAssertEqual(driver.machine.state.active?.id, bID)
@@ -427,7 +427,7 @@ final class ReceiverMachineTests: XCTestCase {
         do {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 1_000)
             // Keep A's snapshot current at t=2700, STILL echoing old health seq=1 sent at t=1070 (age 1630 > 1500)!
-            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false))), at: 2_700)
+            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false, muteRev: 0))), at: 2_700)
             let bID = stageVerifiedB(in: &driver, baseMs: 2_750)
 
             let staleAckAudio = driver.sendRaw(.link(epoch: epoch, id: aID, .packets(5)), at: 2_800)
@@ -449,7 +449,7 @@ final class ReceiverMachineTests: XCTestCase {
             driver.sendRaw(.output(token: driver.machine.state.outputToken, .running), at: 1_095)
 
             let pauseEffects = driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: 1_100
             )
             XCTAssertEqual(driver.machine.state.active?.id, bID)
@@ -469,7 +469,7 @@ final class ReceiverMachineTests: XCTestCase {
             let bID = stageVerifiedB(in: &driver, baseMs: 1_200)
 
             driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: 1_260
             )
             XCTAssertEqual(driver.machine.state.active?.id, aID)
@@ -499,7 +499,7 @@ final class ReceiverMachineTests: XCTestCase {
         let audioBefore = driver.machine.state.alarm(kind: .audio, link: aID)!
         XCTAssertEqual(audioBefore.dueMs, 1_090 + Timing.receiverAudioDeadlineMs)
         driver.sendRaw(
-            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false))),
+            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false, muteRev: 0))),
             at: 1_500
         )
         XCTAssertEqual(driver.machine.state.alarm(kind: .audio, link: aID), audioBefore)
@@ -515,7 +515,7 @@ final class ReceiverMachineTests: XCTestCase {
 
         // Running snapshot alone CANNOT clear stall or drop!
         driver.sendRaw(
-            .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false))),
+            .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false, muteRev: 0))),
             at: audioBefore.dueMs + 500
         )
         XCTAssertEqual(driver.machine.state.active?.phase, .stalled)
@@ -540,7 +540,7 @@ final class ReceiverMachineTests: XCTestCase {
 
         // Subsequent verified running snapshot clears control-delayed state and rearms .sender without detaching route!
         let snapEffects = driver.sendRaw(
-            .link(epoch: epoch, id: aID, .control(.state(seq: 4, ack: 1, capture: "running", muted: false))),
+            .link(epoch: epoch, id: aID, .control(.state(seq: 4, ack: 1, capture: "running", muted: false, muteRev: 0))),
             at: senderAlarm.dueMs + 200
         )
         XCTAssertFalse(driver.machine.isControlDelayed)
@@ -571,7 +571,7 @@ final class ReceiverMachineTests: XCTestCase {
             XCTAssertNotNil(driver.machine.state.alarm(kind: .drop, link: aID))
 
             let pauseEffects = driver.sendRaw(
-                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: audioAlarm.dueMs + 500
             )
             XCTAssertEqual(driver.machine.state.active?.phase, .paused)
@@ -786,10 +786,10 @@ final class ReceiverMachineTests: XCTestCase {
         })
 
         // Stale seq dropped.
-        XCTAssertTrue(driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false))), at: 1_160).isEmpty)
+        XCTAssertTrue(driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false, muteRev: 0))), at: 1_160).isEmpty)
 
         // Terminal capture closes link.
-        let termEffects = driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "permissionDenied", muted: false))), at: 1_170)
+        let termEffects = driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "permissionDenied", muted: false, muteRev: 0))), at: 1_170)
         XCTAssertNil(driver.machine.state.active)
         XCTAssertTrue(termEffects.linkEffects(for: aID).contains { $0.effect == .close })
 
@@ -801,7 +801,7 @@ final class ReceiverMachineTests: XCTestCase {
 
         // Unknown capture state string closes link.
         var (driver3, epoch3, aID3) = makeReceivingReceiver(startMs: 3_000)
-        let badCap = driver3.sendRaw(.link(epoch: epoch3, id: aID3, .control(.state(seq: 2, ack: 1, capture: "bogusState", muted: false))), at: 3_100)
+        let badCap = driver3.sendRaw(.link(epoch: epoch3, id: aID3, .control(.state(seq: 2, ack: 1, capture: "bogusState", muted: false, muteRev: 0))), at: 3_100)
         XCTAssertNil(driver3.machine.state.active)
         XCTAssertTrue(badCap.linkEffects(for: aID3).contains { $0.effect == .close })
     }
@@ -855,7 +855,7 @@ final class ReceiverMachineTests: XCTestCase {
 
         // Audio deadline expires on B -> removes B only, preserves A!
         let b3 = stageVerifiedB(in: &driver, baseMs: 11_000)
-        driver.sendRaw(.link(epoch: epoch, id: b3, .control(.state(seq: 1, ack: 1, capture: "running", muted: false))), at: 11_050)
+        driver.sendRaw(.link(epoch: epoch, id: b3, .control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0))), at: 11_050)
         let b3Audio = driver.machine.state.alarm(kind: .audio, link: b3)!
         let aEffects = driver.sendRaw(.fired(epoch: epoch, b3Audio), at: b3Audio.dueMs)
         XCTAssertNil(driver.machine.state.staged)
@@ -888,13 +888,13 @@ final class ReceiverMachineTests: XCTestCase {
         XCTAssertEqual(fail2.armedAlarms(kind: .outputRetry).first?.dueMs, rearmed.dueMs + 50 + Timing.receiverOutputRetryDelayMs)
 
         // Pause A -> silences route immediately, cancels audio; resume -> enters .verifying with 1500 ms audio deadline!
-        let pauseEffects = driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false))), at: rearmed.dueMs + 100)
+        let pauseEffects = driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false, muteRev: 0))), at: rearmed.dueMs + 100)
         XCTAssertEqual(driver.machine.state.active?.phase, .paused)
         XCTAssertNil(driver.machine.routedLinkID)
         XCTAssertEqual(pauseEffects.routes(), [RouteChange(from: aID, to: nil)])
         XCTAssertNil(driver.machine.state.alarm(kind: .audio, link: aID))
 
-        let resumeEffects = driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false))), at: rearmed.dueMs + 200)
+        let resumeEffects = driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false, muteRev: 0))), at: rearmed.dueMs + 200)
         XCTAssertEqual(driver.machine.state.active?.phase, .verifying)
         XCTAssertNil(driver.machine.routedLinkID) // Not routed until fresh audio arrives!
         XCTAssertEqual(resumeEffects.armedAlarms(kind: .audio).first?.dueMs, rearmed.dueMs + 200 + Timing.receiverAudioDeadlineMs)
@@ -932,7 +932,7 @@ final class ReceiverMachineTests: XCTestCase {
 
             // 3. Running snapshot arrives while A is STILL unverified -> does not rearm .sender or clear controlDelayed.
             driver.sendRaw(
-                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false))),
+                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false, muteRev: 0))),
                 at: senderAlarm.dueMs + 100
             )
             XCTAssertNil(driver.machine.state.alarm(kind: .sender, link: aID))
@@ -980,7 +980,7 @@ final class ReceiverMachineTests: XCTestCase {
             driver.sendRaw(.link(epoch: epoch, id: aID, .transport(iceConnected: true, dtlsConnected: true, selected: nil)), at: 1_200)
             let senderAlarm = driver.machine.state.alarm(kind: .sender, link: aID)!
             driver.sendRaw(.fired(epoch: epoch, senderAlarm), at: senderAlarm.dueMs)
-            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false))), at: senderAlarm.dueMs + 100)
+            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false, muteRev: 0))), at: senderAlarm.dueMs + 100)
             driver.sendRaw(.link(epoch: epoch, id: aID, .transport(iceConnected: true, dtlsConnected: true, selected: TestFixtures.receiverBoundary)), at: senderAlarm.dueMs + 200)
             driver.sendRaw(.link(epoch: epoch, id: aID, .packets(2)), at: senderAlarm.dueMs + 250)
             XCTAssertEqual(driver.machine.routedLinkID, aID)
@@ -989,7 +989,7 @@ final class ReceiverMachineTests: XCTestCase {
             // Fresh verified running snapshot clears controlDelayed and rearms .sender.
             let freshSnapTime = senderAlarm.dueMs + 300
             let snapEffects = driver.sendRaw(
-                .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false))),
+                .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false, muteRev: 0))),
                 at: freshSnapTime
             )
             XCTAssertFalse(driver.machine.isControlDelayed)
@@ -1092,7 +1092,7 @@ final class ReceiverMachineTests: XCTestCase {
         // Case B: Paused incumbent loses verification -> selection cleared until re-verified + current verified pause.
         do {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 1_000)
-            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false))), at: 1_150)
+            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false, muteRev: 0))), at: 1_150)
             XCTAssertEqual(driver.machine.state.active?.phase, .paused)
             XCTAssertEqual(driver.machine.state.active?.chosen, true)
 
@@ -1117,7 +1117,7 @@ final class ReceiverMachineTests: XCTestCase {
 
             // Current verified pause snapshot restores selection and emits selected=true.
             let pauseRestore = driver.sendRaw(
-                .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: healthAlarm.dueMs + 50
             )
             XCTAssertEqual(driver.machine.state.active?.chosen, true)
@@ -1137,7 +1137,7 @@ final class ReceiverMachineTests: XCTestCase {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 1_000)
             let bID = stageVerifiedB(in: &driver, baseMs: 1_200)
             driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: 1_260
             )
             XCTAssertEqual(driver.machine.state.active?.id, aID)
@@ -1162,7 +1162,7 @@ final class ReceiverMachineTests: XCTestCase {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 2_000)
             let bID = stageVerifiedB(in: &driver, baseMs: 2_200)
             driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: 2_260
             )
 
@@ -1187,7 +1187,7 @@ final class ReceiverMachineTests: XCTestCase {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 3_000)
             let bID = stageVerifiedB(in: &driver, baseMs: 3_200)
             driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: 3_260
             )
 
@@ -1318,7 +1318,7 @@ final class ReceiverMachineTests: XCTestCase {
         do {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 2_000)
             // Pause A so .sender expiry triggers a real missing-control stall (known pause keeps existing rule).
-            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false))), at: 2_150)
+            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false, muteRev: 0))), at: 2_150)
             let senderAlarm = driver.machine.state.alarm(kind: .sender, link: aID)!
             driver.sendRaw(.fired(epoch: epoch, senderAlarm), at: senderAlarm.dueMs)
             XCTAssertEqual(driver.machine.state.active?.phase, .stalled)
@@ -1330,7 +1330,7 @@ final class ReceiverMachineTests: XCTestCase {
 
             // Paused recovery clears stall diagnostic while preserving listener error state.
             driver.sendRaw(
-                .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: senderAlarm.dueMs + 100
             )
             XCTAssertEqual(driver.machine.state.active?.phase, .paused)
@@ -1346,7 +1346,7 @@ final class ReceiverMachineTests: XCTestCase {
             XCTAssertEqual(driver.machine.state.message, "Missing audio from iPad")
 
             let bID = stageVerifiedB(in: &driver, baseMs: audioAlarm.dueMs + 50)
-            driver.sendRaw(.link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false))), at: audioAlarm.dueMs + 100)
+            driver.sendRaw(.link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0))), at: audioAlarm.dueMs + 100)
             driver.sendRaw(.link(epoch: epoch, id: bID, .packets(1)), at: audioAlarm.dueMs + 120)
             XCTAssertEqual(driver.machine.state.active?.id, bID)
             XCTAssertNil(driver.machine.state.message, "Stall diagnostic must be cleared when B replaces stalled A")
@@ -1472,7 +1472,7 @@ final class ReceiverMachineTests: XCTestCase {
                 .link(epoch: epoch, id: b1, .transport(iceConnected: true, dtlsConnected: true, selected: TestFixtures.receiverBoundary)),
                 .link(epoch: epoch, id: b1, .transport(iceConnected: true, dtlsConnected: true, selected: LinkBoundary(local: "192.168.1.9", remote: "100.64.0.1", index: 9))),
                 .link(epoch: epoch, id: b1, .channelOpen),
-                .link(epoch: epoch, id: b1, .control(.state(seq: 1, ack: 0, capture: "running", muted: false))),
+                .link(epoch: epoch, id: b1, .control(.state(seq: 1, ack: 0, capture: "running", muted: false, muteRev: 0))),
                 .link(epoch: epoch, id: b1, .control(.bye(seq: 2, reason: "stop"))),
                 .link(epoch: epoch, id: b1, .packets(5)),
                 .link(epoch: epoch, id: b1, .closed(.timeout)),
@@ -1614,7 +1614,7 @@ final class ReceiverMachineTests: XCTestCase {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 1_000)
 
             let pauseEffects = driver.sendRaw(
-                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false))),
+                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false, muteRev: 0))),
                 at: 1_200
             )
             XCTAssertEqual(driver.machine.state.active?.phase, .paused)
@@ -1625,7 +1625,7 @@ final class ReceiverMachineTests: XCTestCase {
             XCTAssertNotNil(driver.machine.state.alarm(kind: .sender, link: aID))
 
             let resumeEffects = driver.sendRaw(
-                .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false))),
+                .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false, muteRev: 0))),
                 at: 1_500
             )
             XCTAssertEqual(driver.machine.state.active?.phase, .verifying)
@@ -1647,7 +1647,7 @@ final class ReceiverMachineTests: XCTestCase {
             XCTAssertNotNil(driver.machine.state.alarm(kind: .drop, link: aID))
 
             let recoverPause = driver.sendRaw(
-                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false))),
+                .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false, muteRev: 0))),
                 at: audioAlarm.dueMs + 200
             )
             XCTAssertEqual(driver.machine.state.active?.phase, .paused)
@@ -1663,7 +1663,7 @@ final class ReceiverMachineTests: XCTestCase {
             driver.sendRaw(.output(token: driver.machine.state.outputToken, .running), at: 3_095)
 
             let bPause = driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "recovering", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "recovering", muted: false, muteRev: 0))),
                 at: 3_100
             )
             XCTAssertEqual(driver.machine.state.active?.id, bID)
@@ -1724,7 +1724,7 @@ final class ReceiverMachineTests: XCTestCase {
         // Next verified snapshot clears controlDelayed and impaired message, and rearms .sender (3000 ms).
         let snapTime = senderAlarm.dueMs + 800
         let snapEffects = driver.sendRaw(
-            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false))),
+            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false, muteRev: 0))),
             at: snapTime
         )
         XCTAssertFalse(driver.machine.isControlDelayed)
@@ -1801,7 +1801,7 @@ final class ReceiverMachineTests: XCTestCase {
 
         // Next snapshot arrives at t=13_000 -> clears controlDelayed and impaired message, rearms .sender!
         let snapEffects = driver.sendRaw(
-            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false))),
+            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "running", muted: false, muteRev: 0))),
             at: 13_000
         )
         XCTAssertFalse(driver.machine.isControlDelayed)
@@ -1814,7 +1814,7 @@ final class ReceiverMachineTests: XCTestCase {
         // 1. Known pause: .sender expiry STILL stalls, clears selection, and arms .drop.
         do {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 1_000)
-            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false))), at: 1_200)
+            driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false, muteRev: 0))), at: 1_200)
             XCTAssertEqual(driver.machine.state.active?.phase, .paused)
             XCTAssertNil(driver.machine.state.alarm(kind: .audio, link: aID))
 
@@ -1949,13 +1949,13 @@ final class ReceiverMachineTests: XCTestCase {
 
         // 5. Known pause -> selected == true; resuming to running (.verifying, unrouted) -> selected == false until audio routes!
         let pauseAt = resumeAt + 700
-        driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false))), at: pauseAt)
+        driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false, muteRev: 0))), at: pauseAt)
         XCTAssertEqual(driver.machine.state.active?.phase, .paused)
         XCTAssertNil(driver.machine.routedLinkID)
         XCTAssertEqual(latestPeriodicHealthSelected(at: pauseAt + 600), true)
 
         let unpauseAt = pauseAt + 700
-        let unpauseEffects = driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false))), at: unpauseAt)
+        let unpauseEffects = driver.sendRaw(.link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false, muteRev: 0))), at: unpauseAt)
         XCTAssertEqual(driver.machine.state.active?.phase, .verifying)
         XCTAssertNil(driver.machine.routedLinkID)
         // Returning from pause must publish selected=false immediately on the running snapshot itself.
@@ -2001,7 +2001,7 @@ final class ReceiverMachineTests: XCTestCase {
         // 3. Unverified `recovering` (known pause) snapshot arrives -> cancels .audio; MUST stall & arm single 60 s .drop!
         let pauseAt = senderAlarm.dueMs + 200
         let pauseEffects = driver.sendRaw(
-            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false))),
+            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false, muteRev: 0))),
             at: pauseAt
         )
         XCTAssertEqual(driver.machine.state.active?.phase, .stalled, "Delayed link with no remaining watchdog must enter .stalled")
@@ -2024,7 +2024,7 @@ final class ReceiverMachineTests: XCTestCase {
         // 5. Stage a verified paused B; when A's .drop expires, A is removed and verified paused B promotes!
         let bID = stageVerifiedB(in: &driver, baseMs: dropAlarm.dueMs - 1_000)
         driver.sendRaw(
-            .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "recovering", muted: false))),
+            .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "recovering", muted: false, muteRev: 0))),
             at: dropAlarm.dueMs - 500
         )
         XCTAssertEqual(driver.machine.state.staged?.id, bID)
@@ -2041,7 +2041,7 @@ final class ReceiverMachineTests: XCTestCase {
     func testPathChangedImmediatelyInvalidatesBothLinksDetachesRouteAndBlocksStaleEvidence() {
         var (driver, epoch, aID) = makeReceivingReceiver(startMs: 1_000)
         let bID = stageVerifiedB(in: &driver, baseMs: 1_200)
-        driver.sendRaw(.link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false))), at: 1_250)
+        driver.sendRaw(.link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "running", muted: false, muteRev: 0))), at: 1_250)
         XCTAssertTrue(driver.machine.state.active?.isVerified == true)
         XCTAssertTrue(driver.machine.state.staged?.isVerified == true)
 
@@ -2121,7 +2121,7 @@ final class ReceiverMachineTests: XCTestCase {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 1_000)
             let bID = stageVerifiedB(in: &driver, baseMs: 1_200)
             driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: 1_250
             )
             XCTAssertEqual(driver.machine.state.active?.id, aID)
@@ -2162,7 +2162,7 @@ final class ReceiverMachineTests: XCTestCase {
 
             // A new verified pause snapshot after re-verification promotes B cleanly.
             let freshPauseEffects = driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 2, ack: 1, capture: "interrupted", muted: false, muteRev: 0))),
                 at: 1_600
             )
             XCTAssertEqual(driver.machine.state.active?.id, bID)
@@ -2183,7 +2183,7 @@ final class ReceiverMachineTests: XCTestCase {
             var (driver, epoch, aID) = makeReceivingReceiver(startMs: 2_000)
             let bID = stageVerifiedB(in: &driver, baseMs: 2_200)
             driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "recovering", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "recovering", muted: false, muteRev: 0))),
                 at: 2_250
             )
             XCTAssertEqual(driver.machine.state.staged?.phase, .paused)
@@ -2205,7 +2205,7 @@ final class ReceiverMachineTests: XCTestCase {
             XCTAssertEqual(driver.machine.state.staged?.phase, .verifying)
 
             driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false, muteRev: 0))),
                 at: 2_600
             )
             XCTAssertEqual(driver.machine.state.active?.id, bID)
@@ -2220,7 +2220,7 @@ final class ReceiverMachineTests: XCTestCase {
 
             driver.sendRaw(.pathChanged, at: 3_300)
             driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "needsForeground", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "needsForeground", muted: false, muteRev: 0))),
                 at: 3_350
             )
             driver.sendRaw(
@@ -2235,7 +2235,7 @@ final class ReceiverMachineTests: XCTestCase {
             XCTAssertEqual(driver.machine.state.staged?.id, bID)
 
             driver.sendRaw(
-                .link(epoch: epoch, id: bID, .control(.state(seq: 2, ack: 1, capture: "needsForeground", muted: false))),
+                .link(epoch: epoch, id: bID, .control(.state(seq: 2, ack: 1, capture: "needsForeground", muted: false, muteRev: 0))),
                 at: 3_600
             )
             XCTAssertEqual(driver.machine.state.active?.id, bID)
@@ -2280,7 +2280,7 @@ final class ReceiverMachineTests: XCTestCase {
 
         // Enter verified pause -> selected == true.
         driver.sendRaw(
-            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false))),
+            .link(epoch: epoch, id: aID, .control(.state(seq: 2, ack: 1, capture: "recovering", muted: false, muteRev: 0))),
             at: 1_200
         )
         XCTAssertEqual(driver.machine.state.active?.phase, .paused)
@@ -2290,7 +2290,7 @@ final class ReceiverMachineTests: XCTestCase {
         // Return to running -> MUST immediately emit health(selected: false) in this exact step
         // while leaving the periodic .health schedule untouched!
         let resumeEffects = driver.sendRaw(
-            .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false))),
+            .link(epoch: epoch, id: aID, .control(.state(seq: 3, ack: 1, capture: "running", muted: false, muteRev: 0))),
             at: 1_350
         )
         XCTAssertEqual(driver.machine.state.active?.phase, .verifying)
@@ -2347,7 +2347,7 @@ final class ReceiverMachineTests: XCTestCase {
 
         // Out-of-order pause snapshot before channelOpen must be ignored (must NOT promote to active A with zero alarms!).
         let earlyPause = driver.sendRaw(
-            .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 0, capture: "needsForeground", muted: false))),
+            .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 0, capture: "needsForeground", muted: false, muteRev: 0))),
             at: 1_070
         )
         XCTAssertTrue(earlyPause.isEmpty)
@@ -2365,7 +2365,7 @@ final class ReceiverMachineTests: XCTestCase {
         driver.sendRaw(.link(epoch: epoch, id: bID, .channelOpen), at: 1_090)
         XCTAssertEqual(driver.machine.state.staged?.monitoring, true)
         driver.sendRaw(
-            .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "needsForeground", muted: false))),
+            .link(epoch: epoch, id: bID, .control(.state(seq: 1, ack: 1, capture: "needsForeground", muted: false, muteRev: 0))),
             at: 1_100
         )
         XCTAssertEqual(driver.machine.state.active?.id, bID)

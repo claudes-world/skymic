@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 #if DEBUG
+import ActivityKit
 import AVFoundation
 import AVKit
+import CoreMedia
+import CoreVideo
 import Darwin
 import Foundation
 import MicCapture
@@ -275,11 +278,254 @@ struct DebugBlackoutClientFactory: SignalingTransportClientFactory {
     }
 }
 
+enum DebugToneEnvelopeMode: String, Sendable {
+    case off
+    case speech
+    case sweep
+    case silent
+    case fixed
+}
+
+struct DebugToneEnvelopeConfig: Sendable {
+    var mode: DebugToneEnvelopeMode = .off
+    var fixedDBFS: Float = -20.0
+    var startedHostNs: UInt64 = 0
+}
+
+@MainActor
+final class DebugPiPTrialHostView: UIView {
+    override class var layerClass: AnyClass {
+        AVSampleBufferDisplayLayer.self
+    }
+
+    var displayLayer: AVSampleBufferDisplayLayer {
+        layer as! AVSampleBufferDisplayLayer
+    }
+}
+
+/// Minimal video-only PiP trial harness (DEBUG only) to empirically verify whether
+/// `AVPictureInPictureController.startPictureInPicture()` can start from a background
+/// `LiveActivityIntent` or requires bringing the app to foreground first.
+/// Never touches `AVAudioSession` and carries zero audio.
+@MainActor
+final class DebugPiPTrialHarness: NSObject, FloatingWindowControlling, AVPictureInPictureControllerDelegate, AVPictureInPictureSampleBufferPlaybackDelegate {
+    private let hostView: DebugPiPTrialHostView
+    private var pipController: AVPictureInPictureController?
+    private(set) var events: [[String: Any]] = []
+    private(set) var didStartCount: Int = 0
+    private(set) var failedCount: Int = 0
+    private(set) var lastFailureDescription: String?
+
+    override init() {
+        self.hostView = DebugPiPTrialHostView(frame: CGRect(x: 8, y: 120, width: 120, height: 68))
+        super.init()
+        hostView.alpha = 0.02
+        hostView.isUserInteractionEnabled = false
+        hostView.displayLayer.videoGravity = .resizeAspect
+        hostView.displayLayer.preventsDisplaySleepDuringVideoPlayback = false
+    }
+
+    var isFloatingWindowSupported: Bool {
+        AVPictureInPictureController.isPictureInPictureSupported()
+    }
+
+    var isFloatingWindowOpen: Bool {
+        pipController?.isPictureInPictureActive ?? false
+    }
+
+    func attachToKeyWindow() -> [String: Any] {
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let window = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first
+        else {
+            return ["ok": false, "error": "no key window"]
+        }
+        if hostView.superview == nil {
+            window.addSubview(hostView)
+            window.layoutIfNeeded()
+        }
+        enqueueSolidFrame()
+        if pipController == nil && AVPictureInPictureController.isPictureInPictureSupported() {
+            let source = AVPictureInPictureController.ContentSource(
+                sampleBufferDisplayLayer: hostView.displayLayer,
+                playbackDelegate: self
+            )
+            let ctrl = AVPictureInPictureController(contentSource: source)
+            ctrl.delegate = self
+            ctrl.requiresLinearPlayback = true
+            ctrl.canStartPictureInPictureAutomaticallyFromInline = false
+            ctrl.invalidatePlaybackState()
+            pipController = ctrl
+        }
+        record(event: "attached")
+        return statusDictionary()
+    }
+
+    @discardableResult
+    func requestOpenFloatingWindow() -> Bool {
+        enqueueSolidFrame()
+        let appState = Self.appStateName(UIApplication.shared.applicationState)
+        guard let pipController else {
+            record(event: "attempt_no_controller", extra: ["appState": appState])
+            return false
+        }
+        let possible = pipController.isPictureInPicturePossible
+        let active = pipController.isPictureInPictureActive
+        record(event: "attempt_start", extra: [
+            "appState": appState,
+            "isPossible": possible,
+            "isActive": active,
+        ])
+        if active { return true }
+        pipController.startPictureInPicture()
+        return possible
+    }
+
+    func stopAndDetach() {
+        pipController?.stopPictureInPicture()
+        pipController?.delegate = nil
+        pipController = nil
+        hostView.removeFromSuperview()
+    }
+
+    func statusDictionary() -> [String: Any] {
+        [
+            "ok": true,
+            "isSupported": AVPictureInPictureController.isPictureInPictureSupported(),
+            "hasController": pipController != nil,
+            "isPossible": pipController?.isPictureInPicturePossible ?? false,
+            "isActive": pipController?.isPictureInPictureActive ?? false,
+            "isSuspended": pipController?.isPictureInPictureSuspended ?? false,
+            "appState": Self.appStateName(UIApplication.shared.applicationState),
+            "didStartCount": didStartCount,
+            "failedCount": failedCount,
+            "lastFailure": lastFailureDescription as Any,
+            "events": events,
+        ]
+    }
+
+    private func enqueueSolidFrame() {
+        var pixelBuffer: CVPixelBuffer?
+        let attrs: [String: Any] = [
+            kCVPixelBufferCGImageCompatibilityKey as String: true,
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault, 320, 180, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
+              let pb = pixelBuffer
+        else { return }
+
+        CVPixelBufferLockBaseAddress(pb, [])
+        if let base = CVPixelBufferGetBaseAddress(pb) {
+            memset(base, 0x30, CVPixelBufferGetBytesPerRow(pb) * 180)
+        }
+        CVPixelBufferUnlockBaseAddress(pb, [])
+
+        var formatDesc: CMVideoFormatDescription?
+        guard CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescriptionOut: &formatDesc) == noErr,
+              let desc = formatDesc
+        else { return }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 30),
+            presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        guard CMSampleBufferCreateReadyWithImageBuffer(
+            allocator: kCFAllocatorDefault,
+            imageBuffer: pb,
+            formatDescription: desc,
+            sampleTiming: &timing,
+            sampleBufferOut: &sampleBuffer
+        ) == noErr,
+              let sb = sampleBuffer
+        else { return }
+
+        if hostView.displayLayer.sampleBufferRenderer.status == .failed {
+            hostView.displayLayer.sampleBufferRenderer.flush()
+        }
+        hostView.displayLayer.sampleBufferRenderer.enqueue(sb)
+    }
+
+    private func record(event: String, extra: [String: Any] = [:]) {
+        var entry: [String: Any] = [
+            "event": event,
+            "hostNs": DebugHostClock.nowNs(),
+            "appState": Self.appStateName(UIApplication.shared.applicationState),
+        ]
+        for (k, v) in extra { entry[k] = v }
+        events.append(entry)
+        if events.count > 40 {
+            events.removeFirst(events.count - 40)
+        }
+    }
+
+    private static func appStateName(_ state: UIApplication.State) -> String {
+        switch state {
+        case .active: return "active"
+        case .inactive: return "inactive"
+        case .background: return "background"
+        @unknown default: return "unknown"
+        }
+    }
+
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        MainActor.assumeIsolated { record(event: "willStart") }
+    }
+
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        MainActor.assumeIsolated {
+            didStartCount += 1
+            record(event: "didStart")
+        }
+    }
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
+        let desc = String(describing: error)
+        MainActor.assumeIsolated {
+            failedCount += 1
+            lastFailureDescription = desc
+            record(event: "failedToStart", extra: ["error": desc])
+        }
+    }
+
+    nonisolated func pictureInPictureControllerWillStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        MainActor.assumeIsolated { record(event: "willStop") }
+    }
+
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        MainActor.assumeIsolated { record(event: "didStop") }
+    }
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {}
+
+    nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
+        CMTimeRange(start: .zero, duration: CMTime(seconds: 86_400, preferredTimescale: 600))
+    }
+
+    nonisolated func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        false
+    }
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+
+    nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, skipByInterval skipInterval: CMTime, completion completionHandler: @escaping () -> Void) {
+        completionHandler()
+    }
+
+    nonisolated func pictureInPictureControllerShouldProhibitBackgroundAudioPlayback(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
+        false
+    }
+}
+
 final class iPadDebugState: @unchecked Sendable {
     let blackoutGate = DebugBlackoutGate()
     let lastTCPConnectedHostNs = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
     let snapshotDeliveryDelayMs = OSAllocatedUnfairLock<UInt64>(initialState: 0)
     let pendingPermissionContinuation = OSAllocatedUnfairLock<CheckedContinuation<Bool, Never>?>(initialState: nil)
+    let toneEnvelope = OSAllocatedUnfairLock<DebugToneEnvelopeConfig>(initialState: DebugToneEnvelopeConfig())
+    let simulateSendingLinkForSoak = OSAllocatedUnfairLock<Bool>(initialState: false)
+    @MainActor var pipTrialHarness: DebugPiPTrialHarness?
     var server: DebugUnixControlServer?
     var debugPiPController: AVPictureInPictureController?
     var debugPiPDisplayLayer: AVSampleBufferDisplayLayer?
@@ -329,14 +575,14 @@ extension SenderEffectRunner {
         var echo = debugControlEchoByLink[linkID] ?? DebugControlEchoState()
         defer { debugControlEchoByLink[linkID] = echo }
         switch control {
-        case let .state(seq, ack, capture, muted):
+        case let .state(seq, ack, capture, muted, muteRev):
             echo.lastMachineSeq = max(echo.lastMachineSeq, seq)
             let wireSeq = seq &+ echo.outboundSeqOffset
             echo.wireToMachineSeq.append((wire: wireSeq, machine: seq))
             if echo.wireToMachineSeq.count > 128 {
                 echo.wireToMachineSeq.removeFirst(echo.wireToMachineSeq.count - 128)
             }
-            return .state(seq: wireSeq, ack: ack, capture: capture, muted: muted)
+            return .state(seq: wireSeq, ack: ack, capture: capture, muted: muted, muteRev: muteRev)
         case let .bye(seq, reason):
             echo.lastMachineSeq = max(echo.lastMachineSeq, seq)
             let wireSeq = seq &+ echo.outboundSeqOffset
@@ -461,6 +707,19 @@ extension SenderEffectRunner {
         }
     }
 
+    func debugActiveLinkAuthSnapshot() -> (runnerGateOpen: Bool, verified: Bool, gateOpen: Bool) {
+        performOnRunnerSync {
+            guard let id = self.machine.state.active?.id ?? self.machine.state.staged?.id,
+                  let entry = self.links[id] else {
+                return (false, false, false)
+            }
+            if let prod = entry.rtcLink as? ProductionSenderRTCLink {
+                return (entry.isGateOpen, prod.link.isBoundaryVerified, prod.link.isAudioGateOpen)
+            }
+            return (entry.isGateOpen, false, false)
+        }
+    }
+
     func debugActiveLinkRawStats() -> (linkID: UUID?, stats: RTCStatisticsSnapshot?, rttIsOld: Bool, pairResponseAgeMs: UInt64?) {
         performOnRunnerSync {
             guard let id = self.machine.state.active?.id ?? self.machine.state.staged?.id else {
@@ -486,6 +745,73 @@ extension iPadAppComposer {
     static func makeDebugConnectionFactory(debugState: iPadDebugState) -> any SignalingTransportClientFactory {
         DebugBlackoutClientFactory(gate: debugState.blackoutGate) { ts in
             debugState.lastTCPConnectedHostNs.withLock { $0 = ts }
+        }
+    }
+
+    /// DEBUG-only helper for simulator soak tests without a live remote Mac: projects a confirmed
+    /// healthy sending link while keeping real `MicrophoneCapture`, real `SenderEffectRunner` mute
+    /// state, and real `LiveActivityManager` / `ActivityKit` execution.
+    func debugEffectiveLiveActivityModel(
+        baseModel: iPadSenderModel,
+        snapshot: SenderRunnerSnapshot
+    ) -> iPadSenderModel {
+        guard debugState.simulateSendingLinkForSoak.withLock({ $0 }),
+              baseModel.wanted,
+              snapshot.machine.state.captureStarted
+        else {
+            return baseModel
+        }
+        return iPadSenderModel(
+            pairedMac: baseModel.pairedMac ?? SenderStateCatalog.pairedMac,
+            wanted: baseModel.wanted,
+            foreground: baseModel.foreground,
+            muted: snapshot.confirmedCaptureMuted,
+            everConnected: true,
+            capture: baseModel.capture,
+            inputLevelDBFS: baseModel.inputLevelDBFS,
+            connectionPhase: .connected,
+            activeLink: SenderStateCatalog.healthyLink,
+            networkQuality: SenderStateCatalog.goodNetwork,
+            settings: baseModel.settings
+        )
+    }
+
+    /// DEBUG-only simulator tone envelope modulator used to evaluate Live Activity waveform
+    /// update rates and record compact island tone-level changes without modifying `MicCapture`.
+    /// Only modulates when real `capture.levelDBFS` is active (above silence threshold), so
+    /// mute, pause, and stop always remain silent.
+    func debugModulatedLevelDBFS(rawLevelDBFS: Float) -> Float? {
+        let cfg = debugState.toneEnvelope.withLock { $0 }
+        guard cfg.mode != .off else { return nil }
+        guard rawLevelDBFS.isFinite, rawLevelDBFS > Float(MicLinkActivityAttributes.ContentState.silenceThresholdDBFS) else {
+            return -120.0
+        }
+        let elapsedSec = Double(DebugHostClock.nowNs() &- cfg.startedHostNs) / 1_000_000_000.0
+        switch cfg.mode {
+        case .off:
+            return nil
+        case .silent:
+            return -120.0
+        case .fixed:
+            return cfg.fixedDBFS
+        case .sweep:
+            // Smooth continuous sine wave across -52...-8 dBFS at ~0.5 Hz for rate measurement.
+            let phase = (sin(elapsedSec * 2.0 * Double.pi * 0.55) + 1.0) * 0.5
+            let dbfs = -52.0 + phase * 44.0
+            return Float(dbfs)
+        case .speech:
+            // Repeating 8-second cycle: 1.6s silence -> 4.8s speech-like syllables -> 1.6s silence.
+            let cycle = elapsedSec.truncatingRemainder(dividingBy: 8.0)
+            if cycle < 1.6 || cycle >= 6.4 {
+                return -120.0
+            }
+            let t = cycle - 1.6
+            let syllable = abs(sin(t * Double.pi * 1.45)) * (0.45 + 0.55 * abs(sin(t * Double.pi * 0.62 + 0.5)))
+            if syllable < 0.14 {
+                return -120.0
+            }
+            let dbfs = -50.0 + syllable * 42.0
+            return Float(dbfs)
         }
     }
 
@@ -542,6 +868,7 @@ extension iPadAppComposer {
             applyRunnerSnapshot(snap)
             let st = snap.machine.state
             let capCounters = MicrophoneCapture.resourceCounters()
+            let activeLinkAuth = runner.debugActiveLinkAuthSnapshot()
             let timings = runner.debugStageTimingsSnapshot()
             let activeOutbound = runner.debugActiveLinkOutboundMetrics()
             let perLinkOutbound = runner.debugPerLinkOutboundAccounting()
@@ -569,6 +896,7 @@ extension iPadAppComposer {
                 "foreground": st.foreground,
                 "uiApplicationState": UIApplication.shared.applicationState.rawValue,
                 "muted": st.muted,
+                "muteRevision": st.muteRevision,
                 "captureMuted": capture.muted,
                 "captureMuteHistory": runner.debugCaptureMuteHistorySnapshot(),
                 "permission": "\(st.permission)",
@@ -593,6 +921,14 @@ extension iPadAppComposer {
                 "activeRx": st.active?.rx ?? 0,
                 "stagedLinkID": st.staged?.id.uuidString as Any,
                 "stagedPhase": st.staged.map { "\($0.phase)" } as Any,
+                "captureHealthState": fanOut.map { "\($0.healthState)" } ?? "none",
+                "captureCallerTimeouts": fanOut?.debugCallerTimeoutCount ?? 0,
+                "captureWorkerProgress": fanOut?.debugWorkerProgressCount ?? 0,
+                "captureStreamActive": fanOut?.isStreamActive ?? false,
+                "captureInputCallbacks": fanOut?.totalInputCallbacks ?? 0,
+                "activeLinkRunnerGateOpen": activeLinkAuth.runnerGateOpen,
+                "activeLinkVerified": activeLinkAuth.verified,
+                "activeLinkGateOpen": activeLinkAuth.gateOpen,
                 "txPackets": snap.txAudioPackets,
                 "activeRTPPacketsSent": activeOutbound.rtpPacketsSent,
                 "activePCMDeliveredCallbacks": activeOutbound.pcmDeliveredCallbacks,
@@ -985,6 +1321,385 @@ extension iPadAppComposer {
                 return ["ok": false, "error": "unknown screen \(screen)"]
             }
             return ["ok": true, "screen": screen]
+
+        case "live_activity_state":
+            let m = liveActivityManager
+            let activities = Activity<MicLinkActivityAttributes>.activities
+            return [
+                "ok": true,
+                "areActivitiesEnabled": ActivityAuthorizationInfo().areActivitiesEnabled,
+                "currentActivityID": m.currentActivityID as Any,
+                "currentSessionID": m.currentSessionID?.uuidString as Any,
+                "currentEpoch": m.currentEpoch as Any,
+                "isAppForeground": m.isAppForeground,
+                "waveformUpdateIntervalMs": m.waveformUpdateIntervalMs,
+                "activityWaveformUpdateCount": m.activityWaveformUpdateCount,
+                "activityUpdateCount": m.activityUpdateCount,
+                "waveformBudgetExhausted": m.waveformBudgetExhausted,
+                "existingActivitiesCount": activities.count,
+                "existingActivityIDs": activities.map(\.id),
+                "encodedJSONByteCount": m.lastPushedState?.encodedJSONByteCount as Any,
+                "lastMicState": m.lastPushedState?.micState.rawValue as Any,
+                "lastIsMuted": m.lastPushedState?.isMuted as Any,
+                "lastMuteOrder": m.lastPushedState?.muteOrder as Any,
+                "lastShowFloatingWindowButton": m.lastPushedState?.showFloatingWindowButton as Any,
+                "lastIsCapturePaused": m.lastPushedState?.isCapturePaused as Any,
+                "lastIsUnmuteDisabled": m.lastPushedState?.isUnmuteDisabled as Any,
+                "lastUseElapsedTimer": m.lastPushedState?.useElapsedTimer as Any,
+                "lastStatusTitle": m.lastPushedState?.statusTitle as Any,
+                "lastConnectionStatus": m.lastPushedState?.connectionStatus as Any,
+                "lastLevelBars": m.lastPushedState?.levelBars.map(Int.init) as Any,
+                "currentStaleDateUnix": m.currentStaleDate?.timeIntervalSince1970 as Any,
+                "startCount": m.metrics.startCount,
+                "renewCount": m.metrics.renewCount,
+                "endCount": m.metrics.endCount,
+                "leftoverEndCount": m.metrics.leftoverEndCount,
+                "updateAttemptCount": m.metrics.updateAttemptCount,
+                "updateCompletedCount": m.metrics.updateCompletedCount,
+                "updateSkippedUnchangedCount": m.metrics.updateSkippedUnchangedCount,
+                "updateDeferredByReserveCount": m.metrics.updateDeferredByReserveCount,
+                "waveformUpdateCountTotal": m.metrics.waveformUpdateCountTotal,
+                "waveformBudgetExhaustedCount": m.metrics.waveformBudgetExhaustedCount,
+                "freshnessRenewalCount": m.metrics.freshnessRenewalCount,
+                "intentAcceptedCount": m.metrics.intentAcceptedCount,
+                "intentRejectedCount": m.metrics.intentRejectedCount,
+                "lastStartError": m.metrics.lastStartErrorDescription as Any,
+                "pendingFloatingWindowOpen": pendingFloatingWindowOpen,
+                "pendingFloatingWindowEpoch": floatingWindowCoordinator.pendingRequest?.epoch as Any,
+                "floatingControlEnabled": floatingControlEnabled,
+                "isFloatingWindowButtonAvailable": isFloatingWindowButtonAvailable,
+                "appState": "\(UIApplication.shared.applicationState.rawValue)",
+            ]
+
+        case "live_activity_simulate_sending_link":
+            let active = (request["active"] as? Bool) ?? false
+            debugState.simulateSendingLinkForSoak.withLock { $0 = active }
+            let snap = runner.currentSnapshot()
+            applyRunnerSnapshot(snap)
+            await liveActivityManager.flushPendingOperations()
+            return [
+                "ok": true,
+                "active": active,
+                "currentActivityID": liveActivityManager.currentActivityID as Any,
+                "lastMicState": liveActivityManager.lastPushedState?.micState.rawValue as Any,
+            ]
+
+        case "live_activity_set_rate":
+            let intervalMs = UInt64(max(50, min(5_000, (request["intervalMs"] as? Int) ?? 250)))
+            liveActivityManager.waveformUpdateIntervalMs = intervalMs
+            return ["ok": true, "intervalMs": liveActivityManager.waveformUpdateIntervalMs]
+
+        case "live_activity_tone_envelope":
+            let rawMode = (request["mode"] as? String) ?? "off"
+            guard let mode = DebugToneEnvelopeMode(rawValue: rawMode) else {
+                return ["ok": false, "error": "unknown envelope mode \(rawMode)"]
+            }
+            let fixed = Float((request["dbfs"] as? Double) ?? -20.0)
+            debugState.toneEnvelope.withLock { cfg in
+                cfg.mode = mode
+                cfg.fixedDBFS = fixed
+                cfg.startedHostNs = DebugHostClock.nowNs()
+            }
+            return ["ok": true, "mode": mode.rawValue, "dbfs": fixed]
+
+        case "live_activity_seed_local_peer":
+            guard Self.debugKeychainServiceOverride() != nil else {
+                return ["ok": false, "error": "refused without MICLINK_DEBUG_KEYCHAIN_SERVICE"]
+            }
+            guard let peerID = DeviceID(bytes: Array(1...16)),
+                  let record = PeerRecord(
+                      id: peerID,
+                      revision: SenderStateCatalog.pairedMacRevision,
+                      name: (request["name"] as? String) ?? "Mac Studio",
+                      key: Data(repeating: 0x42, count: 32),
+                      endpoint: "100.100.42.8:47611"
+                  )
+            else {
+                return ["ok": false, "error": "peer build failed"]
+            }
+            do {
+                try pairingStore.replaceLocal(record)
+                currentPeer = record
+                runner.sendSync(.credential(active: record.revision))
+                rebuildModel()
+                return ["ok": true, "revision": record.revision.uuidString, "name": record.name]
+            } catch {
+                return ["ok": false, "error": "store replace failed"]
+            }
+
+        case "live_activity_preview_state":
+            let preset = (request["preset"] as? String) ?? "live-silent"
+            let showFloating = (request["showFloatingWindowButton"] as? Bool) ?? false
+            let now = Date()
+            let sampleStart = now.addingTimeInterval(-325)
+            var customStaleDate: Date? = nil
+            let state: MicLinkActivityAttributes.ContentState
+            switch preset {
+            case "live-silent":
+                state = LiveActivityManager.makeContentState(
+                    from: SenderStateCatalog.connectedSending,
+                    confirmedCaptureMuted: false,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "live-speaking":
+                state = LiveActivityManager.makeContentState(
+                    from: SenderStateCatalog.connectedSending,
+                    confirmedCaptureMuted: false,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: [3, 7, 10, 6, 9, 4],
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "live-timer":
+                state = LiveActivityManager.makeContentState(
+                    from: SenderStateCatalog.connectedSending,
+                    confirmedCaptureMuted: false,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: true,
+                    sessionStartedAt: sampleStart
+                )
+            case "muted":
+                state = LiveActivityManager.makeContentState(
+                    from: SenderStateCatalog.connectedMuted,
+                    confirmedCaptureMuted: true,
+                    muteOrder: 1,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "muted-recovering":
+                let mutedRecoveringModel = iPadSenderModel(
+                    pairedMac: SenderStateCatalog.pairedMac,
+                    wanted: true,
+                    muted: true,
+                    everConnected: true,
+                    capture: .running,
+                    connectionPhase: .recovering,
+                    recoveryReason: .connectionDropped
+                )
+                state = LiveActivityManager.makeContentState(
+                    from: mutedRecoveringModel,
+                    confirmedCaptureMuted: true,
+                    muteOrder: 1,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "muted-paused":
+                let mutedPausedModel = iPadSenderModel(
+                    pairedMac: SenderStateCatalog.pairedMac,
+                    wanted: true,
+                    muted: true,
+                    everConnected: true,
+                    capture: .interrupted("a phone call"),
+                    connectionPhase: .connected,
+                    activeLink: SenderStateCatalog.healthyLink
+                )
+                state = LiveActivityManager.makeContentState(
+                    from: mutedPausedModel,
+                    confirmedCaptureMuted: true,
+                    muteOrder: 1,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "paused":
+                state = LiveActivityManager.makeContentState(
+                    from: SenderStateCatalog.captureInterrupted,
+                    confirmedCaptureMuted: false,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "paused-unknown":
+                let unknownInterruptedModel = iPadSenderModel(
+                    pairedMac: SenderStateCatalog.pairedMac,
+                    wanted: true,
+                    everConnected: true,
+                    capture: .interrupted(""),
+                    connectionPhase: .connected,
+                    activeLink: SenderStateCatalog.healthyLink
+                )
+                state = LiveActivityManager.makeContentState(
+                    from: unknownInterruptedModel,
+                    confirmedCaptureMuted: false,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "connecting", "not-connected":
+                state = LiveActivityManager.makeContentState(
+                    from: SenderStateCatalog.connecting,
+                    confirmedCaptureMuted: false,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "recovering", "reconnecting":
+                state = LiveActivityManager.makeContentState(
+                    from: SenderStateCatalog.recoveryConnectionDropped,
+                    confirmedCaptureMuted: false,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "waiting-for-mac":
+                state = LiveActivityManager.makeContentState(
+                    from: SenderStateCatalog.connectedAwaitingAudioReport,
+                    confirmedCaptureMuted: false,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: MicLinkActivityAttributes.ContentState.flatBars,
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "stale-unavailable":
+                customStaleDate = now.addingTimeInterval(-60)
+                state = LiveActivityManager.makeContentState(
+                    from: SenderStateCatalog.connectedSending,
+                    confirmedCaptureMuted: false,
+                    showFloatingWindowButton: showFloating,
+                    levelBars: [4, 8, 10, 7, 9, 5],
+                    useElapsedTimer: false,
+                    sessionStartedAt: sampleStart
+                )
+            case "ended-neutral":
+                state = MicLinkActivityAttributes.ContentState.unavailableFinal(sessionStartedAt: sampleStart)
+            default:
+                return ["ok": false, "error": "unknown preset \(preset)"]
+            }
+            liveActivityManager.debugApplyPreviewState(state, customStaleDate: customStaleDate)
+            await liveActivityManager.flushPendingOperations()
+            return [
+                "ok": true,
+                "preset": preset,
+                "activityID": liveActivityManager.currentActivityID as Any,
+                "sessionID": liveActivityManager.currentSessionID?.uuidString as Any,
+                "encodedJSONByteCount": state.encodedJSONByteCount,
+                "micState": state.micState.rawValue,
+                "useElapsedTimer": state.useElapsedTimer,
+            ]
+
+        case "live_activity_clear_preview":
+            liveActivityManager.debugClearPreviewOverride()
+            await liveActivityManager.flushPendingOperations()
+            return ["ok": true]
+
+        case "live_activity_trigger_mute_intent":
+            let sessionString = (request["sessionID"] as? String)
+                ?? liveActivityManager.currentSessionID?.uuidString
+                ?? ""
+            let desiredMuted = (request["desiredMuted"] as? Bool) ?? true
+            let explicitMuteOrder: UInt64?
+            if let num = request["expectedMuteOrder"] as? UInt64 {
+                explicitMuteOrder = num
+            } else if let num = request["expectedMuteOrder"] as? Int, num >= 0 {
+                explicitMuteOrder = UInt64(num)
+            } else if !desiredMuted {
+                explicitMuteOrder = liveActivityManager.lastPushedState?.muteOrder
+            } else {
+                explicitMuteOrder = nil
+            }
+            guard let uuid = UUID(uuidString: sessionString) else {
+                return ["ok": false, "error": "invalid sessionID"]
+            }
+            let intent = SetMuteLiveActivityIntent(
+                sessionID: uuid,
+                desiredMuted: desiredMuted,
+                expectedMuteOrder: explicitMuteOrder
+            )
+            _ = try? await intent.perform()
+            return [
+                "ok": true,
+                "acceptedCount": liveActivityManager.metrics.intentAcceptedCount,
+                "rejectedCount": liveActivityManager.metrics.intentRejectedCount,
+            ]
+
+        case "live_activity_trigger_floating_intent":
+            let sessionString = (request["sessionID"] as? String)
+                ?? liveActivityManager.currentSessionID?.uuidString
+                ?? ""
+            guard let uuid = UUID(uuidString: sessionString) else {
+                return ["ok": false, "error": "invalid sessionID"]
+            }
+            let intent = OpenFloatingWindowLiveActivityIntent(sessionID: uuid)
+            _ = try? await intent.perform()
+            return [
+                "ok": true,
+                "pendingFloatingWindowOpen": pendingFloatingWindowOpen,
+                "acceptedCount": liveActivityManager.metrics.intentAcceptedCount,
+                "rejectedCount": liveActivityManager.metrics.intentRejectedCount,
+            ]
+
+        case "floating_control_set_enabled":
+            let enabled = (request["enabled"] as? Bool) ?? false
+            floatingControlEnabled = enabled
+            await liveActivityManager.flushPendingOperations()
+            return [
+                "ok": true,
+                "floatingControlEnabled": floatingControlEnabled,
+                "isFloatingWindowButtonAvailable": isFloatingWindowButtonAvailable,
+                "isSupported": floatingControlDriver?.isPictureInPictureSupported ?? false,
+                "isPossible": floatingControlDriver?.isPictureInPicturePossible ?? false,
+                "isWindowOpen": floatingControlDriver?.isWindowOpen ?? false,
+                "windowStatus": "\(floatingControlDriver?.windowStatus ?? .disabled)",
+            ]
+
+        case "floating_control_status":
+            let ctrl = floatingControl
+            return [
+                "ok": true,
+                "floatingControlEnabled": floatingControlEnabled,
+                "isFloatingWindowButtonAvailable": isFloatingWindowButtonAvailable,
+                "hasController": ctrl != nil,
+                "hasAVKitPiPController": ctrl?.pipControllerForTesting != nil,
+                "isSupported": ctrl?.isPictureInPictureSupported ?? false,
+                "isPossible": ctrl?.isPictureInPicturePossible ?? false,
+                "isWindowOpen": ctrl?.isWindowOpen ?? false,
+                "windowStatus": "\(ctrl?.windowStatus ?? .disabled)",
+                "pendingFloatingWindowOpen": pendingFloatingWindowOpen,
+                "callbackCount": floatingCallbackLog.count,
+                "callbacks": floatingCallbackLog.suffix(12).map { rec in
+                    ["kind": rec.kind, "action": rec.action]
+                },
+            ]
+
+        case "pip_background_trial_setup":
+            let harness = debugState.pipTrialHarness ?? DebugPiPTrialHarness()
+            debugState.pipTrialHarness = harness
+            floatingWindowController = harness
+            LiveActivityIntentBridge.shared.registerDebugBackgroundPiPTrial { [weak harness] in
+                await MainActor.run {
+                    _ = harness?.requestOpenFloatingWindow()
+                }
+            }
+            return harness.attachToKeyWindow()
+
+        case "pip_background_trial_attempt":
+            let intent = DebugBackgroundPiPTrialIntent()
+            _ = try? await intent.perform()
+            try? await Task.sleep(for: .milliseconds(800))
+            return debugState.pipTrialHarness?.statusDictionary() ?? ["ok": false, "error": "not set up"]
+
+        case "pip_background_trial_status":
+            return debugState.pipTrialHarness?.statusDictionary() ?? ["ok": false, "error": "not set up"]
+
+        case "pip_background_trial_teardown":
+            debugState.pipTrialHarness?.stopAndDetach()
+            debugState.pipTrialHarness = nil
+            floatingWindowController = nil
+            LiveActivityIntentBridge.shared.registerDebugBackgroundPiPTrial(nil)
+            return ["ok": true]
 
         default:
             return ["ok": false, "error": "unknown cmd \(cmd)"]

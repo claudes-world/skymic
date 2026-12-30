@@ -107,12 +107,38 @@ public enum ReceiverStateCatalog: Sendable {
         output: .running,
         connection: .receiving(senderMuted: false),
         controlDelayed: true,
+        muteStateUnknown: true,
         pairedDevice: pairedDevice,
         telemetry: AudioLinkTelemetry(
             levelDBFS: -21.0,
             roundTripMs: 248.0,
             jitterMs: 11.5,
             packetLossPercent: 4.8
+        )
+    )
+
+    public static let receivingMuteUnknown = MacReceiverModel(
+        asleep: false,
+        listener: defaultListener,
+        output: .running,
+        connection: .receiving(senderMuted: true),
+        controlDelayed: false,
+        muteStateUnknown: true,
+        pairedDevice: pairedDevice,
+        telemetry: AudioLinkTelemetry(
+            levelDBFS: -19.0,
+            roundTripMs: 32.0,
+            jitterMs: 4.1,
+            packetLossPercent: 0.0
+        ),
+        muteControl: RemoteMuteControlState(
+            isMuted: true,
+            isMuteUnknown: true,
+            isPending: false,
+            pendingDesiredMuted: nil,
+            canToggle: true,
+            disabledReason: nil,
+            errorMessage: ReceiverMuteError.timedOut(desiredMuted: false).displayText
         )
     )
 
@@ -307,7 +333,7 @@ public enum ReceiverStateCatalog: Sendable {
     public static let outputFailed = MacReceiverModel(
         asleep: false,
         listener: defaultListener,
-        output: .failed("Could not start BlackHole 2ch output unit. Retrying automatically."),
+        output: .failed("Could not start SkyMic output unit. Retrying automatically."),
         connection: .receiving(senderMuted: false),
         pairedDevice: pairedDevice,
         telemetry: AudioLinkTelemetry(
@@ -417,6 +443,7 @@ public enum ReceiverStateCatalog: Sendable {
         NamedPopoverState(slug: "06-connecting-verifying", model: connectingVerifying),
         NamedPopoverState(slug: "07-receiving-live", model: receivingLive),
         NamedPopoverState(slug: "08-receiving-impaired", model: receivingImpairedPath),
+        NamedPopoverState(slug: "08b-receiving-mute-unknown", model: receivingMuteUnknown),
         NamedPopoverState(slug: "09-receiving-sender-muted", model: receivingSenderMuted),
         NamedPopoverState(slug: "10-receiving-switching", model: receivingWithReplacement),
         NamedPopoverState(slug: "11-paused-interrupted", model: pausedInterrupted),

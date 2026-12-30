@@ -9,6 +9,50 @@ public enum ReceiverStallCause: Equatable, Sendable {
     case missingControl
 }
 
+/// Pending remote mute request awaiting confirmation from the iPad's `state` snapshot.
+public struct ReceiverPendingMuteRequest: Equatable, Sendable {
+    public let linkID: UUID
+    public let requestID: UInt64
+    public let desiredMuted: Bool
+    public let baseMuteRevision: UInt64
+    public let requestedAtMs: UInt64
+
+    public init(
+        linkID: UUID,
+        requestID: UInt64,
+        desiredMuted: Bool,
+        baseMuteRevision: UInt64 = 0,
+        requestedAtMs: UInt64
+    ) {
+        self.linkID = linkID
+        self.requestID = requestID
+        self.desiredMuted = desiredMuted
+        self.baseMuteRevision = baseMuteRevision
+        self.requestedAtMs = requestedAtMs
+    }
+}
+
+/// Three-state mute display classification on the Mac receiver.
+public enum ReceiverMuteDisplayState: Equatable, Sendable {
+    case unmuted
+    case muted
+    case unknown
+}
+
+/// Plain error surfaced when a Mac remote mute request is not confirmed by the iPad within 3 seconds.
+public enum ReceiverMuteError: Equatable, Sendable {
+    case timedOut(desiredMuted: Bool)
+
+    public var displayText: String {
+        switch self {
+        case .timedOut(desiredMuted: true):
+            "Device did not confirm mute"
+        case .timedOut(desiredMuted: false):
+            "Device did not confirm unmute"
+        }
+    }
+}
+
 /// Pure state machine for the Mac receiver.
 ///
 /// No clock, no tasks, no networking, no disk/log I/O. Every duration uses `Timing`.
@@ -26,8 +70,18 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
     /// . Shown to the user as an impaired connection; cleared by the next verified snapshot.
     public private(set) var controlDelayedLinks: Set<UUID> = []
 
+    /// Links whose remote mute request timed out without a subsequent fresh verified snapshot
+    /// . Cleared by the next fresh verified snapshot or link change.
+    public private(set) var muteUnconfirmedLinks: Set<UUID> = []
+
     /// Authoritative stall cause for `state.active` when `state.active?.phase == .stalled`, nil otherwise.
     public private(set) var activeStallCause: ReceiverStallCause? = nil
+
+    /// Pending remote mute request awaiting confirmation from the iPad's `state` snapshot.
+    public private(set) var pendingMuteRequest: ReceiverPendingMuteRequest? = nil
+
+    /// Most recent unconfirmed mute timeout error, cleared on confirmation, new request, or link change.
+    public private(set) var lastMuteError: ReceiverMuteError? = nil
 
     /// True when the active link's control channel is currently marked delayed (impaired connection).
     public var isControlDelayed: Bool {
@@ -35,8 +89,98 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
         return controlDelayedLinks.contains(activeID)
     }
 
+    /// True when the active link's mute state is unconfirmed due to expired control or an unanswered mute request
+    /// (evaluated without checking wall/monotonic snapshot age).
+    public var isMuteStateUnknown: Bool {
+        guard let active = state.active,
+              active.phase == .receiving || active.phase == .paused
+        else { return false }
+        return controlDelayedLinks.contains(active.id)
+            || muteUnconfirmedLinks.contains(active.id)
+            || active.lastSnapshot == nil
+    }
+
+    /// True when the active link's mute state cannot be trusted at `nowMs` because the last confirmed
+    /// `state` snapshot is older than the control timeout (`Timing.receiverSenderDeadlineMs`) or a
+    /// remote mute request timed out without a subsequent fresh verified snapshot.
+    public func isMuteStateUnknown(at nowMs: UInt64) -> Bool {
+        guard let active = state.active,
+              active.phase == .receiving || active.phase == .paused
+        else { return false }
+        if controlDelayedLinks.contains(active.id) || muteUnconfirmedLinks.contains(active.id) {
+            return true
+        }
+        guard let lastSnapshot = active.lastSnapshot else {
+            return true
+        }
+        if nowMs >= lastSnapshot && (nowMs - lastSnapshot) >= Timing.receiverSenderDeadlineMs {
+            return true
+        }
+        return false
+    }
+
+    /// Three-state mute display classification (`unmuted`, `muted`, `unknown`) at `nowMs`.
+    public func muteDisplayState(at nowMs: UInt64) -> ReceiverMuteDisplayState {
+        guard let active = state.active else { return .unmuted }
+        if isMuteStateUnknown(at: nowMs) {
+            return .unknown
+        }
+        return active.muted ? .muted : .unmuted
+    }
+
+    /// True when the receiver currently has an authenticated, verified active link capable of carrying
+    /// a remote mute request.
+    public var canRequestMute: Bool {
+        guard !state.isShutdown,
+              !state.asleep,
+              let active = state.active,
+              active.committed,
+              active.channel,
+              active.isVerified,
+              active.revision == state.revision
+        else {
+            return false
+        }
+        switch active.phase {
+        case .receiving, .paused:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// True when the receiver may request remote UNMUTE (`desiredMuted == false`):
+    /// requires `canRequestMute`, active link in `.receiving` with running capture (not paused),
+    /// and Mac sound output `.running` (available).
+    public var canRequestUnmute: Bool {
+        guard canRequestMute,
+              let active = state.active,
+              active.phase == .receiving,
+              active.capture == CaptureStateWireName.runningName,
+              state.output == .running
+        else {
+            return false
+        }
+        return true
+    }
+
+    /// True when the receiver may submit a remote mute/unmute request for `desiredMuted`.
+    /// Mute (`true`) stays available whenever `canRequestMute` holds; Unmute (`false`) requires `canRequestUnmute`.
+    public func canRequestMute(desiredMuted: Bool) -> Bool {
+        desiredMuted ? canRequestMute : canRequestUnmute
+    }
+
+    /// Sequence number of the most recent verified `state` snapshot on `state.active` (`0` if none).
+    /// Advances strictly on verified `Control.state` messages, never on `ping` or other controls.
+    public var activeLastVerifiedStateSeq: UInt64 {
+        guard let activeID = state.active?.id else { return 0 }
+        return lastVerifiedStateSeqByLink[activeID] ?? 0
+    }
+
     private var outputOpenInFlight: Bool = false
     private var lastEchoableSeq: [UUID: UInt64] = [:]
+    private var lastVerifiedStateSeqByLink: [UUID: UInt64] = [:]
+    private var lastSentMuteRequestID: [UUID: UInt64] = [:]
     /// Staged links whose `.created(.success)` transition has been consumed and `.answer` dispatched.
     private var answerDispatchedLinks: Set<UUID> = []
     /// Links that have completed boundary verification at least once (never replaceable).
@@ -138,6 +282,9 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
         case let .blackHolePresent(present):
             handleBlackHolePresent(present, nowMs: nowMs, into: &effects)
 
+        case let .requestMute(desiredMuted):
+            handleRequestMute(desiredMuted, nowMs: nowMs, into: &effects)
+
         case let .link(eventEpoch, id, linkEvent):
             handleLinkEvent(epoch: eventEpoch, id: id, linkEvent: linkEvent, nowMs: nowMs, into: &effects)
 
@@ -145,7 +292,7 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
             handleFired(epoch: eventEpoch, alarm: alarm, nowMs: nowMs, into: &effects)
 
         // Sender-only events are ignored on Receiver.
-        case .start, .stop, .mute, .settings, .foreground, .permission, .capture, .startFailed:
+        case .start, .stop, .mute, .publishStateSnapshot, .settings, .foreground, .permission, .capture, .startFailed:
             break
         }
 
@@ -301,9 +448,14 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
 
         state.peer = nil
         activeStallCause = nil
+        pendingMuteRequest = nil
+        lastMuteError = nil
         clearDiagnosticMessageIfPresent()
         lastEchoableSeq.removeAll()
+        lastVerifiedStateSeqByLink.removeAll()
+        lastSentMuteRequestID.removeAll()
         controlDelayedLinks.removeAll()
+        muteUnconfirmedLinks.removeAll()
         answerDispatchedLinks.removeAll()
         everVerifiedLinks.removeAll()
         verifiedPauseProofAt.removeAll()
@@ -354,9 +506,14 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
 
         state.peer = nil
         activeStallCause = nil
+        pendingMuteRequest = nil
+        lastMuteError = nil
         clearDiagnosticMessageIfPresent()
         lastEchoableSeq.removeAll()
+        lastVerifiedStateSeqByLink.removeAll()
+        lastSentMuteRequestID.removeAll()
         controlDelayedLinks.removeAll()
+        muteUnconfirmedLinks.removeAll()
         answerDispatchedLinks.removeAll()
         everVerifiedLinks.removeAll()
         verifiedPauseProofAt.removeAll()
@@ -884,6 +1041,44 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
                 .send(.health(seq: seq, ack: ackSeq, rx: slot.rx, selected: isSelected, output: outputAvailable))
             )
         )
+        retryOutstandingMuteIfNeeded(on: &slot, isSelected: isSelected, into: &effects)
+    }
+
+    /// retry an outstanding Mute on the same verified active link
+    /// immediately after a fresh selected health report, reusing the original `requestID` and
+    /// `baseMuteRevision` with a fresh control `seq` and keeping the original `.muteConfirm`
+    /// deadline untouched. Never retries across link replacement and never retries Unmute.
+    private mutating func retryOutstandingMuteIfNeeded(
+        on slot: inout Slot,
+        isSelected: Bool,
+        into effects: inout [Effect]
+    ) {
+        guard isSelected,
+              !state.isShutdown,
+              !state.asleep,
+              let pending = pendingMuteRequest,
+              pending.desiredMuted,
+              pending.linkID == slot.id,
+              state.active?.id == slot.id,
+              slot.committed,
+              slot.channel,
+              slot.monitoring,
+              slot.isVerified,
+              slot.revision == state.revision,
+              slot.chosen,
+              (slot.phase == .receiving || slot.phase == .paused)
+        else {
+            return
+        }
+        slot.sent &+= 1
+        let retrySeq = slot.sent
+        effects.append(
+            .link(
+                epoch: state.epoch,
+                id: slot.id,
+                .send(.muteRequest(seq: retrySeq, id: pending.requestID, muted: true, muteRev: pending.baseMuteRevision))
+            )
+        )
     }
 
     private mutating func sendHealthToCommittedLinks(nowMs: UInt64, into effects: inout [Effect]) {
@@ -909,7 +1104,7 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
         guard slot.committed, slot.channel else { return }
 
         switch control {
-        case let .state(seq, ack, capture, muted):
+        case let .state(seq, ack, capture, muted, muteRev):
             if seq == 0 {
                 removeLink(id: id, byeReason: nil, ticketReply: nil, nowMs: nowMs, into: &effects)
                 return
@@ -931,20 +1126,42 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
 
             let prevCapture = slot.capture
             let prevPhase = slot.phase
+            let prevMuted = slot.muted
+            let prevMuteRev = slot.muteRevision
             let wasSelected = isSelectedForHealth(slot, isActive: isActive)
 
-            // Store seq, ack, mute, capture first.
+            // Store seq, ack, mute, muteRev, capture first.
             slot.seen = seq
             lastEchoableSeq[id] = seq
             slot.ack = ack
             slot.muted = muted
+            slot.muteRevision = muteRev
             slot.capture = capture
 
-            // A verified snapshot clears any control-delayed state and rearms the 3000 ms sender deadline.
-            // Only verified snapshots establish paused-selection proof.
+            // confirm pending remote mute request when iPad's state reports a newer
+            // revision matching `desiredMuted`, OR clear an unmute request that iPad refused/superseded
+            // with a newer revision still `muted == true` (iPad wins).
+            if isActive {
+                if let pending = pendingMuteRequest, pending.linkID == id {
+                    let confirmedDesired = (muted == pending.desiredMuted) && (muteRev > pending.baseMuteRevision)
+                    let unmuteRefusedByNewerIPadRev = (!pending.desiredMuted && muted && muteRev > pending.baseMuteRevision)
+                    if confirmedDesired || unmuteRefusedByNewerIPadRev {
+                        pendingMuteRequest = nil
+                        lastMuteError = nil
+                        state.cancel(kind: .muteConfirm, link: id, into: &effects)
+                    }
+                } else if prevMuted != muted || prevMuteRev != muteRev {
+                    lastMuteError = nil
+                }
+            }
+
+            // A verified snapshot clears any control-delayed / mute-unconfirmed state and rearms
+            // the 3000 ms sender deadline. Only verified snapshots establish paused-selection proof.
             if slot.isVerified && slot.monitoring {
                 let wasControlDelayed = (controlDelayedLinks.remove(id) != nil)
+                muteUnconfirmedLinks.remove(id)
                 slot.lastSnapshot = nowMs
+                lastVerifiedStateSeqByLink[id] = seq
                 if CaptureStateWireName.isKnownPause(capture) {
                     verifiedPauseProofAt[id] = nowMs
                 } else {
@@ -1056,9 +1273,68 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
             if isActive { state.active = slot } else { state.staged = slot }
             effects.append(.link(epoch: state.epoch, id: id, .send(.pong(seq: replySeq, ns: ns))))
 
-        case .health, .pong:
+        case .health, .pong, .muteRequest:
             // Wrong direction on Receiver -> close link.
             removeLink(id: id, byeReason: nil, ticketReply: nil, nowMs: nowMs, into: &effects)
+        }
+    }
+
+    // MARK: - Remote Mute Request
+
+    private mutating func handleRequestMute(
+        _ desiredMuted: Bool,
+        nowMs: UInt64,
+        into effects: inout [Effect]
+    ) {
+        guard canRequestMute(desiredMuted: desiredMuted), var active = state.active else { return }
+
+        if let pending = pendingMuteRequest, pending.linkID == active.id {
+            if pending.desiredMuted == desiredMuted {
+                return
+            }
+        } else if !desiredMuted && !active.muted && !isMuteStateUnknown(at: nowMs) {
+            lastMuteError = nil
+            return
+        }
+
+        let nextReqID = (lastSentMuteRequestID[active.id] ?? 0) &+ 1
+        guard nextReqID >= 1 else { return }
+        lastSentMuteRequestID[active.id] = nextReqID
+
+        let observedMuteRev = active.muteRevision
+        active.sent &+= 1
+        let seq = active.sent
+        state.active = active
+
+        lastMuteError = nil
+        pendingMuteRequest = ReceiverPendingMuteRequest(
+            linkID: active.id,
+            requestID: nextReqID,
+            desiredMuted: desiredMuted,
+            baseMuteRevision: observedMuteRev,
+            requestedAtMs: nowMs
+        )
+
+        effects.append(
+            .link(
+                epoch: state.epoch,
+                id: active.id,
+                .send(.muteRequest(seq: seq, id: nextReqID, muted: desiredMuted, muteRev: observedMuteRev))
+            )
+        )
+        state.arm(
+            kind: .muteConfirm,
+            link: active.id,
+            delayMs: Timing.receiverMuteConfirmTimeoutMs,
+            nowMs: nowMs,
+            into: &effects
+        )
+    }
+
+    private mutating func clearPendingMuteIfNeeded(for linkID: UUID, into effects: inout [Effect]) {
+        if pendingMuteRequest?.linkID == linkID {
+            pendingMuteRequest = nil
+            state.cancel(kind: .muteConfirm, link: linkID, into: &effects)
         }
     }
 
@@ -1117,6 +1393,7 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
                 slot.phase = .paused
                 slot.chosen = true
                 slot.stalledSince = nil
+                lastMuteError = nil
                 state.active = slot
                 state.staged = nil
                 state.peer = slot.peer
@@ -1192,6 +1469,7 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
             slot.chosen = true
             slot.stalledSince = nil
             activeStallCause = nil
+            lastMuteError = nil
             clearDiagnosticMessageIfPresent()
             if controlDelayedLinks.contains(id) && state.message == nil {
                 state.message = Self.controlDelayedMessage
@@ -1419,6 +1697,7 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
 
         if removingActive {
             activeStallCause = nil
+            lastMuteError = nil
             clearDiagnosticMessageIfPresent()
         }
 
@@ -1481,7 +1760,13 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
 
         effects.append(.link(epoch: targetEpoch, id: slot.id, .close))
         lastEchoableSeq.removeValue(forKey: slot.id)
+        lastVerifiedStateSeqByLink.removeValue(forKey: slot.id)
+        lastSentMuteRequestID.removeValue(forKey: slot.id)
+        if pendingMuteRequest?.linkID == slot.id {
+            pendingMuteRequest = nil
+        }
         controlDelayedLinks.remove(slot.id)
+        muteUnconfirmedLinks.remove(slot.id)
         answerDispatchedLinks.remove(slot.id)
         everVerifiedLinks.remove(slot.id)
         verifiedPauseProofAt.removeValue(forKey: slot.id)
@@ -1587,6 +1872,7 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
                         sendHealth(on: &active, isSelected: false, nowMs: nowMs, into: &effects)
                     }
                     state.active = active
+                    clearPendingMuteIfNeeded(for: id, into: &effects)
 
                     state.armIfNotArmed(
                         kind: .drop,
@@ -1625,6 +1911,7 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
                     sendHealth(on: &active, isSelected: false, nowMs: nowMs, into: &effects)
                 }
                 state.active = active
+                clearPendingMuteIfNeeded(for: id, into: &effects)
 
                 state.armIfNotArmed(
                     kind: .drop,
@@ -1638,6 +1925,20 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
         case .drop:
             guard let id = alarm.link, state.active?.id == id else { return }
             removeLink(id: id, byeReason: "close", ticketReply: nil, nowMs: nowMs, into: &effects)
+
+        case .muteConfirm:
+            guard let id = alarm.link,
+                  let pending = pendingMuteRequest,
+                  pending.linkID == id,
+                  state.active?.id == id
+            else {
+                return
+            }
+            pendingMuteRequest = nil
+            muteUnconfirmedLinks.insert(id)
+            let err = ReceiverMuteError.timedOut(desiredMuted: pending.desiredMuted)
+            lastMuteError = err
+            effects.append(.notify(err.displayText))
 
         case .outputRetry:
             retryOutputOpenIfNeeded(nowMs: nowMs, into: &effects)
@@ -1684,6 +1985,17 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
         case .drop:
             guard let id = alarm.link, let active = state.active else { return false }
             return active.id == id && active.phase == .stalled
+
+        case .muteConfirm:
+            guard let id = alarm.link,
+                  let active = state.active,
+                  active.id == id,
+                  let pending = pendingMuteRequest,
+                  pending.linkID == id
+            else {
+                return false
+            }
+            return active.phase != .stalled
 
         case .outputRetry:
             return alarm.link == nil && hasCommittedLinks && state.output != .running
@@ -1746,6 +2058,7 @@ public struct ReceiverMachine: Machine, Equatable, Sendable {
                 sendHealth(on: &active, isSelected: false, nowMs: nowMs, into: &effects)
             }
             state.active = active
+            clearPendingMuteIfNeeded(for: active.id, into: &effects)
             state.armIfNotArmed(
                 kind: .drop,
                 link: active.id,

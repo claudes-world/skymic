@@ -1,0 +1,49 @@
+Subject: Use atomic audio controls and synchronize clock writes under gDevice_IOMutex
+What: Make mute/volume _Atomic (copying volume locally before vDSP_vsmul) and take gDevice_IOMutex around clock writes.
+Why: Eliminate data races with DoIOOperation and GetZeroTimeStamp without rewriting upstream GetZeroTimeStamp or blocking under gDevice_IOMutex.
+Date: 2026-12-30
+Upstream: ExistentialAudio/BlackHole v0.7.3 (commit fd80bb03a7e64de91f95698acff67168d28ab195)
+
+--- a/BlackHole/BlackHole.c
++++ b/BlackHole/BlackHole.c
+@@ -286,5 +286,5 @@
+ static const Float32                kVolume_MaxDB                       = 0.0;
+-static Float32                      gVolume_Master_Value                = 1.0;
++static _Atomic Float32              gVolume_Master_Value                = 1.0;
+ static Float32                      gPitch_Adjust                       = 0.5;
+-static bool                         gMute_Master_Value                  = false;
++static _Atomic bool                 gMute_Master_Value                  = false;
+ static UInt32                       kClockSource_NumberItems            = 2;
+@@ -954,4 +954,6 @@
+             theHostClockFrequency *= 1000000000.0;
++            pthread_mutex_lock(&gDevice_IOMutex);
+             gDevice_HostTicksPerFrame = theHostClockFrequency / gDevice_SampleRate;
+             gDevice_AdjustedTicksPerFrame = gDevice_HostTicksPerFrame - gDevice_HostTicksPerFrame/100.0 * 2.0*(gPitch_Adjust - 0.5);
++            pthread_mutex_unlock(&gDevice_IOMutex);
+             
+@@ -4273,3 +4275,5 @@
+ 						gPitch_Adjust = theNewPitch;
++						pthread_mutex_lock(&gDevice_IOMutex);
+ 						gDevice_AdjustedTicksPerFrame = gDevice_HostTicksPerFrame - gDevice_HostTicksPerFrame/100.0 * 2.0*(gPitch_Adjust - 0.5);
++						pthread_mutex_unlock(&gDevice_IOMutex);
+ 						*outNumberPropertiesChanged = 1;
+@@ -4301,3 +4305,5 @@
+ 					{
++						pthread_mutex_lock(&gDevice_IOMutex);
+ 						gClockSource_Value = theNewSource;
++						pthread_mutex_unlock(&gDevice_IOMutex);
+ 						UInt64 changeAction = (theNewSource > 0) ? ChangeAction_EnablePitchControl : ChangeAction_DisablePitchControl;
+@@ -4375,2 +4381,3 @@
+         gRingBuffer = newRingBuffer;
++        pthread_mutex_lock(&gDevice_IOMutex);
+         gDevice_NumberTimeStamps = 0;
+@@ -4379,2 +4386,3 @@
+         gDevice_PreviousTicks = 0;
++        pthread_mutex_unlock(&gDevice_IOMutex);
+     }
+@@ -4615,3 +4623,4 @@
+ 	    {
+-	 	vDSP_vsmul(ioMainBuffer, 1, &gVolume_Master_Value, ioMainBuffer, 1, inIOBufferFrameSize * kNumber_Of_Channels);
++	 	Float32 theVolume = gVolume_Master_Value;
++	 	vDSP_vsmul(ioMainBuffer, 1, &theVolume, ioMainBuffer, 1, inIOBufferFrameSize * kNumber_Of_Channels);
+ 	    }

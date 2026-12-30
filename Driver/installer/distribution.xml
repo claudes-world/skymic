@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>SkyMic {{VERSION}}</title>
+    <welcome file="welcome.html"/>
+    <readme file="readme.html"/>
+    <license file="LICENSE.txt"/>
+    <conclusion file="conclusion.html"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <options customize="never" require-scripts="false" hostArchitectures="{{HOST_ARCHS_CSV}}"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="{{MIN_MACOS}}"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="do.claude.skymic.app"/>
+        <line choice="do.claude.skymic.driver"/>
+    </choices-outline>
+    <choice id="do.claude.skymic.app" visible="true" enabled="false" selected="true" title="SkyMic App">
+        <pkg-ref id="do.claude.skymic.mac.pkg"/>
+    </choice>
+    <choice id="do.claude.skymic.driver" visible="true" enabled="false" selected="true" title="SkyMic Virtual Audio Driver">
+        <pkg-ref id="do.claude.skymic.driver.pkg"/>
+    </choice>
+    <pkg-ref id="do.claude.skymic.mac.pkg" version="{{VERSION}}" onConclusion="None">skymic-app.pkg</pkg-ref>
+    <pkg-ref id="do.claude.skymic.driver.pkg" version="{{VERSION}}" onConclusion="None">skymic-driver.pkg</pkg-ref>
+</installer-gui-script>

@@ -24,8 +24,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CMicLinkRT",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "MicLinkRTC",
             dependencies: [
+                "CMicLinkRT",
                 .product(name: "MicLinkCore", package: "MicLinkCore"),
                 .product(name: "LiveKitWebRTC", package: "webrtc-xcframework"),
             ],
@@ -46,6 +51,7 @@ let package = Package(
             name: "MicLinkRTCTests",
             dependencies: [
                 "MicLinkRTC",
+                "CMicLinkRT",
                 .product(name: "MicLinkCore", package: "MicLinkCore"),
             ],
             swiftSettings: [

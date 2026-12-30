@@ -17,6 +17,9 @@ protocol InspectableReceiver: Machine {
     var routedLinkID: UUID? { get }
     var controlDelayedLinks: Set<UUID> { get }
     var activeStallCause: ReceiverStallCause? { get }
+    var pendingMuteRequest: ReceiverPendingMuteRequest? { get }
+    var lastMuteError: ReceiverMuteError? { get }
+    var canRequestMute: Bool { get }
 }
 
 extension InspectableReceiver {
@@ -234,6 +237,7 @@ struct SenderInvariantChecker: Sendable {
         var sentAt: [UInt64: UInt64] = [:]
         var proofFloor: UInt64 = 0
         var seenSeq: UInt64 = 0
+        var lastMuteRequestID: UInt64 = 0
         var rx: UInt64 = 0
         var baseline: UInt64 = 0
         var lastSelectedFlag: Bool = false
@@ -286,6 +290,7 @@ struct SenderInvariantChecker: Sendable {
     private(set) var wanted: Bool = false
     private(set) var foreground: Bool = false
     private(set) var muted: Bool = false
+    private(set) var muteRevision: UInt64 = 0
     private(set) var permission: CapturePermission = .undetermined
     private(set) var captureStarted: Bool = false
     private(set) var captureSettings: CaptureSettings = CaptureSettings()
@@ -357,7 +362,7 @@ struct SenderInvariantChecker: Sendable {
         case .audio:
             guard let id = alarm.link, let slot = linkLedger(for: id) else { return false }
             return slot.monitoring && LedgerCaptureTable.isRunning(capture)
-        case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck:
+        case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck, .muteConfirm:
             return false
         }
     }
@@ -429,6 +434,7 @@ struct SenderInvariantChecker: Sendable {
         var expectStartEffect = false
         var expectMuteEffect = false
         var expectApplySettingsEffect = false
+        var expectedRemoteMuteRequests: [(epoch: UInt64, linkID: UUID, muted: Bool, observedMuteRev: UInt64)] = []
         var expectedOpenAllowed = false
         var expectedCreateAllowed: (id: UUID, boundary: LinkBoundary)? = nil
         var expectedPrepareAllowed: UUID? = nil
@@ -581,6 +587,31 @@ struct SenderInvariantChecker: Sendable {
                     advisoryRetry = false
                     refusals.removeAll()
                 }
+
+            case let .muteRequest(seq, reqID, wantedMuted, observedMuteRev):
+                if seq == 0 || reqID == 0 {
+                    closedLinksInEvent.insert(id)
+                    handleLinkRemovedInLedger(id: id, isActive: isAct, isAdvisory: false, delayMs: Timing.senderRetryDelayMs)
+                    return
+                }
+                if seq <= slot.seenSeq { return }
+                slot.seenSeq = seq
+                if isAct { active = slot } else { staged = slot }
+
+                guard isAct, slot.revision == credential, wanted, captureStarted else { return }
+                guard reqID > slot.lastMuteRequestID else { return }
+                slot.lastMuteRequestID = reqID
+                active = slot
+
+                // SenderMachine validates provenance & deduplication and routes the
+                // remote request synchronously to the authoritative runner via `.remoteMuteRequest`
+                // without directly mutating `muted` or `muteRevision`.
+                expectedRemoteMuteRequests.append((
+                    epoch: prevEpoch,
+                    linkID: id,
+                    muted: wantedMuted,
+                    observedMuteRev: observedMuteRev
+                ))
 
             case let .bye(seq, reason):
                 if seq == 0 {
@@ -785,9 +816,14 @@ struct SenderInvariantChecker: Sendable {
         case let .mute(newMuted):
             let changed = (muted != newMuted)
             muted = newMuted
+            muteRevision &+= 1
             if changed && wanted && captureStarted {
                 expectMuteEffect = true
             }
+
+        case .publishStateSnapshot:
+            // Publishes current authoritative state without changing muted or advancing muteRevision.
+            break
 
         case let .settings(newSettings):
             let changed = (captureSettings != newSettings)
@@ -1156,7 +1192,7 @@ struct SenderInvariantChecker: Sendable {
                                     }
                                 }
                             }
-                        case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck:
+                        case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck, .muteConfirm:
                             break
                         }
                     }
@@ -1164,7 +1200,7 @@ struct SenderInvariantChecker: Sendable {
             }
 
         case .boot, .sleep, .wake, .pairing, .listenerFailed,
-             .offer, .cancelled, .replied, .listener, .output, .deviceReturned, .blackHolePresent:
+             .offer, .cancelled, .replied, .listener, .output, .deviceReturned, .blackHolePresent, .requestMute:
             break
         }
 
@@ -1262,6 +1298,15 @@ struct SenderInvariantChecker: Sendable {
                 sawMuteEffect = true
                 captureDeviceMuted = m
 
+            case let .remoteMuteRequest(ep, linkID, reqMuted, obsRev):
+                guard !expectedRemoteMuteRequests.isEmpty else {
+                    return "Sender effect[\(idx)]: unexpected .remoteMuteRequest(epoch: \(ep), linkID: \(linkID), muted: \(reqMuted), rev: \(obsRev))"
+                }
+                let exp = expectedRemoteMuteRequests.removeFirst()
+                guard exp.epoch == ep, exp.linkID == linkID, exp.muted == reqMuted, exp.observedMuteRev == obsRev else {
+                    return "Sender effect[\(idx)]: .remoteMuteRequest mismatch got (\(ep), \(linkID), \(reqMuted), \(obsRev)) != expected \(exp)"
+                }
+
             case let .applySettings(ep, newSettings):
                 guard wanted && captureDeviceRunning && captureDeviceEpoch == ep && ep == expectedEffectEpoch && newSettings == captureSettings else {
                     return "Sender effect[\(idx)]: unexpected .applySettings(epoch: \(ep), \(newSettings))"
@@ -1281,7 +1326,7 @@ struct SenderInvariantChecker: Sendable {
                 switch alarm.kind {
                 case .retry, .open, .negotiation, .snapshot, .report, .audio, .verify:
                     break
-                case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck:
+                case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck, .muteConfirm:
                     return "Invariant (a): Sender effect[\(idx)] armed Receiver-only alarm \(alarm.kind)"
                 }
                 // Check no duplicate (kind, link) still scheduled without prior cancel.
@@ -1375,13 +1420,16 @@ struct SenderInvariantChecker: Sendable {
 
                 case let .send(control):
                     switch control {
-                    case let .state(seq, _, sentCapture, sentMuted):
+                    case let .state(seq, _, sentCapture, sentMuted, sentMuteRev):
                         let expectedWireCapture = LedgerCaptureTable.wireName(for: capture)
                         if sentCapture != expectedWireCapture {
                             return "Sender effect[\(idx)]: state capture '\(sentCapture)' != ledger wireName '\(expectedWireCapture)'"
                         }
                         if sentMuted != muted {
                             return "Sender effect[\(idx)]: state muted \(sentMuted) != ledger muted \(muted)"
+                        }
+                        if sentMuteRev != muteRevision {
+                            return "Sender effect[\(idx)]: state muteRev \(sentMuteRev) != ledger muteRevision \(muteRevision)"
                         }
                         if let expectedInit = expectedInitialMonitorStateSeq[id] {
                             guard seq == expectedInit else {
@@ -1411,7 +1459,7 @@ struct SenderInvariantChecker: Sendable {
                         }
                     case .bye:
                         break
-                    case .health, .ping, .pong:
+                    case .health, .ping, .pong, .muteRequest:
                         return "Sender effect[\(idx)]: invalid control \(control) emitted by Sender"
                     }
 
@@ -1505,6 +1553,9 @@ struct SenderInvariantChecker: Sendable {
         }
         if expectMuteEffect && !sawMuteEffect {
             return "Sender mute changed while capture running without emitting .mute(\(expectedEffectEpoch), \(muted))"
+        }
+        if !expectedRemoteMuteRequests.isEmpty {
+            return "Sender validated remote mute request(s) without emitting .remoteMuteRequest: \(expectedRemoteMuteRequests)"
         }
         if expectApplySettingsEffect && !sawApplySettingsEffect {
             return "Sender settings changed while capture running without emitting .applySettings(\(expectedEffectEpoch), \(captureSettings))"
@@ -1633,7 +1684,7 @@ struct SenderInvariantChecker: Sendable {
                 guard let link = entry.alarm.link, (link == active?.id || link == staged?.id) else {
                     return "Invariant (a): Sender orphan alarm \(entry.alarm)"
                 }
-            case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck:
+            case .answer, .health, .sender, .drop, .outputRetry, .outputStop, .recheck, .muteConfirm:
                 return "Invariant (a): Receiver-only alarm \(entry.alarm.kind) on Sender"
             }
         }
@@ -1884,6 +1935,9 @@ struct ReceiverInvariantChecker: Sendable {
         var monitoring: Bool = false
         var capture: String? = nil
         var muted: Bool = false
+        var muteRevision: UInt64 = 0
+        var lastSnapshotMs: UInt64? = nil
+        var muteUnconfirmed: Bool = false
         var seenSeq: UInt64 = 0
         var sentSeq: UInt64 = 0
         var ack: UInt64 = 0
@@ -1947,6 +2001,9 @@ struct ReceiverInvariantChecker: Sendable {
     private(set) var staged: LinkLedger? = nil
     private(set) var lastPublishedSelected: [UUID: Bool] = [:]
     private(set) var repliedTickets: Set<UUID> = []
+    private(set) var pendingMuteRequest: ReceiverPendingMuteRequest? = nil
+    private(set) var lastMuteError: ReceiverMuteError? = nil
+    private(set) var lastSentMuteRequestID: [UUID: UInt64] = [:]
 
     func scheduledAlarm(kind: TimerKind, link: UUID?) -> ScheduledAlarmEntry? {
         scheduledAlarms.first { $0.alarm.kind == kind && $0.alarm.link == link }
@@ -1999,6 +2056,9 @@ struct ReceiverInvariantChecker: Sendable {
         case .drop:
             guard let id = alarm.link, let a = active else { return false }
             return a.id == id && a.phase == .stalled
+        case .muteConfirm:
+            guard let id = alarm.link, let a = active, a.id == id, pendingMuteRequest?.linkID == id else { return false }
+            return a.phase != .stalled
         case .outputRetry:
             return alarm.link == nil && hasCommittedLinksInLedger && outputState != .running
         case .outputStop:
@@ -2109,6 +2169,7 @@ struct ReceiverInvariantChecker: Sendable {
         var expectOutputOpenAllowed = false
         var expectOutputStopAllowed = false
         var expectedRecheckIDs: Set<UUID> = []
+        var expectedMuteRequests: [(linkID: UUID, requestID: UInt64, desiredMuted: Bool, muteRev: UInt64)] = []
 
         // Track whether active A is entering `.paused` or `.receiving` freshly in THIS step
         // (for strict freshness checks at transition time!).
@@ -2137,6 +2198,9 @@ struct ReceiverInvariantChecker: Sendable {
                     a.phase = .stalled
                     if a.stallCause == nil { a.stallCause = .missingControl }
                     active = a
+                    if pendingMuteRequest?.linkID == a.id {
+                        pendingMuteRequest = nil
+                    }
                     if scheduledAlarm(kind: .drop, link: a.id) == nil {
                         allowArm(.drop, a.id, dueMs: satAdd(nowMs, Timing.receiverDropTimeoutMs))
                     }
@@ -2178,6 +2242,7 @@ struct ReceiverInvariantChecker: Sendable {
                     activeEnteredPausedThisStep = true
                     slot.phase = .paused
                     slot.stallCause = nil
+                    lastMuteError = nil
                     active = slot
                     staged = nil
                 } else {
@@ -2209,11 +2274,17 @@ struct ReceiverInvariantChecker: Sendable {
             if active?.id == id {
                 removingActive = true
                 active = nil
+                lastMuteError = nil
             } else if staged?.id == id {
                 removingActive = false
                 staged = nil
             } else {
                 return
+            }
+
+            lastSentMuteRequestID.removeValue(forKey: id)
+            if pendingMuteRequest?.linkID == id {
+                pendingMuteRequest = nil
             }
 
             if removingActive, let s = staged {
@@ -2262,6 +2333,9 @@ struct ReceiverInvariantChecker: Sendable {
             expectOutputStopAllowed = true
             active = nil
             staged = nil
+            pendingMuteRequest = nil
+            lastMuteError = nil
+            lastSentMuteRequestID.removeAll()
 
         case .boot:
             if !asleep {
@@ -2284,6 +2358,9 @@ struct ReceiverInvariantChecker: Sendable {
                 expectOutputStopAllowed = true
                 active = nil
                 staged = nil
+                pendingMuteRequest = nil
+                lastMuteError = nil
+                lastSentMuteRequestID.removeAll()
             }
 
         case .pathChanged:
@@ -2293,6 +2370,7 @@ struct ReceiverInvariantChecker: Sendable {
                     a.pathUncertain = true
                     a.baseline = a.rx
                     a.lastQualifyingAudioMs = nil
+                    a.lastSnapshotMs = nil
                     a.verifiedPauseProofAt = nil
                     if a.phase == .receiving || a.phase == .paused {
                         a.phase = .verifying
@@ -2305,6 +2383,7 @@ struct ReceiverInvariantChecker: Sendable {
                     s.pathUncertain = true
                     s.baseline = s.rx
                     s.lastQualifyingAudioMs = nil
+                    s.lastSnapshotMs = nil
                     s.verifiedPauseProofAt = nil
                     if s.phase == .receiving || s.phase == .paused {
                         s.phase = .verifying
@@ -2470,6 +2549,58 @@ struct ReceiverInvariantChecker: Sendable {
                 }
             }
 
+        case let .requestMute(desiredMuted):
+            if !asleep,
+               let a = active,
+               a.committed,
+               a.channelOpen,
+               a.isLedgerVerified,
+               let cred = credential,
+               a.revision == cred,
+               (a.phase == .receiving || a.phase == .paused),
+               (desiredMuted || (a.phase == .receiving && a.capture == CaptureStateWireName.runningName && outputState == .running))
+            {
+                let muteUnknownNow: Bool = a.controlDelayed
+                    || a.muteUnconfirmed
+                    || a.lastSnapshotMs == nil
+                    || (nowMs >= a.lastSnapshotMs! && (nowMs - a.lastSnapshotMs!) >= Timing.receiverSenderDeadlineMs)
+                if let pending = pendingMuteRequest, pending.linkID == a.id {
+                    if pending.desiredMuted != desiredMuted {
+                        let nextReqID = (lastSentMuteRequestID[a.id] ?? 0) &+ 1
+                        if nextReqID >= 1 {
+                            lastSentMuteRequestID[a.id] = nextReqID
+                            lastMuteError = nil
+                            pendingMuteRequest = ReceiverPendingMuteRequest(
+                                linkID: a.id,
+                                requestID: nextReqID,
+                                desiredMuted: desiredMuted,
+                                baseMuteRevision: a.muteRevision,
+                                requestedAtMs: nowMs
+                            )
+                            expectedMuteRequests.append((a.id, nextReqID, desiredMuted, a.muteRevision))
+                            allowArm(.muteConfirm, a.id, dueMs: satAdd(nowMs, Timing.receiverMuteConfirmTimeoutMs))
+                        }
+                    }
+                } else if !desiredMuted && !a.muted && !muteUnknownNow {
+                    lastMuteError = nil
+                } else {
+                    let nextReqID = (lastSentMuteRequestID[a.id] ?? 0) &+ 1
+                    if nextReqID >= 1 {
+                        lastSentMuteRequestID[a.id] = nextReqID
+                        lastMuteError = nil
+                        pendingMuteRequest = ReceiverPendingMuteRequest(
+                            linkID: a.id,
+                            requestID: nextReqID,
+                            desiredMuted: desiredMuted,
+                            baseMuteRevision: a.muteRevision,
+                            requestedAtMs: nowMs
+                        )
+                        expectedMuteRequests.append((a.id, nextReqID, desiredMuted, a.muteRevision))
+                        allowArm(.muteConfirm, a.id, dueMs: satAdd(nowMs, Timing.receiverMuteConfirmTimeoutMs))
+                    }
+                }
+            }
+
         case let .link(evEpoch, id, linkEvent):
             if evEpoch == prevEpoch && !asleep && (active?.id == id || staged?.id == id) {
                 switch linkEvent {
@@ -2549,6 +2680,7 @@ struct ReceiverInvariantChecker: Sendable {
                             if wasVer && !nowVer {
                                 slot.baseline = slot.rx
                                 slot.lastQualifyingAudioMs = nil
+                                slot.lastSnapshotMs = nil
                                 slot.verifiedPauseProofAt = nil
                                 if slot.phase == .receiving || slot.phase == .paused {
                                     slot.phase = .verifying
@@ -2593,7 +2725,7 @@ struct ReceiverInvariantChecker: Sendable {
                     let isAct = (active?.id == id)
                     if var slot = isAct ? active : staged, slot.id == id, slot.committed, slot.channelOpen {
                         switch control {
-                        case let .state(seq, ack, capture, muted):
+                        case let .state(seq, ack, capture, muted, muteRev):
                             if seq == 0 {
                                 removeLinkInLedger(id: id)
                             } else if seq <= slot.seenSeq {
@@ -2606,16 +2738,34 @@ struct ReceiverInvariantChecker: Sendable {
                                     removeLinkInLedger(id: id)
 
                                 case .knownPause:
+                                    let prevMuted = slot.muted
+                                    let prevMuteRev = slot.muteRevision
                                     slot.seenSeq = seq
                                     slot.ack = ack
                                     slot.muted = muted
+                                    slot.muteRevision = muteRev
                                     slot.capture = capture
+                                    if isAct {
+                                        if let pending = pendingMuteRequest, pending.linkID == id {
+                                            let confirmed = (muted == pending.desiredMuted) && (muteRev > pending.baseMuteRevision)
+                                            let unmuteRefused = (!pending.desiredMuted && muted && muteRev > pending.baseMuteRevision)
+                                            if confirmed || unmuteRefused {
+                                                pendingMuteRequest = nil
+                                                lastMuteError = nil
+                                            }
+                                        } else if prevMuted != muted || prevMuteRev != muteRev {
+                                            lastMuteError = nil
+                                        }
+                                    }
 
                                     if slot.isLedgerVerified && slot.monitoring {
                                         slot.controlDelayed = false
+                                        slot.muteUnconfirmed = false
+                                        slot.lastSnapshotMs = nowMs
                                         slot.verifiedPauseProofAt = nowMs
                                         allowArm(.sender, id, dueMs: satAdd(nowMs, Timing.receiverSenderDeadlineMs))
                                     } else {
+                                        slot.lastSnapshotMs = nil
                                         slot.verifiedPauseProofAt = nil
                                     }
 
@@ -2631,16 +2781,34 @@ struct ReceiverInvariantChecker: Sendable {
                                 case .running:
                                     let prevCapture = slot.capture
                                     let prevPhase = slot.phase
+                                    let prevMuted = slot.muted
+                                    let prevMuteRev = slot.muteRevision
                                     slot.seenSeq = seq
                                     slot.ack = ack
                                     slot.muted = muted
+                                    slot.muteRevision = muteRev
                                     slot.capture = capture
+                                    if isAct {
+                                        if let pending = pendingMuteRequest, pending.linkID == id {
+                                            let confirmed = (muted == pending.desiredMuted) && (muteRev > pending.baseMuteRevision)
+                                            let unmuteRefused = (!pending.desiredMuted && muted && muteRev > pending.baseMuteRevision)
+                                            if confirmed || unmuteRefused {
+                                                pendingMuteRequest = nil
+                                                lastMuteError = nil
+                                            }
+                                        } else if prevMuted != muted || prevMuteRev != muteRev {
+                                            lastMuteError = nil
+                                        }
+                                    }
 
                                     if slot.isLedgerVerified && slot.monitoring {
                                         slot.controlDelayed = false
+                                        slot.muteUnconfirmed = false
+                                        slot.lastSnapshotMs = nowMs
                                         slot.verifiedPauseProofAt = nil
                                         allowArm(.sender, id, dueMs: satAdd(nowMs, Timing.receiverSenderDeadlineMs))
                                     } else {
+                                        slot.lastSnapshotMs = nil
                                         slot.verifiedPauseProofAt = nil
                                     }
 
@@ -2682,7 +2850,7 @@ struct ReceiverInvariantChecker: Sendable {
                                 if isAct { active = slot } else { staged = slot }
                             }
 
-                        case .health, .pong:
+                        case .health, .pong, .muteRequest:
                             removeLinkInLedger(id: id)
                         }
                     }
@@ -2705,6 +2873,13 @@ struct ReceiverInvariantChecker: Sendable {
                                 if !isAct {
                                     // B wins!
                                     activeEnteredReceivingThisStep = true
+                                    if let oldA = active {
+                                        lastSentMuteRequestID.removeValue(forKey: oldA.id)
+                                        if pendingMuteRequest?.linkID == oldA.id {
+                                            pendingMuteRequest = nil
+                                        }
+                                    }
+                                    lastMuteError = nil
                                     slot.phase = .receiving
                                     slot.stallCause = nil
                                     active = slot
@@ -2774,10 +2949,14 @@ struct ReceiverInvariantChecker: Sendable {
                                     } else {
                                         a.phase = .stalled
                                         if a.stallCause == nil { a.stallCause = .missingControl }
+                                        a.lastSnapshotMs = nil
                                         a.verifiedPauseProofAt = nil
                                         a.lastQualifyingAudioMs = nil
                                         a.controlDelayed = true
                                         active = a
+                                        if pendingMuteRequest?.linkID == id {
+                                            pendingMuteRequest = nil
+                                        }
                                         if scheduledAlarm(kind: .drop, link: id) == nil {
                                             allowArm(.drop, id, dueMs: satAdd(nowMs, Timing.receiverDropTimeoutMs))
                                         }
@@ -2795,6 +2974,9 @@ struct ReceiverInvariantChecker: Sendable {
                                     a.baseline = a.rx
                                     a.lastQualifyingAudioMs = nil
                                     active = a
+                                    if pendingMuteRequest?.linkID == id {
+                                        pendingMuteRequest = nil
+                                    }
                                     if scheduledAlarm(kind: .drop, link: id) == nil {
                                         allowArm(.drop, id, dueMs: satAdd(nowMs, Timing.receiverDropTimeoutMs))
                                     }
@@ -2804,6 +2986,14 @@ struct ReceiverInvariantChecker: Sendable {
                         case .drop:
                             if let id = alarm.link, active?.id == id {
                                 removeLinkInLedger(id: id)
+                            }
+
+                        case .muteConfirm:
+                            if let id = alarm.link, var a = active, a.id == id, let pending = pendingMuteRequest, pending.linkID == id {
+                                pendingMuteRequest = nil
+                                a.muteUnconfirmed = true
+                                active = a
+                                lastMuteError = .timedOut(desiredMuted: pending.desiredMuted)
                             }
 
                         case .outputRetry:
@@ -2823,7 +3013,7 @@ struct ReceiverInvariantChecker: Sendable {
                 }
             }
 
-        case .start, .stop, .mute, .settings, .foreground, .permission, .capture, .startFailed:
+        case .start, .stop, .mute, .publishStateSnapshot, .settings, .foreground, .permission, .capture, .startFailed:
             break
         }
 
@@ -2934,7 +3124,7 @@ struct ReceiverInvariantChecker: Sendable {
                     return "Invariant (a): Receiver effect[\(idx)] .arm(\(alarm.kind)) used wrong epoch \(ep) != \(prevEpoch)"
                 }
                 switch alarm.kind {
-                case .answer, .verify, .health, .sender, .audio, .drop, .outputRetry, .outputStop, .recheck:
+                case .answer, .verify, .health, .sender, .audio, .drop, .muteConfirm, .outputRetry, .outputStop, .recheck:
                     break
                 case .retry, .open, .negotiation, .snapshot, .report:
                     return "Invariant (a): Receiver effect[\(idx)] armed Sender-only alarm \(alarm.kind)"
@@ -3003,6 +3193,36 @@ struct ReceiverInvariantChecker: Sendable {
                             if isAct { active = slot } else { staged = slot }
                         }
                         lastPublishedSelected[id] = selected
+                        if selected,
+                           let pending = pendingMuteRequest,
+                           pending.desiredMuted,
+                           pending.linkID == id,
+                           let a = active,
+                           a.id == id,
+                           a.channelOpen
+                        {
+                            expectedMuteRequests.append((id, pending.requestID, true, pending.baseMuteRevision))
+                        }
+
+                    case let .muteRequest(seq, reqID, wantedMuted, wantedMuteRev):
+                        guard !expectedMuteRequests.isEmpty else {
+                            return "Remote mute invariant violated: Receiver effect[\(idx)] emitted unexpected .muteRequest(\(control)) on \(id)"
+                        }
+                        let exp = expectedMuteRequests.removeFirst()
+                        guard exp.linkID == id,
+                              exp.requestID == reqID,
+                              exp.desiredMuted == wantedMuted,
+                              exp.muteRev == wantedMuteRev
+                        else {
+                            return "Remote mute invariant violated: Receiver effect[\(idx)] emitted unexpected .muteRequest(\(control)) on \(id) (expected \(exp))"
+                        }
+                        if var slot = active, slot.id == id {
+                            if seq != slot.sentSeq &+ 1 {
+                                return "Receiver effect[\(idx)]: muteRequest seq \(seq) != expected \(slot.sentSeq &+ 1)"
+                            }
+                            slot.sentSeq = seq
+                            active = slot
+                        }
 
                     case .pong:
                         let isAct = (active?.id == id)
@@ -3053,7 +3273,7 @@ struct ReceiverInvariantChecker: Sendable {
             case .notify:
                 break
 
-            case .requestPermission, .checkPermissionStatus, .start, .stop, .retryCapture, .mute, .applySettings:
+            case .requestPermission, .checkPermissionStatus, .start, .stop, .retryCapture, .mute, .remoteMuteRequest, .applySettings:
                 return "Receiver effect[\(idx)]: Sender-only effect \(effect) emitted by Receiver"
             }
         }
@@ -3096,6 +3316,9 @@ struct ReceiverInvariantChecker: Sendable {
         }
         if !expectedRecheckIDs.isEmpty {
             return "Receiver failed to emit .recheckBoundary for surviving link(s) \(expectedRecheckIDs) on .pathChanged"
+        }
+        if !expectedMuteRequests.isEmpty {
+            return "Remote mute invariant violated: Receiver failed to emit expected .muteRequest(s) \(expectedMuteRequests)"
         }
 
         // ---- 4. Compare independent ledger against observable machine state ----
@@ -3192,9 +3415,9 @@ struct ReceiverInvariantChecker: Sendable {
                 guard let link = entry.alarm.link, link == staged?.id else {
                     return "Invariant (a): Receiver \(entry.alarm.kind) alarm not scoped to staged link"
                 }
-            case .drop:
+            case .drop, .muteConfirm:
                 guard let link = entry.alarm.link, link == active?.id else {
-                    return "Invariant (a): Receiver .drop alarm not scoped to active link"
+                    return "Invariant (a): Receiver .\(entry.alarm.kind) alarm not scoped to active link"
                 }
             case .health, .sender, .audio:
                 guard let link = entry.alarm.link, (link == active?.id || link == staged?.id) else {
@@ -3357,6 +3580,14 @@ struct ReceiverInvariantChecker: Sendable {
         if let s = staged, s.controlDelayed { expectedDelayed.insert(s.id) }
         if after.controlDelayedLinks != expectedDelayed {
             return "Receiver controlDelayedLinks (\(after.controlDelayedLinks)) != ledger (\(expectedDelayed))"
+        }
+
+        // pending mute request & error match independent ledger!
+        if after.pendingMuteRequest != pendingMuteRequest {
+            return "Receiver pendingMuteRequest (\(String(describing: after.pendingMuteRequest))) != ledger (\(String(describing: pendingMuteRequest)))"
+        }
+        if after.lastMuteError != lastMuteError {
+            return "Receiver lastMuteError (\(String(describing: after.lastMuteError))) != ledger (\(String(describing: lastMuteError)))"
         }
 
         return nil

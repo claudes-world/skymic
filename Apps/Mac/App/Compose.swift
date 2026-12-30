@@ -25,6 +25,9 @@ final class MacAppComposer {
 
     @ObservationIgnored private var openPairingWindowHandler: (@MainActor () -> Void)?
     @ObservationIgnored private var dismissPairingWindowHandler: (@MainActor () -> Void)?
+    @ObservationIgnored private var openPermissionWindowHandler: (@MainActor () -> Void)?
+    @ObservationIgnored private var openDiagnosticsWindowHandler: (@MainActor () -> Void)?
+    @ObservationIgnored private var openAboutWindowHandler: (@MainActor () -> Void)?
     @ObservationIgnored private weak var observedPairingWindow: NSWindow?
 
     @ObservationIgnored let clock = ContinuousMonotonicClock()
@@ -39,10 +42,24 @@ final class MacAppComposer {
     @ObservationIgnored let analyzedOutput: AnalyzedLoopbackOutput
     @ObservationIgnored let playoutRouter: PlayoutRouter
     @ObservationIgnored private let idleBlackHoleWatcher = IdleBlackHolePresenceWatcher()
+    @ObservationIgnored private let audioOverloadChecker: CoreAudioOverloadChecker
     @ObservationIgnored private let pathMonitor = DeduplicatingPathMonitor(label: "do.claude.skymic.mac.pathmonitor")
     @ObservationIgnored private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var uiRefreshTimer: DispatchSourceTimer?
+    @ObservationIgnored private var uiRefreshMode: UIRefreshMode = .stopped
+    @ObservationIgnored private var isSystemMenuBarPopoverVisible: Bool = false
     @ObservationIgnored private nonisolated(unsafe) var realtimeActivity: NSObjectProtocol?
+
+    private enum UIRefreshMode: Equatable {
+        case stopped
+        case telemetryFast // 200 ms while a menu popover is visible and a link is active/connecting/stalled
+        case stalledSlow   // 1000 ms drop countdown while stalled with popover closed
+        case pairingOnly   // 1000 ms pairing code countdown while idle with pairing sheet visible
+    }
+
+    var isUIRefreshTimerRunning: Bool {
+        uiRefreshTimer != nil
+    }
 
     @ObservationIgnored var lastRunnerSnapshot: ReceiverRunnerSnapshot
     @ObservationIgnored private var lastAppliedSnapshotGeneration: UInt64 = 0
@@ -51,6 +68,11 @@ final class MacAppComposer {
     @ObservationIgnored private var lastAppliedCredentialSequence: UInt64 = 0
     @ObservationIgnored private var summaryRetryTask: Task<Void, Never>?
     @ObservationIgnored private var launchAtLoginEnabled: Bool = false
+    @ObservationIgnored private var audioOverloaded: Bool = false
+    @ObservationIgnored private var idlePreferredOutputDevice: KnownOutputDevice? = IdleBlackHolePresenceWatcher.preferredPresentDevice()
+    @ObservationIgnored private var showIslandEnabled: Bool = true
+    @ObservationIgnored var floatingIslandController: FloatingIslandController!
+    @ObservationIgnored var menuPopoverController: NonActivatingMenuPopoverController!
     @ObservationIgnored private let listenPort: UInt16
     @ObservationIgnored private var terminationCoordinator: MacTerminationCoordinator?
 
@@ -58,7 +80,8 @@ final class MacAppComposer {
     @ObservationIgnored let debugState = MacDebugState()
     #endif
 
-    init() {
+    init(audioOverloadChecker: CoreAudioOverloadChecker = CoreAudioOverloadChecker()) {
+        self.audioOverloadChecker = audioOverloadChecker
         _ = Darwin.signal(SIGPIPE, SIG_IGN)
         let localID = Self.loadOrCreateDeviceID()
         let localName = Self.sanitizedHostName()
@@ -91,7 +114,7 @@ final class MacAppComposer {
         self.blackHoleOutput = bhOutput
         let analyzed = AnalyzedLoopbackOutput(inner: bhOutput, analyzer: analyzer)
         self.analyzedOutput = analyzed
-        let playoutRouter = PlayoutRouter(output: analyzed)
+        let playoutRouter = PlayoutRouter(output: nil)
         self.playoutRouter = playoutRouter
 
         final class RunnerBridge: @unchecked Sendable {
@@ -158,6 +181,9 @@ final class MacAppComposer {
             },
             onStorageFailed: { errorMessage in
                 bridge.runner?.send(.storeFailed(errorMessage))
+            },
+            onVersionMismatch: {
+                bridge.runner?.recordVersionMismatch()
             }
         )
 
@@ -225,7 +251,11 @@ final class MacAppComposer {
             }
         )
         let routerAdapter = ProductionPlayoutRouterAdapter(router: playoutRouter)
-        let outputDriver = ProductionBlackHoleOutputDriver(output: bhOutput)
+        let outputDriver = ProductionBlackHoleOutputDriver(
+            output: bhOutput,
+            router: playoutRouter,
+            analyzedOutput: analyzed
+        )
 
         let runner = ReceiverEffectRunner(
             signaling: signalingDriver,
@@ -241,9 +271,32 @@ final class MacAppComposer {
         let initialSnap = ReceiverRunnerSnapshot.initial(nowMs: self.clock.nowMs())
         self.lastRunnerSnapshot = initialSnap
         self.launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
+        if UserDefaults.standard.object(forKey: FloatingIslandController.showIslandDefaultsKey) != nil {
+            self.showIslandEnabled = UserDefaults.standard.bool(forKey: FloatingIslandController.showIslandDefaultsKey)
+        } else {
+            self.showIslandEnabled = true
+        }
         self.model = MacReceiverModel(
+            outputDeviceName: self.idlePreferredOutputDevice?.displayName ?? KnownOutputDevices.defaultDisplayName,
             microphonePermission: Self.currentMicrophonePermission(for: initialSnap.machine.state.output),
-            launchAtLogin: self.launchAtLoginEnabled
+            launchAtLogin: self.launchAtLoginEnabled,
+            showIsland: self.showIslandEnabled
+        )
+
+        self.menuPopoverController = NonActivatingMenuPopoverController()
+        self.menuPopoverController.onVisibilityChanged = { [weak self] visible in
+            guard let self else { return }
+            if visible && self.model.connection != .idle {
+                self.runner.requestTelemetryRefreshAsync()
+            }
+            self.reconcileUIRefreshTimer()
+        }
+
+        self.floatingIslandController = FloatingIslandController(
+            levelProvider: { [analyzer] in analyzer.fastLevelDBFS },
+            onRequestMute: { [weak self] request in self?.requestMuteFromMac(request) },
+            onOpenMenuBar: { [weak self] in self?.openMenuBarPanel() },
+            initialEnabled: self.showIslandEnabled
         )
 
         self.snapshotCoalescer = LatestSnapshotCoalescer<ReceiverRunnerSnapshot> { [weak self] snapshot in
@@ -255,6 +308,7 @@ final class MacAppComposer {
             clock: self.clock,
             onSheetChanged: { [weak self] next in
                 self?.pairingSheet = next
+                self?.reconcileUIRefreshTimer()
             },
             onPairingActiveChanged: { [weak runner] active in
                 runner?.send(.pairing(active))
@@ -276,16 +330,29 @@ final class MacAppComposer {
             await self?.bootstrapCredentialsAndBoot()
         }
 
-        idleBlackHoleWatcher.start { [weak runner] present in
-            runner?.send(.blackHolePresent(present))
+        idleBlackHoleWatcher.start { [weak runner, weak self] device in
+            runner?.send(.blackHolePresent(device != nil))
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.updateIdlePreferredOutputDevice(device)
+                }
+            }
         }
 
         installWorkspaceObservers()
         pathMonitor.start { [weak runner] in
             runner?.send(.pathChanged)
         }
-        startUIRefreshTimer()
+        playoutRouter.onHealthStateChanged = { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.rebuildModel()
+                }
+            }
+        }
+        reconcileUIRefreshTimer()
         beginRealtimeActivityIfNeeded()
+        checkAudioOverloadOnce()
 
         #if DEBUG
         wireDebugPlayoutInstallObserver()
@@ -319,7 +386,8 @@ final class MacAppComposer {
     func popoverActions(
         openPairingWindow: @escaping @MainActor () -> Void,
         openPermissionWindow: @escaping @MainActor () -> Void,
-        openDiagnosticsWindow: @escaping @MainActor () -> Void
+        openDiagnosticsWindow: @escaping @MainActor () -> Void,
+        openAboutWindow: @escaping @MainActor () -> Void = {}
     ) -> MacReceiverActions {
         MacReceiverActions(
             onOpenPairing: { [weak self] in
@@ -342,6 +410,12 @@ final class MacAppComposer {
             onToggleLaunchAtLogin: { [weak self] enabled in
                 self?.setLaunchAtLogin(enabled)
             },
+            onToggleShowIsland: { [weak self] enabled in
+                self?.setShowIsland(enabled)
+            },
+            onRequestMute: { [weak self] request in
+                self?.requestMuteFromMac(request)
+            },
             onRetryCredentialLoad: { [weak self] in
                 Task { @MainActor [weak self] in
                     await self?.syncCredentialsFromExecutor()
@@ -350,6 +424,10 @@ final class MacAppComposer {
             onOpenDiagnostics: { [weak self] in
                 self?.refreshDiagnosticsText()
                 openDiagnosticsWindow()
+                NSApplication.shared.activate(ignoringOtherApps: true)
+            },
+            onOpenAbout: {
+                openAboutWindow()
                 NSApplication.shared.activate(ignoringOtherApps: true)
             },
             onQuit: { [weak self] in
@@ -393,6 +471,20 @@ final class MacAppComposer {
     }
 
     // MARK: - User Actions
+
+    func registerWindowHandlers(
+        openPairingWindow: @escaping @MainActor () -> Void,
+        dismissPairingWindow: @escaping @MainActor () -> Void,
+        openPermissionWindow: @escaping @MainActor () -> Void,
+        openDiagnosticsWindow: @escaping @MainActor () -> Void,
+        openAboutWindow: @escaping @MainActor () -> Void = {}
+    ) {
+        self.openPairingWindowHandler = openPairingWindow
+        self.dismissPairingWindowHandler = dismissPairingWindow
+        self.openPermissionWindowHandler = openPermissionWindow
+        self.openDiagnosticsWindowHandler = openDiagnosticsWindow
+        self.openAboutWindowHandler = openAboutWindow
+    }
 
     func registerPairingWindowHandlers(
         openWindow: @escaping @MainActor () -> Void,
@@ -446,15 +538,26 @@ final class MacAppComposer {
         }
     }
 
+    func setSystemMenuBarPopoverVisible(_ visible: Bool) {
+        guard isSystemMenuBarPopoverVisible != visible else { return }
+        isSystemMenuBarPopoverVisible = visible
+        if visible && model.connection != .idle {
+            runner.requestTelemetryRefreshAsync()
+        }
+        reconcileUIRefreshTimer()
+    }
+
     func openPairing() {
         pairingCoordinator.openPairing(
             endpoint: model.listenerEndpointText,
             replacingDeviceName: pairedDeviceSummary?.name
         )
+        reconcileUIRefreshTimer()
     }
 
     func closePairing() {
         pairingCoordinator.closePairing()
+        reconcileUIRefreshTimer()
     }
 
     func removePairedDevice() {
@@ -484,6 +587,59 @@ final class MacAppComposer {
         }
         launchAtLoginEnabled = (SMAppService.mainApp.status == .enabled)
         rebuildModel()
+    }
+
+    func setShowIsland(_ enabled: Bool) {
+        showIslandEnabled = enabled
+        floatingIslandController.setEnabled(enabled)
+        rebuildModel()
+    }
+
+    func requestMuteFromMac(_ request: ExplicitMuteRequest) {
+        runner.requestMute(request)
+    }
+
+    func requestMuteFromMac(_ muted: Bool) {
+        runner.requestMute(muted)
+    }
+
+    /// Opens the owned non-activating popover without activating the application or stealing focus.
+    @discardableResult
+    func openMenuBarPanel() -> Bool {
+        let actions = currentMenuPopoverActions()
+        let fallbackAnchor: NSPoint? = floatingIslandController.panel.map { panel in
+            NSPoint(x: panel.frame.midX, y: panel.frame.minY)
+        }
+        return menuPopoverController.open(
+            model: model,
+            actions: actions,
+            preferredAnchorScreenPoint: fallbackAnchor
+        )
+    }
+
+    func closeMenuBarPanel() {
+        menuPopoverController.close()
+    }
+
+    private func currentMenuPopoverActions() -> MacReceiverActions {
+        popoverActions(
+            openPairingWindow: { [weak self] in
+                self?.closeMenuBarPanel()
+                self?.openPairingWindowHandler?()
+            },
+            openPermissionWindow: { [weak self] in
+                self?.closeMenuBarPanel()
+                self?.openPermissionWindowHandler?()
+            },
+            openDiagnosticsWindow: { [weak self] in
+                self?.closeMenuBarPanel()
+                self?.openDiagnosticsWindowHandler?()
+            },
+            openAboutWindow: { [weak self] in
+                self?.closeMenuBarPanel()
+                self?.openAboutWindowHandler?()
+            }
+        )
     }
 
     func refreshDiagnosticsText() {
@@ -566,6 +722,7 @@ final class MacAppComposer {
             onMainBeforeBackground: {
                 self.uiRefreshTimer?.cancel()
                 self.uiRefreshTimer = nil
+                self.uiRefreshMode = .stopped
                 self.summaryRetryTask?.cancel()
                 self.summaryRetryTask = nil
                 self.snapshotCoalescer?.stop()
@@ -578,6 +735,8 @@ final class MacAppComposer {
                 }
                 self.workspaceObservers.removeAll()
                 self.pairingCoordinator.closePairing()
+                self.menuPopoverController.shutdown()
+                self.floatingIslandController.shutdown()
                 self.endRealtimeActivity()
                 #if DEBUG
                 self.debugState.stop()
@@ -653,7 +812,7 @@ final class MacAppComposer {
         if let rev = summary.activeRevision {
             pairedDeviceSummary = PairedDeviceSummary(
                 revision: rev,
-                name: summary.activePeerName ?? "iPad",
+                name: summary.activePeerName ?? "Device",
                 remoteAddress: lastRunnerSnapshot.activeRemoteAddress,
                 hasPendingReplacement: summary.pendingRevision != nil
             )
@@ -731,6 +890,7 @@ final class MacAppComposer {
 
     func applyRunnerSnapshot(_ snapshot: ReceiverRunnerSnapshot) {
         guard snapshot.generation >= lastAppliedSnapshotGeneration else { return }
+        let previousOutput = lastRunnerSnapshot.machine.state.output
         lastAppliedSnapshotGeneration = snapshot.generation
         lastRunnerSnapshot = snapshot
         if let existing = pairedDeviceSummary {
@@ -742,22 +902,151 @@ final class MacAppComposer {
             )
         }
         rebuildModel()
+        if Self.didOutputStartFail(from: previousOutput, to: snapshot.machine.state.output) {
+            checkAudioOverloadOnce()
+        }
+    }
+
+    nonisolated static func didOutputStartFail(from previous: OutputState, to current: OutputState) -> Bool {
+        guard previous != current else { return false }
+        switch current {
+        case .failed:
+            if case .failed = previous { return false }
+            return true
+        case .deviceMissing:
+            return previous == .starting
+        case .stopped, .starting, .running:
+            return false
+        }
+    }
+
+    private func checkAudioOverloadOnce() {
+        audioOverloadChecker.checkOnce { [weak self] overloaded in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.audioOverloaded != overloaded else { return }
+                    self.audioOverloaded = overloaded
+                    self.rebuildModel()
+                }
+            }
+        }
+    }
+
+    private func updateIdlePreferredOutputDevice(_ device: KnownOutputDevice?) {
+        guard idlePreferredOutputDevice != device else { return }
+        idlePreferredOutputDevice = device
+        rebuildModel()
+    }
+
+    private func resolvedOutputDeviceName() -> String {
+        if let boundUID = blackHoleOutput.metricsSnapshot().boundDeviceUID,
+           let name = KnownOutputDevices.displayName(forUID: boundUID)
+        {
+            return name
+        }
+        if let idleDevice = idlePreferredOutputDevice {
+            return idleDevice.displayName
+        }
+        return KnownOutputDevices.defaultDisplayName
     }
 
     private func rebuildModel() {
         let snap = lastRunnerSnapshot
-        model = MacReceiverModel.from(
+        let nextModel = MacReceiverModel.from(
             receiver: snap.machine,
             pairedDevice: pairedDeviceSummary,
             telemetry: snap.telemetry,
             microphonePermission: Self.currentMicrophonePermission(for: snap.machine.state.output),
             launchAtLogin: launchAtLoginEnabled,
+            showIsland: showIslandEnabled,
             pairingSheet: pairingCoordinator.isSheetVisible ? pairingSheet : nil,
             credentialErrorMessage: credentialErrorMessage,
-            nowMs: clock.nowMs()
+            outputDeviceName: resolvedOutputDeviceName(),
+            audioOverloaded: audioOverloaded,
+            routeRestartNotice: playoutRouter.restartNoticeText,
+            nowMs: clock.nowMs(),
+            muteStateUnknownOverride: snap.isMuteStateUnknown,
+            versionMismatch: snap.versionMismatch
         )
-        if pairingCoordinator.isSheetVisible, let endpoint = model.listenerEndpointText {
+        if model != nextModel {
+            model = nextModel
+        }
+        floatingIslandController.update(model: nextModel)
+        if menuPopoverController.isVisible {
+            menuPopoverController.update(model: nextModel, actions: currentMenuPopoverActions())
+        }
+        if pairingCoordinator.isSheetVisible, let endpoint = nextModel.listenerEndpointText {
             pairingCoordinator.updateCountdown(endpoint: endpoint, replacingDeviceName: pairedDeviceSummary?.name)
+        }
+        reconcileUIRefreshTimer()
+    }
+
+    /// Suspend main-thread polling completely while disconnected/idle or while connected
+    /// with no menu popover open (island waves use `FloatingIslandController`'s own conditional wave ticker,
+    /// and muted-audio contradiction monitoring runs off-main on `ReceiverEffectRunner.runnerQueue`).
+    private func reconcileUIRefreshTimer() {
+        let desiredMode: UIRefreshMode
+        if model.asleep {
+            desiredMode = .stopped
+        } else {
+            let popoverVisible = isSystemMenuBarPopoverVisible || menuPopoverController.isVisible
+            let isConnectedOrConnecting = (model.connection != .idle)
+            if popoverVisible && isConnectedOrConnecting {
+                desiredMode = .telemetryFast
+            } else if case .stalled = model.connection {
+                desiredMode = .stalledSlow
+            } else if pairingCoordinator.isSheetVisible {
+                desiredMode = .pairingOnly
+            } else {
+                desiredMode = .stopped
+            }
+        }
+
+        guard desiredMode != uiRefreshMode else { return }
+        uiRefreshTimer?.cancel()
+        uiRefreshTimer = nil
+        uiRefreshMode = desiredMode
+
+        switch desiredMode {
+        case .stopped:
+            return
+
+        case .telemetryFast:
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200), leeway: .milliseconds(30))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.runner.requestTelemetryRefreshAsync()
+            }
+            uiRefreshTimer = timer
+            timer.resume()
+
+        case .stalledSlow:
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(1_000), repeating: .milliseconds(1_000), leeway: .milliseconds(100))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                self.runner.requestTelemetryRefreshAsync()
+            }
+            uiRefreshTimer = timer
+            timer.resume()
+
+        case .pairingOnly:
+            let timer = DispatchSource.makeTimerSource(queue: .main)
+            timer.schedule(deadline: .now() + .milliseconds(1_000), repeating: .milliseconds(1_000), leeway: .milliseconds(100))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                if self.pairingCoordinator.isSheetVisible, let endpoint = self.model.listenerEndpointText {
+                    self.pairingCoordinator.updateCountdown(
+                        endpoint: endpoint,
+                        replacingDeviceName: self.pairedDeviceSummary?.name
+                    )
+                } else {
+                    self.reconcileUIRefreshTimer()
+                }
+            }
+            uiRefreshTimer = timer
+            timer.resume()
         }
     }
 
@@ -789,8 +1078,13 @@ final class MacAppComposer {
         beginRealtimeActivityIfNeeded()
         runner.send(.wake)
         let runnerRef = self.runner
-        idleBlackHoleWatcher.sampleNow { present in
-            runnerRef.send(.blackHolePresent(present))
+        idleBlackHoleWatcher.sampleNow { [weak self] device in
+            runnerRef.send(.blackHolePresent(device != nil))
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.updateIdlePreferredOutputDevice(device)
+                }
+            }
         }
         Task { @MainActor [weak self] in
             await self?.reconcileCredentialsAfterWake()
@@ -801,7 +1095,7 @@ final class MacAppComposer {
         guard realtimeActivity == nil else { return }
         realtimeActivity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
-            reason: "SkyMic real-time audio receiver into BlackHole 2ch"
+            reason: "SkyMic real-time audio receiver into \(resolvedOutputDeviceName())"
         )
     }
 
@@ -810,18 +1104,6 @@ final class MacAppComposer {
             ProcessInfo.processInfo.endActivity(activity)
             realtimeActivity = nil
         }
-    }
-
-    private func startUIRefreshTimer() {
-        // Never synchronously enter `runnerQueue` from the MainActor UI refresh timer.
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200), leeway: .milliseconds(30))
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            self.runner.requestTelemetryRefreshAsync()
-        }
-        uiRefreshTimer = timer
-        timer.resume()
     }
 
     private static func currentMicrophonePermission(for output: OutputState) -> MicrophonePermissionState {

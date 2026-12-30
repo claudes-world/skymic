@@ -191,7 +191,7 @@ public enum SessionMessageError: Error, Equatable, Sendable {
 }
 
 public struct HelloMessage: Equatable, Sendable {
-    public static let protocolVersion: UInt8 = 0x01
+    public static let protocolVersion: UInt8 = 0x02
     public static let bodyLength = 1 + Timing.deviceIDBytes + Timing.nonceBytes // 33
 
     public let idI: DeviceID

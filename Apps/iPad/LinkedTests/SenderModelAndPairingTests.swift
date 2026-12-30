@@ -79,10 +79,15 @@ final class SenderModelAndPairingTests: XCTestCase {
         )
         XCTAssertFalse(unselected.isSending)
 
-        // 6. Mac output unavailable -> false
+        // 6. Mac output unavailable -> false, and all iPad copy uses neutral wording (never hardcoding BlackHole 2ch)
         XCTAssertFalse(SenderStateCatalog.connectedMacOutputUnavailable.isSending)
         XCTAssertEqual(SenderStateCatalog.connectedMacOutputUnavailable.macOutputIndicator.value, "Unavailable")
         XCTAssertEqual(SenderStateCatalog.connectedMacOutputUnavailable.sendingIndicator.value, "No Mac Output")
+        XCTAssertEqual(SenderStateCatalog.connectedSending.macOutputIndicator.value, "Ready")
+        XCTAssertFalse(SenderStateCatalog.connectedSending.primaryStatusSubtitle.localizedCaseInsensitiveContains("blackhole"))
+        XCTAssertFalse(SenderStateCatalog.connectedMacOutputUnavailable.primaryStatusSubtitle.localizedCaseInsensitiveContains("blackhole"))
+        XCTAssertFalse(SenderStateCatalog.connectedMacOutputUnavailable.guidanceBanner?.title.localizedCaseInsensitiveContains("blackhole") ?? true)
+        XCTAssertFalse(SenderStateCatalog.connectedMacOutputUnavailable.guidanceBanner?.message.localizedCaseInsensitiveContains("blackhole") ?? true)
 
         // 7. Audio report freshness boundary: 1500 ms -> true; 1501 ms -> false; nil -> false
         let exactBoundary = iPadSenderModel(
@@ -433,5 +438,82 @@ final class SenderModelAndPairingTests: XCTestCase {
                 )
             }
         }
+    }
+
+    @MainActor
+    func testMuteButtonPressTrackerCapturesTargetAtPressBeginAcrossRemoteFlip() {
+        let tracker = MuteButtonPressTracker()
+        let muteReq = MuteButtonRequest(targetMuted: true, captureEpoch: 1, muteOrder: 1, wasRunning: true)
+        let unmuteReq = MuteButtonRequest(targetMuted: false, captureEpoch: 1, muteOrder: 2, wasRunning: true)
+        // Button shows "Mute" (targetMuted = true) when press begins.
+        tracker.beginPress(renderedRequest: muteReq)
+        // Before release, remote mute flips model.muted to true and advances muteOrder to 2.
+        let released = tracker.activate(renderedRequest: unmuteReq)
+        XCTAssertEqual(released, muteReq, "Press begun on 'Mute' must still commit exact press-begin request, never unmute")
+
+        // VoiceOver / keyboard activation without touch-down uses current rendered request.
+        XCTAssertEqual(tracker.activate(renderedRequest: unmuteReq), unmuteReq)
+        XCTAssertEqual(tracker.activate(renderedRequest: muteReq), muteReq)
+    }
+
+    @MainActor
+    func testAppMuteButtonEligibilityAndDisabledReasons() {
+        let tracker = MuteButtonPressTracker()
+
+        // 1. Stopped + muted -> Unmute stays enabled (deliberate unmute while stopped).
+        let stoppedMuted = iPadSenderModel(
+            pairedMac: SenderStateCatalog.pairedMac,
+            wanted: false,
+            muted: true,
+            capture: .off,
+            connectionPhase: .stopped
+        )
+        let stoppedBinding = LinkedSenderView.makeMuteButtonBinding(model: stoppedMuted, tracker: tracker, onSetMute: { _ in })
+        XCTAssertTrue(stoppedBinding.isEnabled)
+        XCTAssertNil(stoppedBinding.disabledReason)
+        XCTAssertEqual(stoppedBinding.title, "Unmute")
+
+        // 2. Running + paused + muted -> Unmute disabled with visible plain reason.
+        let pausedMuted = iPadSenderModel(
+            pairedMac: SenderStateCatalog.pairedMac,
+            wanted: true,
+            muted: true,
+            everConnected: true,
+            capture: .interrupted(""),
+            connectionPhase: .connected,
+            activeLink: SenderStateCatalog.healthyLink
+        )
+        let pausedBinding = LinkedSenderView.makeMuteButtonBinding(model: pausedMuted, tracker: tracker, onSetMute: { _ in })
+        XCTAssertFalse(pausedBinding.isEnabled)
+        XCTAssertEqual(pausedBinding.disabledReason, "Microphone is paused")
+        XCTAssertFalse(pausedBinding.disabledReason?.localizedCaseInsensitiveContains("siri") ?? false)
+        XCTAssertEqual(pausedBinding.title, "Unmute")
+
+        // 3. External interruption while capture == .running + muted -> Unmute disabled with reason.
+        let extIntMuted = iPadSenderModel(
+            pairedMac: SenderStateCatalog.pairedMac,
+            wanted: true,
+            muted: true,
+            isAudioInterrupted: true,
+            everConnected: true,
+            capture: .running,
+            connectionPhase: .connected,
+            activeLink: SenderStateCatalog.healthyLink
+        )
+        let extBinding = LinkedSenderView.makeMuteButtonBinding(model: extIntMuted, tracker: tracker, onSetMute: { _ in })
+        XCTAssertFalse(extBinding.isEnabled)
+        XCTAssertEqual(extBinding.disabledReason, "Microphone is paused by an interruption")
+
+        // 4. Running + paused + unmuted -> Mute stays unconditional.
+        let pausedUnmuted = SenderStateCatalog.captureInterrupted
+        let muteBinding = LinkedSenderView.makeMuteButtonBinding(model: pausedUnmuted, tracker: tracker, onSetMute: { _ in })
+        XCTAssertTrue(muteBinding.isEnabled)
+        XCTAssertNil(muteBinding.disabledReason)
+        XCTAssertEqual(muteBinding.title, "Mute")
+
+        // 5. Running + capture running + not interrupted + muted -> Unmute enabled.
+        let liveMutedBinding = LinkedSenderView.makeMuteButtonBinding(model: SenderStateCatalog.connectedMuted, tracker: tracker, onSetMute: { _ in })
+        XCTAssertTrue(liveMutedBinding.isEnabled)
+        XCTAssertNil(liveMutedBinding.disabledReason)
     }
 }
