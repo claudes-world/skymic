@@ -61,7 +61,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/AUDIO-ROUTE.md](docs/AUD
 - **Mac:** macOS 14.0 and later.
 - **Tailscale:** Installed and connected on both devices on the same tailnet. The Mac app reads local Tailscale status from the `tailscale` CLI.
 - **Mac audio driver:** Build the `SkyMic` driver from `Driver/` in this repository, or install [BlackHole 2ch](https://existential.audio/blackhole) separately.
-- **To build from source:** Xcode 16 or later (Swift 6), [XcodeGen](https://github.com/yonaskolb/XcodeGen), and Python 3.
+- **To build from source:** Xcode 26 or later, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and Python 3.
 
 ## Build from source
 

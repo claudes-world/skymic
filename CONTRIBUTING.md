@@ -16,7 +16,7 @@ Keep the license boundary clear:
 
 ## Build and test
 
-Requirements: macOS 14+, Xcode 16+ (Swift 6), [XcodeGen](https://github.com/yonaskolb/XcodeGen), and Python 3.
+Requirements: macOS 14+, Xcode 26+, [XcodeGen](https://github.com/yonaskolb/XcodeGen), and Python 3.
 
 ### Bundle identifier prefix
 

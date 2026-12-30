@@ -18,7 +18,7 @@ concurrency:
 jobs:
   packages:
     name: Rules, protocol, and Swift packages
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 28
 
     steps:
@@ -55,7 +55,7 @@ jobs:
 
   driver:
     name: Audio driver and Mac installer
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 28
 
     steps:
@@ -75,7 +75,7 @@ jobs:
 
   mac-app:
     name: Mac app
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 28
 
     steps:
@@ -99,7 +99,7 @@ jobs:
 
   ios-app:
     name: iPhone and iPad app with widget
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 28
 
     steps:
