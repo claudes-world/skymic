@@ -83,6 +83,8 @@ final class NonActivatingIslandPanel: NSPanel {
         isFloatingPanel = true
         becomesKeyOnlyIfNeeded = false
         hidesOnDeactivate = false
+        // The mute button must stay clickable while a dialog (Uninstall SkyMic?) is open.
+        worksWhenModal = true
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -425,6 +427,10 @@ final class NonActivatingMenuPopoverController {
 
     var isVisible: Bool {
         panel?.isVisible == true
+    }
+
+    var displayedFooterMenuItems: [MenuBarPopoverView.FooterMenuItem] {
+        MenuBarPopoverView(model: state.model, actions: state.actions).footerMenuItems
     }
 
     func update(model: MacReceiverModel, actions: MacReceiverActions) {

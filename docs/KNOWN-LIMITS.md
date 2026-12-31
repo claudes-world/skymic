@@ -1,4 +1,4 @@
-# Known limits of SkyMic (0.4.0)
+# Known limits of SkyMic (0.4.1)
 
 ## Mac sound output (`Packages/MicOutput`)
 
@@ -15,10 +15,13 @@
 
 1. **Intra-stream ring gap behavior matches upstream BlackHole.**
    While one stream stays continuously running without a full stop/start, `BlackHole_DoIOOperation` tracks only `gLastOutputSampleTime`, not per-interval validity across missed writes. Patch `0007-reset-ring-state-and-lock-stop-check.patch` resets `gLastOutputSampleTime` and `gIsBufferClear` on first `StartIO` and last `StopIO`, and checks `StopIO` underflow under `gPlugIn_StateMutex`. Keeping intra-stream tracking as in upstream keeps our patches small and close to BlackHole.
-2. **Not yet signed or notarized; Intel and macOS 14 hardware not yet run.**
-   Signed Developer ID Mac installers, notarized `.pkg` downloads, and App Store releases are not published yet. Runtime tests have run on Apple Silicon; Intel (`x86_64`) and macOS 14 hardware have not been tested directly yet. `scripts/build-mac-installer.sh` checks universal `arm64 + x86_64` slices and minimum macOS 14.0 on every shipped Mach-O binary via `lipo` and `vtool`.
+2. **Intel and macOS 14 hardware not yet run.**
+   The Mac installer is signed and notarized. The iPad and iPhone app is not on the App Store yet. Runtime tests have run on Apple Silicon; Intel (`x86_64`) and macOS 14 hardware have not been tested directly yet. `scripts/build-mac-installer.sh` checks universal `arm64 + x86_64` slices and minimum macOS 14.0 on every shipped Mach-O binary via `lipo` and `vtool`.
 3. **macOS Core Audio plug-in list overload (`AirPlayXPCHelper`).**
    On some macOS versions, restarting `coreaudiod` causes Apple's `/usr/libexec/AirPlayXPCHelper` to double its plug-in registrations in `kAudioHardwarePropertyPlugInList` until reboot. At high counts, `coreaudiod` can saturate CPU and slow new Core Audio clients. The installer never touches `AirPlayXPCHelper` or other Apple services. Instead, `skymic-pkg-helper` checks `kAudioHardwarePropertyPlugInList`: at `200` or more plug-ins, it logs `"macOS audio is overloaded by another system service. Restart your Mac to finish."` and succeeds only if installed bundle versions and executable SHA-256 hashes match the package. `SkyMic.app` also checks the plug-in list at startup and on output-start failure, showing `"macOS audio is overloaded. Restart your Mac."` at `>= 200` entries.
+
+4. **Moving `SkyMic.app` to the Trash leaves the audio driver installed.**
+   Choose **Uninstall SkyMic…** in the SkyMic menu instead, or run `SkyMic-Uninstaller-<version>.pkg`. Both remove the app and the driver. The menu item appears only in an app installed in `/Applications` by the installer.
 
 ## Connection (`MicLinkSignaling`)
 

@@ -2,7 +2,7 @@
 
 SkyMic sends the microphone from an iPad or iPhone to a Mac over Tailscale. The Mac app plays that sound into a virtual audio device so any Mac app can pick it as a microphone.
 
-Status: **0.4.0** — early development, built from source. Not yet on the App Store, and no signed Mac installer download yet. Both the Mac app and the iPad or iPhone app must run the same version (**0.4.0**, protocol v2).
+Status: **0.4.1** — early development. The Mac app has a [signed installer](https://github.com/claudes-world/skymic/releases). The iPad and iPhone app is not on the App Store yet; build it from source. Both apps must run version 0.4.0 or 0.4.1 (protocol v2).
 
 ## Credits
 
@@ -35,15 +35,24 @@ SkyMic is an independent project and is not affiliated with any of them. All not
 | --- | --- |
 | ![SkyMic Mac menu bar with SkyMic output](docs/images/mac-paused-muted.png) | ![SkyMic Mac island paused](docs/images/mac-island-paused.png) |
 
-## Features in 0.4.0
+## Install on the Mac
+
+1. Download `SkyMic-0.4.1.pkg` from [Releases](https://github.com/claudes-world/skymic/releases) and open it. It is signed and notarized by Apple. Sound on the Mac stops for a few seconds, so end calls and recordings first.
+2. Open **SkyMic** from Applications. If macOS asks for microphone access, click **Allow**. macOS asks this for apps that use a virtual audio device. SkyMic does not record the Mac's own microphone.
+3. In your voice app, choose **SkyMic** as the microphone.
+
+To remove the app and its audio driver, choose **Uninstall SkyMic…** in the SkyMic menu. Moving the app to the Trash leaves the driver installed.
+
+## Features in 0.4.1
 
 - **Background audio capture:** Runs on iPad and iPhone while you use other apps, and lets other apps keep playing sound.
 - **Live Activity and Dynamic Island:** Shows live mic state and Mute controls on the Lock Screen on iPhone and iPad, and in the Dynamic Island on iPhone (iPad has no Dynamic Island).
 - **Floating mute window:** Optional Picture-in-Picture badge over other apps showing `MIC ON` or `MUTED`. Closing the floating window (`×`) mutes your microphone while capture keeps running.
 - **Mac island with mute:** A small floating panel near the Mac menu bar that never takes keyboard focus. Shows live level waves and lets you mute or unmute your iPad or iPhone right from your Mac.
 - **Safe mute rules:** Every control sends an explicit Mute or Unmute action, never a toggle. Mute state stays saved across Stop and app restarts. If the Mac cannot confirm mute state, it shows `Mute unknown` with live audio waves.
-- **SkyMic virtual audio driver or BlackHole 2ch:** Build and install the `SkyMic` virtual audio driver from `Driver/`, or use an existing `BlackHole 2ch` installation. If both are installed, SkyMic uses `SkyMic` first and falls back to `BlackHole 2ch`. Your Mac's default audio devices stay untouched.
-- **Protocol v2:** Adds authenticated remote mute requests from the Mac. Both apps must run 0.4.0; mismatched 0.3.0 and 0.4.0 apps refuse to connect and show `Update SkyMic on both devices`.
+- **SkyMic virtual audio driver or BlackHole 2ch:** The installer includes the `SkyMic` virtual audio driver. You can also build it from `Driver/`, or use an existing `BlackHole 2ch` installation. If both are installed, SkyMic uses `SkyMic` first and falls back to `BlackHole 2ch`. Your Mac's default audio devices stay untouched.
+- **Uninstall from the menu:** **Uninstall SkyMic…** removes the app and the audio driver together (new in 0.4.1, installer version only).
+- **Protocol v2:** Adds authenticated remote mute requests from the Mac. Both apps must run 0.4.0 or 0.4.1; an older 0.3.0 app and a newer app refuse to connect and show `Update SkyMic on both devices`.
 
 ## How it works
 
@@ -98,10 +107,10 @@ Run the driver patch proofs (native macOS UBSan + Guard Malloc, iOS Simulator AS
 ./scripts/tests/test-installer-build-checks.sh
 ```
 
-To build unsigned (ad-hoc signed) `SkyMic-0.4.0.pkg` and `SkyMic-Uninstaller-0.4.0.pkg` locally:
+To build unsigned (ad-hoc signed) `SkyMic-0.4.1.pkg` and `SkyMic-Uninstaller-0.4.1.pkg` locally:
 
 ```bash
-VERSION=0.4.0 BUILD_NUMBER=1 ./scripts/build-mac-installer.sh
+VERSION=0.4.1 BUILD_NUMBER=1 ./scripts/build-mac-installer.sh
 ```
 
 Or use `BlackHole 2ch` instead of building the driver: download it from [existential.audio/blackhole](https://existential.audio/blackhole) (or install the `blackhole-2ch` Homebrew cask).
@@ -152,7 +161,7 @@ To sign and run on your own device with your Apple Developer team, change `BUNDL
 
 ## Pair and use
 
-Make sure both your Mac and your iPad or iPhone run SkyMic **0.4.0**.
+Make sure both your Mac and your iPad or iPhone run SkyMic **0.4.0** or **0.4.1**.
 
 1. Open **SkyMic** on your Mac and click the menu bar icon.
 2. Choose **Pair Device…**. SkyMic shows your Mac's Tailscale `IPv4:port` and a 12-symbol code valid for 10 minutes.

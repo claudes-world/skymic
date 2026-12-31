@@ -73,6 +73,7 @@ final class MacAppComposer {
     @ObservationIgnored private var showIslandEnabled: Bool = true
     @ObservationIgnored var floatingIslandController: FloatingIslandController!
     @ObservationIgnored var menuPopoverController: NonActivatingMenuPopoverController!
+    @ObservationIgnored let uninstallerController: MacUninstallerController
     @ObservationIgnored private let listenPort: UInt16
     @ObservationIgnored private var terminationCoordinator: MacTerminationCoordinator?
 
@@ -80,8 +81,12 @@ final class MacAppComposer {
     @ObservationIgnored let debugState = MacDebugState()
     #endif
 
-    init(audioOverloadChecker: CoreAudioOverloadChecker = CoreAudioOverloadChecker()) {
+    init(
+        audioOverloadChecker: CoreAudioOverloadChecker = CoreAudioOverloadChecker(),
+        uninstallerController: MacUninstallerController? = nil
+    ) {
         self.audioOverloadChecker = audioOverloadChecker
+        self.uninstallerController = uninstallerController ?? MacUninstallerController()
         _ = Darwin.signal(SIGPIPE, SIG_IGN)
         let localID = Self.loadOrCreateDeviceID()
         let localName = Self.sanitizedHostName()
@@ -430,10 +435,37 @@ final class MacAppComposer {
                 openAboutWindow()
                 NSApplication.shared.activate(ignoringOtherApps: true)
             },
+            onUninstall: Self.makeUninstallAction(
+                controller: uninstallerController,
+                beforePresenting: { [weak self] in
+                    self?.closeMenuBarPanel()
+                    // The system menu does not close by itself when a modal dialog follows at once.
+                    for window in NSApplication.shared.windows
+                    where window.isVisible && window.className.contains("MenuBarExtra") {
+                        window.close()
+                    }
+                }
+            ),
             onQuit: { [weak self] in
                 self?.quitCleanly()
             }
         )
+    }
+
+    /// Produces the menu bar / island menu uninstall action only when `SkyMic-Uninstaller.pkg`
+    /// is present in the app bundle.
+    static func makeUninstallAction(
+        controller: MacUninstallerController,
+        beforePresenting: @escaping @MainActor () -> Void = {},
+        schedule: @escaping @MainActor (@escaping @MainActor () -> Void) -> Void = { performOnMainRunLoop($0) }
+    ) -> (@MainActor () -> Void)? {
+        guard controller.isUninstallerAvailable else { return nil }
+        return {
+            beforePresenting()
+            schedule {
+                controller.requestUninstall()
+            }
+        }
     }
 
     func pairingSheetActions(closeWindow: @escaping @MainActor () -> Void) -> MacReceiverActions {

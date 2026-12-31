@@ -1,6 +1,6 @@
 # SkyMic Architecture
 
-This document describes the codebase layout, module boundaries, state machines, audio pipeline, and threading rules in SkyMic 0.4.0.
+This document describes the codebase layout, module boundaries, state machines, audio pipeline, and threading rules in SkyMic 0.4.1.
 
 ## Repository layout
 

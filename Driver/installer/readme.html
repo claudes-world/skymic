@@ -1,10 +1,11 @@
-<!-- SPDX-License-Identifier: GPL-3.0-only -->
 <!DOCTYPE html>
 <html lang="en">
 <head>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
 <meta charset="utf-8">
 <style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; font-size: 13px; line-height: 1.5; color: #1d1d1f; margin: 16px; }
+  :root { color-scheme: light dark; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif; font-size: 13px; line-height: 1.5; margin: 16px; }
   h2 { font-size: 15px; margin-top: 14px; margin-bottom: 6px; }
   a { color: #0066cc; text-decoration: none; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
@@ -26,6 +27,6 @@
   <p>Complete license texts are included in this installer's License step. On disk, <code>/Library/Audio/Plug-Ins/HAL/SkyMic.driver/Contents/Resources/</code> contains the driver's <code>LICENSE</code> and <code>NOTICE</code>, and <code>/Applications/SkyMic.app/Contents/Resources/</code> contains the app license, BlackHole license, driver notice, WebRTC and LiveKit WebRTC licenses, bundled WebRTC component licenses, complete Apache 2.0 and LLVM Exception texts, and third-party notices.</p>
 
   <h2>Uninstalling</h2>
-  <p>To remove both SkyMic.app and SkyMic.driver cleanly at any time, run <code>SkyMic-Uninstaller-{{VERSION}}.pkg</code>.</p>
+  <p>To remove both <code>SkyMic.app</code> and <code>SkyMic.driver</code> cleanly at any time, choose <strong>Uninstall SkyMic…</strong> from the SkyMic menu bar menu or island menu (or run the standalone <code>SkyMic-Uninstaller-{{VERSION}}.pkg</code>). Moving <code>SkyMic.app</code> to the Trash alone leaves the audio driver behind.</p>
 </body>
 </html>

@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
     <title>SkyMic {{VERSION}}</title>
-    <welcome file="welcome.html"/>
-    <readme file="readme.html"/>
-    <license file="LICENSE.txt"/>
-    <conclusion file="conclusion.html"/>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <readme file="readme.html" mime-type="text/html"/>
+    <license file="LICENSE.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <options customize="never" require-scripts="false" hostArchitectures="{{HOST_ARCHS_CSV}}"/>
     <volume-check>

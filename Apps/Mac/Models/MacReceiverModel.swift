@@ -1283,6 +1283,17 @@ public struct MacReceiverModel: Equatable, Sendable {
     }
 }
 
+/// Plain user-facing copy for in-app macOS uninstallation.
+public enum MacUninstallerCopy {
+    public static let menuItemTitle = "Uninstall SkyMic…"
+    public static let confirmTitle = "Uninstall SkyMic?"
+    public static let confirmMessage =
+        "This removes the SkyMic app and its audio driver. macOS asks for your password. Sound stops for a few seconds."
+    public static let confirmUninstallButton = "Uninstall"
+    public static let confirmCancelButton = "Cancel"
+    public static let errorTitle = "Could Not Start Uninstaller"
+}
+
 /// Action callbacks wired by the host entry point (no networking or audio code in views).
 public struct MacReceiverActions: Sendable {
     public var onOpenPairing: @MainActor () -> Void
@@ -1299,6 +1310,7 @@ public struct MacReceiverActions: Sendable {
     public var onRetryCredentialLoad: @MainActor () -> Void
     public var onOpenDiagnostics: (@MainActor () -> Void)?
     public var onOpenAbout: (@MainActor () -> Void)?
+    public var onUninstall: (@MainActor () -> Void)?
     public var onQuit: @MainActor () -> Void
 
     public init(
@@ -1316,6 +1328,7 @@ public struct MacReceiverActions: Sendable {
         onRetryCredentialLoad: @escaping @MainActor () -> Void = {},
         onOpenDiagnostics: (@MainActor () -> Void)? = nil,
         onOpenAbout: (@MainActor () -> Void)? = nil,
+        onUninstall: (@MainActor () -> Void)? = nil,
         onQuit: @escaping @MainActor () -> Void = {}
     ) {
         self.onOpenPairing = onOpenPairing
@@ -1332,6 +1345,7 @@ public struct MacReceiverActions: Sendable {
         self.onRetryCredentialLoad = onRetryCredentialLoad
         self.onOpenDiagnostics = onOpenDiagnostics
         self.onOpenAbout = onOpenAbout
+        self.onUninstall = onUninstall
         self.onQuit = onQuit
     }
 

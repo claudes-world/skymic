@@ -1,6 +1,6 @@
 # Security Policy
 
-SkyMic is early software. It has not had an independent security audit. This file describes how SkyMic 0.4.0 works and what it does and does not protect against.
+SkyMic is early software. It has not had an independent security audit. This file describes how SkyMic 0.4.1 works and what it does and does not protect against.
 
 ## Threat model
 

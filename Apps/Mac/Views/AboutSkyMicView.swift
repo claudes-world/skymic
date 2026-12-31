@@ -31,7 +31,7 @@ public struct AboutSkyMicView: View {
         let info = Bundle.main.infoDictionary
         self.appVersion = appVersion
             ?? (info?["CFBundleShortVersionString"] as? String)
-            ?? "0.4.0"
+            ?? "0.4.1"
         self.buildNumber = buildNumber
             ?? (info?["CFBundleVersion"] as? String)
         self.onClose = onClose

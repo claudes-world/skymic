@@ -416,6 +416,28 @@ final class MacStateRenderTests: XCTestCase {
     }
 
     @MainActor
+    func testMenuBarPopoverRendersWithAndWithoutUninstallItem() throws {
+        let without = MenuBarPopoverView(
+            model: ReceiverStateCatalog.waitingForDevice,
+            actions: MacReceiverActions(onOpenAbout: {}, onUninstall: nil, onQuit: {})
+        )
+        let withUninstall = MenuBarPopoverView(
+            model: ReceiverStateCatalog.waitingForDevice,
+            actions: MacReceiverActions(onOpenAbout: {}, onUninstall: {}, onQuit: {})
+        )
+        XCTAssertFalse(without.showsUninstallMenuItem)
+        XCTAssertTrue(withUninstall.showsUninstallMenuItem)
+
+        let rWithout = ImageRenderer(content: without.environment(\.usesOffscreenControlFallbacks, true))
+        rWithout.scale = 2.0
+        let rWith = ImageRenderer(content: withUninstall.environment(\.usesOffscreenControlFallbacks, true))
+        rWith.scale = 2.0
+        let imgWithout = try XCTUnwrap(rWithout.cgImage)
+        let imgWith = try XCTUnwrap(rWith.cgImage)
+        XCTAssertGreaterThan(imgWith.height, imgWithout.height, "Popover with Uninstall item must render taller than without")
+    }
+
+    @MainActor
     func testRenderPausedAndMutedMenuSnapshot() throws {
         let outputDir: URL
         let keepOutput: Bool

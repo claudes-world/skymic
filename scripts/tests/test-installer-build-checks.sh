@@ -113,18 +113,112 @@ B_LINES="$(wc -l < "$REPO_ROOT/scripts/build-mac-installer.sh" | tr -d ' ')"
 [ "$B_LINES" -lt 430 ] || { echo "FAIL: build-mac-installer.sh has $B_LINES lines (>=430)" >&2; exit 1; }
 echo "[gate-test] PASS (no scripts/uninstall-skymic.sh; lines helper=$H_LINES<465 build=$B_LINES<430)"
 
-# Verify installer postinstall embeds both signed executable SHA-256 hashes and 75s deadline after signing.
+# Verify installer postinstall embeds both signed executable SHA-256 hashes and 75s deadline after signing,
+# and verify uninstaller-first build order (uninstaller built/notarized -> embedded -> gate -> app signed -> installer).
 python3 - "$BUILD_SCRIPT" <<'PY'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 i_sign_drv = src.index("run_logged sign-driver-final")
+i_pkg_un = src.index("run_logged pkgbuild-uninstaller")
+i_fin_un = src.index('finalize_pkg uninstaller "$STAGE_DIR/uninstaller-distribution.xml" "$UNINSTALLER_PKG"')
+i_copy_emb = src.index('cp "$UNINSTALLER_PKG" "$APP_RES/SkyMic-Uninstaller.pkg"')
+i_gate_emb = src.index('run_logged verify-embedded-uninstaller verify_embedded_uninstaller "$STAGED_APP" "$UNINSTALLER_PKG"')
 i_sign_app = src.index("run_logged sign-mac-app")
 i_hash_app = src.index('APP_EXEC_SHA256="$(shasum -a 256 "$STAGED_APP/Contents/MacOS/SkyMic"')
 i_hash_drv = src.index('DRV_EXEC_SHA256="$(shasum -a 256 "$BUILT_DRIVER/Contents/MacOS/SkyMic"')
 i_post = src.index('postinstall "${VERSION}" "${BUILD_NUMBER}" "${APP_EXEC_SHA256}" "${DRV_EXEC_SHA256}" 75')
+i_pkg_app = src.index("run_logged pkgbuild-app")
+i_fin_inst = src.index('finalize_pkg installer "$STAGE_DIR/distribution.xml" "$INSTALLER_PKG"')
 assert i_sign_drv < i_hash_drv < i_post and i_sign_app < i_hash_app < i_post
-print("[gate-test] PASS (installer postinstall hashes both signed executables and uses 75s deadline)")
+assert i_pkg_un < i_fin_un < i_copy_emb < i_gate_emb < i_sign_app < i_pkg_app < i_fin_inst
+assert 'run_logged "notarize-$tag" notarize_pkg "$out"' in src
+print("[gate-test] PASS (uninstaller built/notarized/embedded/verified before app signing; postinstall hashes signed executables)")
 PY
+
+# Embedded uninstaller gate tests: missing, symlink, different SHA-256, and --release team signature checks.
+EMB_TEST_DIR="$WORK_DIR/embedded-uninstaller-test"
+python3 - "$BUILD_SCRIPT" "$EMB_TEST_DIR" <<'PY'
+import pathlib, re, shutil, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+dst = pathlib.Path(sys.argv[2])
+if dst.exists(): shutil.rmtree(dst)
+(dst / "bin").mkdir(parents=True)
+(dst / "SkyMic.app" / "Contents" / "Resources").mkdir(parents=True)
+parts = []
+m_fail = re.search(r"^fail\(\) \{[^\n]+\}$", src, re.M)
+assert m_fail, "Could not extract fail()"
+parts.append(m_fail.group(0))
+for fn in ("verify_pkg_signature", "verify_embedded_uninstaller"):
+    m = re.search(rf"^{fn}\(\) \{{.*?^\}}", src, re.M | re.S)
+    assert m, f"Could not extract {fn}()"
+    parts.append(m.group(0))
+(dst / "gate.sh").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+PY
+cat > "$EMB_TEST_DIR/bin/pkgutil" <<'SH'
+#!/usr/bin/env bash
+case "${FAKE_PKG_SIG_MODE:-good}" in
+    good)
+        echo "Package \"SkyMic-Uninstaller.pkg\":"
+        echo "   Status: signed by a developer certificate issued by Apple for distribution"
+        echo "   1. Developer ID Installer: Test (TESTTEAM01)"
+        exit 0 ;;
+    wrong_team)
+        echo "Package \"SkyMic-Uninstaller.pkg\":"
+        echo "   Status: signed by a developer certificate issued by Apple for distribution"
+        echo "   1. Developer ID Installer: Other Team (AAAAAAAAAA)"
+        exit 0 ;;
+    unsigned)
+        echo "Package \"SkyMic-Uninstaller.pkg\":"
+        echo "   Status: no signature"
+        exit 1 ;;
+esac
+SH
+chmod 755 "$EMB_TEST_DIR/bin/pkgutil"
+
+EMB_APP="$EMB_TEST_DIR/SkyMic.app"
+EMB_FILE="$EMB_APP/Contents/Resources/SkyMic-Uninstaller.pkg"
+STANDALONE_FILE="$EMB_TEST_DIR/SkyMic-Uninstaller-0.4.1.pkg"
+printf 'xar-fake-uninstaller-bytes-v041\n' > "$STANDALONE_FILE"
+
+# 1. Missing embedded package -> FAIL
+python3 -c 'import pathlib,sys; p=pathlib.Path(sys.argv[1]); p.unlink(missing_ok=True)' "$EMB_FILE"
+expect_fail embedded_missing "Missing embedded uninstaller in staged app" \
+    env RELEASE_MODE=0 DEVELOPER_ID_INSTALLER="" EXPECTED_TEAM_ID=TESTTEAM01 \
+        bash -euo pipefail -c "source '$EMB_TEST_DIR/gate.sh'; verify_embedded_uninstaller '$EMB_APP' '$STANDALONE_FILE'"
+
+# 2. Symlink at embedded package path -> FAIL
+ln -s "$STANDALONE_FILE" "$EMB_FILE"
+expect_fail embedded_symlink "Missing embedded uninstaller in staged app" \
+    env RELEASE_MODE=0 DEVELOPER_ID_INSTALLER="" EXPECTED_TEAM_ID=TESTTEAM01 \
+        bash -euo pipefail -c "source '$EMB_TEST_DIR/gate.sh'; verify_embedded_uninstaller '$EMB_APP' '$STANDALONE_FILE'"
+python3 -c 'import pathlib,sys; pathlib.Path(sys.argv[1]).unlink()' "$EMB_FILE"
+
+# 3. Different embedded package (SHA-256 mismatch) -> FAIL
+printf 'xar-TAMPERED-uninstaller-bytes-v041\n' > "$EMB_FILE"
+expect_fail embedded_different "Embedded uninstaller SHA-256 .* != standalone" \
+    env RELEASE_MODE=0 DEVELOPER_ID_INSTALLER="" EXPECTED_TEAM_ID=TESTTEAM01 \
+        bash -euo pipefail -c "source '$EMB_TEST_DIR/gate.sh'; verify_embedded_uninstaller '$EMB_APP' '$STANDALONE_FILE'"
+
+# 4. Exact matching embedded package (ad-hoc mode) -> PASS
+cp "$STANDALONE_FILE" "$EMB_FILE"
+env RELEASE_MODE=0 DEVELOPER_ID_INSTALLER="" EXPECTED_TEAM_ID=TESTTEAM01 \
+    bash -euo pipefail -c "source '$EMB_TEST_DIR/gate.sh'; verify_embedded_uninstaller '$EMB_APP' '$STANDALONE_FILE'"
+echo "[gate-test] PASS (embedded_match_adhoc: SHA-256 matched)"
+
+# 5. --release mode with expected team TESTTEAM01 -> PASS
+env PATH="$EMB_TEST_DIR/bin:$PATH" FAKE_PKG_SIG_MODE=good RELEASE_MODE=1 EXPECTED_TEAM_ID=TESTTEAM01 \
+    bash -euo pipefail -c "source '$EMB_TEST_DIR/gate.sh'; verify_embedded_uninstaller '$EMB_APP' '$STANDALONE_FILE'"
+echo "[gate-test] PASS (embedded_release_good_team: team TESTTEAM01 verified)"
+
+# 6. --release mode with wrong team -> FAIL
+expect_fail embedded_release_wrong_team "Embedded uninstaller signature check failed for team TESTTEAM01" \
+    env PATH="$EMB_TEST_DIR/bin:$PATH" FAKE_PKG_SIG_MODE=wrong_team RELEASE_MODE=1 EXPECTED_TEAM_ID=TESTTEAM01 \
+        bash -euo pipefail -c "source '$EMB_TEST_DIR/gate.sh'; verify_embedded_uninstaller '$EMB_APP' '$STANDALONE_FILE'"
+
+# 7. --release mode with unsigned embedded package -> FAIL
+expect_fail embedded_release_unsigned "Embedded uninstaller signature check failed for team TESTTEAM01" \
+    env PATH="$EMB_TEST_DIR/bin:$PATH" FAKE_PKG_SIG_MODE=unsigned RELEASE_MODE=1 EXPECTED_TEAM_ID=TESTTEAM01 \
+        bash -euo pipefail -c "source '$EMB_TEST_DIR/gate.sh'; verify_embedded_uninstaller '$EMB_APP' '$STANDALONE_FILE'"
 
 # Dirty source in --release: tracked edits and untracked files both rejected.
 DIRTY_REPO="$WORK_DIR/dirty-release-repo"
@@ -322,4 +416,9 @@ bash -n "$REPO_ROOT/scripts/build-mac-installer.sh"
 bash -n "$REPO_ROOT/Driver/build-driver.sh"
 echo "[gate-test] PASS (bash -n clean)"
 
+# Installer shows a page as plain text when anything stands before the document type.
+for page in "$REPO_ROOT"/Driver/installer/*.html; do
+    [ "$(head -c 15 "$page")" = "<!DOCTYPE html>" ] || { echo "FAIL: $page does not start with <!DOCTYPE html>" >&2; exit 1; }
+done
+echo "[gate-test] PASS (installer pages start with the document type)"
 echo "ALL INSTALLER GATE TESTS PASSED!"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
-# Builds SkyMic-<version>.pkg (SkyMic.app + SkyMic.driver) and SkyMic-Uninstaller-<version>.pkg.
-# Pass --release for strict public release packaging (self-built, signed, team-checked, notarized).
+# Builds SkyMic-Uninstaller-<v>.pkg first, embeds it into SkyMic.app before app signing,
+# then builds SkyMic-<v>.pkg (SkyMic.app + SkyMic.driver). Pass --release for strict signing/notarization.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -16,30 +16,20 @@ for arg in "$@"; do
     esac
 done
 
-VERSION="${VERSION:-0.4.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-1}"
-APP_CONFIGURATION="${APP_CONFIGURATION:-Release}"
-TARGET_ARCHS="${TARGET_ARCHS:-arm64 x86_64}"
-MIN_MACOS="${MIN_MACOS:-14.0}"
-EXPECTED_TEAM_ID="${EXPECTED_TEAM_ID:-}"
+VERSION="${VERSION:-0.4.1}"; BUILD_NUMBER="${BUILD_NUMBER:-1}"
+APP_CONFIGURATION="${APP_CONFIGURATION:-Release}"; TARGET_ARCHS="${TARGET_ARCHS:-arm64 x86_64}"
+MIN_MACOS="${MIN_MACOS:-14.0}"; EXPECTED_TEAM_ID="${EXPECTED_TEAM_ID:-}"
 SOURCE_REPO_URL="${SOURCE_REPO_URL:-https://github.com/claudes-world/skymic}"
 RELEASE_TAG="${RELEASE_TAG:-v${VERSION}}"
 CORRESPONDING_SOURCE_URL="${CORRESPONDING_SOURCE_URL:-${SOURCE_REPO_URL}/tree/${RELEASE_TAG}}"
 
-OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/mac-installer}"
-STAGE_DIR="$OUT_DIR/stage"
-DERIVED_DATA="${DERIVED_DATA:-$OUT_DIR/DerivedData}"
-LOG_DIR="${LOG_DIR:-$OUT_DIR/logs}"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/build/mac-installer}"; STAGE_DIR="$OUT_DIR/stage"
+DERIVED_DATA="${DERIVED_DATA:-$OUT_DIR/DerivedData}"; LOG_DIR="${LOG_DIR:-$OUT_DIR/logs}"
 
-DEVELOPER_ID_APPLICATION="${DEVELOPER_ID_APPLICATION:-}"
-DEVELOPER_ID_INSTALLER="${DEVELOPER_ID_INSTALLER:-}"
-SIGNING_KEYCHAIN="${SIGNING_KEYCHAIN:-}"
-NOTARY_KEYCHAIN_PROFILE="${NOTARY_KEYCHAIN_PROFILE:-}"
-APPLE_API_KEY_PATH="${APPLE_API_KEY_PATH:-}"
-APPLE_API_KEY_ID="${APPLE_API_KEY_ID:-}"
-APPLE_API_ISSUER="${APPLE_API_ISSUER:-}"
-SKIP_APP_BUILD="${SKIP_APP_BUILD:-0}"
-PREBUILT_APP_PATH="${PREBUILT_APP_PATH:-}"
+DEVELOPER_ID_APPLICATION="${DEVELOPER_ID_APPLICATION:-}"; DEVELOPER_ID_INSTALLER="${DEVELOPER_ID_INSTALLER:-}"
+SIGNING_KEYCHAIN="${SIGNING_KEYCHAIN:-}"; NOTARY_KEYCHAIN_PROFILE="${NOTARY_KEYCHAIN_PROFILE:-}"
+APPLE_API_KEY_PATH="${APPLE_API_KEY_PATH:-}"; APPLE_API_KEY_ID="${APPLE_API_KEY_ID:-}"; APPLE_API_ISSUER="${APPLE_API_ISSUER:-}"
+SKIP_APP_BUILD="${SKIP_APP_BUILD:-0}"; PREBUILT_APP_PATH="${PREBUILT_APP_PATH:-}"
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 clean_dir() { python3 -c 'import pathlib,shutil,sys; p=pathlib.Path(sys.argv[1]); shutil.rmtree(p, ignore_errors=True)' "$1"; }
@@ -48,7 +38,7 @@ clean_dir() { python3 -c 'import pathlib,shutil,sys; p=pathlib.Path(sys.argv[1])
 if [ -n "$DEVELOPER_ID_INSTALLER" ] && [ -z "$DEVELOPER_ID_APPLICATION" ]; then
     fail "Refusing mixed signing: DEVELOPER_ID_INSTALLER is set without DEVELOPER_ID_APPLICATION."
 fi
-HAS_NOTARY_PROFILE=0; if [ -n "$NOTARY_KEYCHAIN_PROFILE" ]; then HAS_NOTARY_PROFILE=1; fi
+HAS_NOTARY_PROFILE=0; [ -n "$NOTARY_KEYCHAIN_PROFILE" ] && HAS_NOTARY_PROFILE=1
 HAS_NOTARY_API_KEY=0
 if [ -n "$APPLE_API_KEY_PATH" ] || [ -n "$APPLE_API_KEY_ID" ] || [ -n "$APPLE_API_ISSUER" ]; then
     [ -n "$APPLE_API_KEY_PATH" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER" ] || fail "Partial App Store Connect API credentials."
@@ -116,6 +106,72 @@ codesign_one() {
     if [ -n "$SIGNING_KEYCHAIN" ]; then args+=(--keychain "$SIGNING_KEYCHAIN"); fi
     codesign "${args[@]}" "$@" "$target" && codesign --verify --strict --verbose=2 "$target"
 }
+
+render_vars() {
+    python3 - "$VERSION" "$BUILD_NUMBER" "$RELEASE_TAG" "$CORRESPONDING_SOURCE_URL" \
+              "$(echo "$TARGET_ARCHS" | tr ' ' ',')" "$MIN_MACOS" "$@" <<'PY'
+import pathlib, re, sys
+ver, bld, tag, url, archs, mm, *files = sys.argv[1:]
+rep = {"{{VERSION}}": ver, "{{BUILD_NUMBER}}": bld, "{{RELEASE_TAG}}": tag,
+       "{{CORRESPONDING_SOURCE_URL}}": url, "{{HOST_ARCHS_CSV}}": archs, "{{MIN_MACOS}}": mm}
+for f in files:
+    p = pathlib.Path(f); t = p.read_text(encoding="utf-8")
+    for k, v in rep.items(): t = t.replace(k, v)
+    if re.search(r"\{\{[A-Z0-9_]+\}\}", t): raise SystemExit(f"ERROR: Unexpanded placeholder in {f}")
+    p.write_text(t, encoding="utf-8")
+PY
+}
+
+verify_pkg_signature() {
+    local out; out="$(pkgutil --check-signature "$1" 2>&1)" || return 1
+    grep -q "Status: signed by a developer certificate issued by Apple for distribution" <<<"$out" &&
+        grep -Eq "Developer ID Installer:.*\(${EXPECTED_TEAM_ID}\)" <<<"$out"
+}
+verify_embedded_uninstaller() {
+    local emb="$1/Contents/Resources/SkyMic-Uninstaller.pkg" standalone="$2" h_emb h_out
+    [ -f "$emb" ] && [ ! -L "$emb" ] && [ -s "$emb" ] || fail "Missing embedded uninstaller in staged app: $emb"
+    [ -f "$standalone" ] && [ -s "$standalone" ] || fail "Missing standalone uninstaller package: $standalone"
+    h_emb="$(shasum -a 256 "$emb" | awk '{print $1}')"
+    h_out="$(shasum -a 256 "$standalone" | awk '{print $1}')"
+    [[ "$h_emb" =~ ^[0-9a-f]{64}$ ]] && [ "$h_emb" = "$h_out" ] || fail "Embedded uninstaller SHA-256 ($h_emb) != standalone ($h_out)."
+    if [ "${RELEASE_MODE:-0}" = "1" ] || [ -n "${DEVELOPER_ID_INSTALLER:-}" ]; then
+        verify_pkg_signature "$emb" || fail "Embedded uninstaller signature check failed for team ${EXPECTED_TEAM_ID}."
+    fi
+}
+
+notarize_pkg() {
+    local pkg="$1" out="" rc=0
+    local args=(notarytool submit "$pkg" --wait)
+    if [ "$HAS_NOTARY_PROFILE" -eq 1 ]; then
+        args+=(--keychain-profile "$NOTARY_KEYCHAIN_PROFILE")
+        if [ -n "$SIGNING_KEYCHAIN" ]; then args+=(--keychain "$SIGNING_KEYCHAIN"); fi
+    else
+        args+=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
+    fi
+    out="$(xcrun "${args[@]}" 2>&1)" || rc=$?
+    printf '%s\n' "$out"
+    [ "$rc" -eq 0 ] || return "$rc"
+    grep -q "status: Accepted" <<<"$out" || return 1
+    xcrun stapler staple "$pkg" || return 1
+    xcrun stapler validate "$pkg" || return 1
+    spctl --assess --type install --verbose=4 "$pkg" || return 1
+}
+
+finalize_pkg() {
+    local tag="$1" dist="$2" out="$3"
+    run_logged "productbuild-$tag" productbuild ${PB_SIGN[@]+"${PB_SIGN[@]}"} \
+        --distribution "$dist" --resources "$RES" --package-path "$COMP" "$out"
+    [ -z "$DEVELOPER_ID_INSTALLER" ] || run_logged "verify-$tag-signature" verify_pkg_signature "$out"
+    if [ "$RELEASE_MODE" = "1" ] || { [ -n "$DEVELOPER_ID_INSTALLER" ] && [ $((HAS_NOTARY_PROFILE + HAS_NOTARY_API_KEY)) -gt 0 ]; }; then
+        run_logged "notarize-$tag" notarize_pkg "$out"
+    fi
+}
+
+PB_SIGN=()
+if [ -n "$DEVELOPER_ID_INSTALLER" ]; then
+    PB_SIGN=(--sign "$DEVELOPER_ID_INSTALLER" --timestamp)
+    [ -n "$SIGNING_KEYCHAIN" ] && PB_SIGN+=(--keychain "$SIGNING_KEYCHAIN")
+fi
 
 # 1. Build & sign privileged helper (packaged ONLY inside .pkg scripts)
 BUILT_HELPER="$STAGE_DIR/skymic-pkg-helper"
@@ -198,21 +254,7 @@ cp "$REPO_ROOT/Driver/BlackHole/LICENSE" "$APP_RES/LICENSE-BlackHole.txt"
 cp "$REPO_ROOT/Driver/NOTICE" "$APP_RES/DRIVER-NOTICE.txt"
 cp "$REPO_ROOT/Driver/installer/THIRD-PARTY-LICENSES.txt" "$APP_RES/THIRD-PARTY-LICENSES.txt"
 cp "$LIC_DIR"/LICENSE-*.txt "$APP_RES/"
-
-render_vars() {
-    python3 - "$VERSION" "$BUILD_NUMBER" "$RELEASE_TAG" "$CORRESPONDING_SOURCE_URL" \
-              "$(echo "$TARGET_ARCHS" | tr ' ' ',')" "$MIN_MACOS" "$@" <<'PY'
-import pathlib, re, sys
-ver, bld, tag, url, archs, mm, *files = sys.argv[1:]
-rep = {"{{VERSION}}": ver, "{{BUILD_NUMBER}}": bld, "{{RELEASE_TAG}}": tag,
-       "{{CORRESPONDING_SOURCE_URL}}": url, "{{HOST_ARCHS_CSV}}": archs, "{{MIN_MACOS}}": mm}
-for f in files:
-    p = pathlib.Path(f); t = p.read_text(encoding="utf-8")
-    for k, v in rep.items(): t = t.replace(k, v)
-    if re.search(r"\{\{[A-Z0-9_]+\}\}", t): raise SystemExit(f"ERROR: Unexpanded placeholder in {f}")
-    p.write_text(t, encoding="utf-8")
-PY
-}
+[ -s "$APP_RES/AppIcon.icns" ] || fail "SkyMic.app has no icon (AppIcon.icns)."
 render_vars "$APP_RES/DRIVER-NOTICE.txt" "$APP_RES/THIRD-PARTY-LICENSES.txt"
 
 for root in "$BUILT_DRIVER" "$STAGED_APP"; do
@@ -256,21 +298,53 @@ for m in machos:
     print(f"OK Mach-O: {m} archs={sorted(archs)}")
 PY
 
-# 5. Sign SkyMic.app inside-out & verify EXPECTED_TEAM_ID on every executable
+# 5. Build, sign, verify, and (in --release) notarize/staple SkyMic-Uninstaller first, then embed in SkyMic.app
+COMP="$STAGE_DIR/components"; RES="$STAGE_DIR/resources"; UN_SCRIPTS="$STAGE_DIR/un-scripts"
+mkdir -p "$COMP" "$RES" "$UN_SCRIPTS"
+cp "$BUILT_HELPER" "$UN_SCRIPTS/skymic-pkg-helper"; chmod 755 "$UN_SCRIPTS/skymic-pkg-helper"
+cat >"$UN_SCRIPTS/postinstall" <<'SCRIPT'
+#!/bin/sh
+set -eu
+H="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/skymic-pkg-helper"
+"$H" preflight-uninstall
+"$H" stop-app
+fail=0
+# If the driver is gone but its files could not be deleted fully, Core Audio must still restart below.
+"$H" remove-bundle driver || { [ ! -e /Library/Audio/Plug-Ins/HAL/SkyMic.driver ] || exit 1; fail=1; }
+"$H" remove-bundle app || fail=1
+for id in do.claude.skymic.mac.pkg do.claude.skymic.driver.pkg do.claude.skymic.uninstaller.pkg; do
+    if pkgutil --pkg-info "$id" >/dev/null 2>&1; then pkgutil --forget "$id" >/dev/null || fail=1; fi
+    if pkgutil --pkg-info "$id" >/dev/null 2>&1; then echo "ERROR: Receipt $id remained." >&2; fail=1; fi
+done
+rc=0
+"$H" restart-coreaudiod expect-absent 75 || rc=$?
+if [ "$rc" -eq 4 ]; then [ "$fail" -eq 0 ] && [ ! -e /Library/Audio/Plug-Ins/HAL/SkyMic.driver ] && [ ! -e /Applications/SkyMic.app ] && exit 0; exit 1; fi
+[ "$rc" -eq 0 ] && [ "$fail" -eq 0 ]
+SCRIPT
+chmod 755 "$UN_SCRIPTS/postinstall"
+run_logged pkgbuild-uninstaller pkgbuild --nopayload --scripts "$UN_SCRIPTS" \
+    --identifier do.claude.skymic.uninstaller.pkg --version "$VERSION" "$COMP/skymic-uninstaller-component.pkg"
+
+cp "$REPO_ROOT/Driver/installer/"*.html "$RES/"
+cp "$REPO_ROOT/Driver/installer/distribution.xml" "$REPO_ROOT/Driver/installer/uninstaller-distribution.xml" "$STAGE_DIR/"
+render_vars "$RES/readme.html" "$RES/uninstaller-welcome.html" "$STAGE_DIR/distribution.xml" "$STAGE_DIR/uninstaller-distribution.xml"
+UNINSTALLER_PKG="$OUT_DIR/SkyMic-Uninstaller-${VERSION}.pkg"
+finalize_pkg uninstaller "$STAGE_DIR/uninstaller-distribution.xml" "$UNINSTALLER_PKG"
+cp "$UNINSTALLER_PKG" "$APP_RES/SkyMic-Uninstaller.pkg"
+chmod 644 "$APP_RES/SkyMic-Uninstaller.pkg"
+run_logged verify-embedded-uninstaller verify_embedded_uninstaller "$STAGED_APP" "$UNINSTALLER_PKG"
+
+# 6. Sign SkyMic.app inside-out (sealing embedded uninstaller) & verify EXPECTED_TEAM_ID on every executable
 sign_app_bundle() {
     if [ -d "$STAGED_APP/Contents/Frameworks" ]; then
         while IFS= read -r item; do codesign_one "$item" || return 1; done \
             < <(find "$STAGED_APP/Contents/Frameworks" -maxdepth 3 \( -name '*.dylib' -o -name '*.framework' \) | awk '{print length($0), $0}' | sort -rn | cut -d' ' -f2-)
     fi
-    if [ -n "$DEVELOPER_ID_APPLICATION" ]; then
-        codesign_one "$STAGED_APP" --entitlements "$REPO_ROOT/Driver/installer/SkyMic.entitlements" || return 1
-    else
-        codesign_one "$STAGED_APP" || return 1
-    fi
+    if [ -n "$DEVELOPER_ID_APPLICATION" ]; then codesign_one "$STAGED_APP" --entitlements "$REPO_ROOT/Driver/installer/SkyMic.entitlements" || return 1
+    else codesign_one "$STAGED_APP" || return 1; fi
     codesign --verify --deep --strict --verbose=2 "$STAGED_APP" || return 1
 }
 run_logged sign-mac-app sign_app_bundle
-
 verify_all_codesigns() {
     local targets=("$BUILT_HELPER" "$BUILT_DRIVER" "$STAGED_APP")
     if [ -d "$STAGED_APP/Contents/Frameworks" ]; then
@@ -279,24 +353,20 @@ verify_all_codesigns() {
     fi
     for t in "${targets[@]}"; do
         local info; info="$(codesign -dvv "$t" 2>&1)" || return 1
-        grep -q "Authority=Developer ID Application:" <<<"$info" || return 1
-        grep -qx "TeamIdentifier=${EXPECTED_TEAM_ID}" <<<"$info" || return 1
-        grep -q "Timestamp=" <<<"$info" || return 1
-        grep -Eq "flags=.*runtime" <<<"$info" || return 1
+        grep -q "Authority=Developer ID Application:" <<<"$info" && grep -qx "TeamIdentifier=${EXPECTED_TEAM_ID}" <<<"$info" &&
+            grep -q "Timestamp=" <<<"$info" && grep -Eq "flags=.*runtime" <<<"$info" || return 1
         codesign --verify --deep --strict --verbose=2 "$t" || return 1
     done
 }
-if [ "$RELEASE_MODE" = "1" ] || [ -n "$DEVELOPER_ID_APPLICATION" ]; then
-    run_logged verify-codesign verify_all_codesigns
-fi
+if [ "$RELEASE_MODE" = "1" ] || [ -n "$DEVELOPER_ID_APPLICATION" ]; then run_logged verify-codesign verify_all_codesigns; fi
 
-# 6. Build component packages (always restart Core Audio once; verify installed versions & executable SHA-256)
+# 7. Build, sign, verify, and notarize main installer package (SkyMic-<version>.pkg)
 APP_EXEC_SHA256="$(shasum -a 256 "$STAGED_APP/Contents/MacOS/SkyMic" | awk '{print $1}')"
 DRV_EXEC_SHA256="$(shasum -a 256 "$BUILT_DRIVER/Contents/MacOS/SkyMic" | awk '{print $1}')"
 [[ "$APP_EXEC_SHA256" =~ ^[0-9a-f]{64}$ ]] && [[ "$DRV_EXEC_SHA256" =~ ^[0-9a-f]{64}$ ]] || fail "Failed to hash packaged executables."
-APP_SCRIPTS="$STAGE_DIR/app-scripts"; DRV_SCRIPTS="$STAGE_DIR/drv-scripts"; UN_SCRIPTS="$STAGE_DIR/un-scripts"
-mkdir -p "$APP_SCRIPTS" "$DRV_SCRIPTS" "$UN_SCRIPTS"
-for d in "$APP_SCRIPTS" "$DRV_SCRIPTS" "$UN_SCRIPTS"; do cp "$BUILT_HELPER" "$d/skymic-pkg-helper"; chmod 755 "$d/skymic-pkg-helper"; done
+APP_SCRIPTS="$STAGE_DIR/app-scripts"; DRV_SCRIPTS="$STAGE_DIR/drv-scripts"
+mkdir -p "$APP_SCRIPTS" "$DRV_SCRIPTS"
+for d in "$APP_SCRIPTS" "$DRV_SCRIPTS"; do cp "$BUILT_HELPER" "$d/skymic-pkg-helper"; chmod 755 "$d/skymic-pkg-helper"; done
 
 cat >"$APP_SCRIPTS/preinstall" <<SCRIPT
 #!/bin/sh
@@ -315,25 +385,7 @@ cat >"$DRV_SCRIPTS/postinstall" <<SCRIPT
 set -eu
 "\$(CDPATH='' cd -- "\$(dirname -- "\$0")" && pwd)/skymic-pkg-helper" postinstall "${VERSION}" "${BUILD_NUMBER}" "${APP_EXEC_SHA256}" "${DRV_EXEC_SHA256}" 75
 SCRIPT
-cat >"$UN_SCRIPTS/postinstall" <<'SCRIPT'
-#!/bin/sh
-set -eu
-H="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/skymic-pkg-helper"
-"$H" preflight-uninstall
-"$H" stop-app
-"$H" remove-bundle driver
-fail=0
-"$H" remove-bundle app || fail=1
-for id in do.claude.skymic.mac.pkg do.claude.skymic.driver.pkg do.claude.skymic.uninstaller.pkg; do
-    if pkgutil --pkg-info "$id" >/dev/null 2>&1; then pkgutil --forget "$id" >/dev/null || fail=1; fi
-    if pkgutil --pkg-info "$id" >/dev/null 2>&1; then echo "ERROR: Receipt $id remained." >&2; fail=1; fi
-done
-rc=0
-"$H" restart-coreaudiod expect-absent 75 || rc=$?
-if [ "$rc" -eq 4 ]; then [ "$fail" -eq 0 ] && [ ! -e /Library/Audio/Plug-Ins/HAL/SkyMic.driver ] && [ ! -e /Applications/SkyMic.app ] && exit 0; exit 1; fi
-[ "$rc" -eq 0 ] && [ "$fail" -eq 0 ]
-SCRIPT
-chmod 755 "$APP_SCRIPTS/preinstall" "$DRV_SCRIPTS/preinstall" "$DRV_SCRIPTS/postinstall" "$UN_SCRIPTS/postinstall"
+chmod 755 "$APP_SCRIPTS/preinstall" "$DRV_SCRIPTS/preinstall" "$DRV_SCRIPTS/postinstall"
 
 pkgbuild --analyze --root "$APP_STAGE_ROOT" "$STAGE_DIR/app-c.plist" >/dev/null
 pkgbuild --analyze --root "$DRIVER_STAGE_ROOT" "$STAGE_DIR/drv-c.plist" >/dev/null
@@ -346,23 +398,12 @@ for p in sys.argv[1:]:
     with open(p, "wb") as f: plistlib.dump(items, f)
 PY
 
-COMP="$STAGE_DIR/components"; mkdir -p "$COMP"
 run_logged pkgbuild-app pkgbuild --root "$APP_STAGE_ROOT" --component-plist "$STAGE_DIR/app-c.plist" \
     --scripts "$APP_SCRIPTS" --ownership recommended --identifier do.claude.skymic.mac.pkg \
     --version "$VERSION" --install-location /Applications "$COMP/skymic-app.pkg"
 run_logged pkgbuild-driver pkgbuild --root "$DRIVER_STAGE_ROOT" --component-plist "$STAGE_DIR/drv-c.plist" \
     --scripts "$DRV_SCRIPTS" --ownership recommended --identifier do.claude.skymic.driver.pkg \
     --version "$VERSION" --install-location /Library/Audio/Plug-Ins/HAL "$COMP/skymic-driver.pkg"
-run_logged pkgbuild-uninstaller pkgbuild --nopayload --scripts "$UN_SCRIPTS" \
-    --identifier do.claude.skymic.uninstaller.pkg --version "$VERSION" "$COMP/skymic-uninstaller-component.pkg"
-
-# 7. Assemble, sign, verify EXPECTED_TEAM_ID, and notarize both product packages
-RES="$STAGE_DIR/resources"; mkdir -p "$RES"
-cp "$REPO_ROOT/Driver/installer/"*.html "$RES/"
-cp "$REPO_ROOT/Driver/installer/distribution.xml" "$STAGE_DIR/distribution.xml"
-cp "$REPO_ROOT/Driver/installer/uninstaller-distribution.xml" "$STAGE_DIR/uninstaller-distribution.xml"
-render_vars "$RES/readme.html" "$RES/uninstaller-welcome.html" \
-            "$STAGE_DIR/distribution.xml" "$STAGE_DIR/uninstaller-distribution.xml"
 
 {
     printf 'SkyMic %s (%s)\nSource: %s\n\n' "$VERSION" "$RELEASE_TAG" "$CORRESPONDING_SOURCE_URL"
@@ -376,47 +417,5 @@ render_vars "$RES/readme.html" "$RES/uninstaller-welcome.html" \
 } >"$RES/LICENSE.txt"
 
 INSTALLER_PKG="$OUT_DIR/SkyMic-${VERSION}.pkg"
-UNINSTALLER_PKG="$OUT_DIR/SkyMic-Uninstaller-${VERSION}.pkg"
-PB_SIGN=()
-if [ -n "$DEVELOPER_ID_INSTALLER" ]; then
-    PB_SIGN=(--sign "$DEVELOPER_ID_INSTALLER" --timestamp)
-    if [ -n "$SIGNING_KEYCHAIN" ]; then PB_SIGN+=(--keychain "$SIGNING_KEYCHAIN"); fi
-fi
-run_logged productbuild-installer productbuild ${PB_SIGN[@]+"${PB_SIGN[@]}"} \
-    --distribution "$STAGE_DIR/distribution.xml" --resources "$RES" --package-path "$COMP" "$INSTALLER_PKG"
-run_logged productbuild-uninstaller productbuild ${PB_SIGN[@]+"${PB_SIGN[@]}"} \
-    --distribution "$STAGE_DIR/uninstaller-distribution.xml" --resources "$RES" --package-path "$COMP" "$UNINSTALLER_PKG"
-
-if [ -n "$DEVELOPER_ID_INSTALLER" ]; then
-    run_logged verify-pkg-signatures bash -c '
-        set -euo pipefail
-        for pkg in "$@"; do
-            out="$(pkgutil --check-signature "$pkg" 2>&1)"
-            grep -q "Status: signed by a developer certificate issued by Apple for distribution" <<<"$out"
-            grep -Eq "Developer ID Installer:.*\('"${EXPECTED_TEAM_ID}"'\)" <<<"$out"
-        done
-    ' _ "$INSTALLER_PKG" "$UNINSTALLER_PKG"
-fi
-
-notarize_pkg() {
-    local pkg="$1" out="" rc=0
-    local args=(notarytool submit "$pkg" --wait)
-    if [ "$HAS_NOTARY_PROFILE" -eq 1 ]; then
-        args+=(--keychain-profile "$NOTARY_KEYCHAIN_PROFILE")
-        if [ -n "$SIGNING_KEYCHAIN" ]; then args+=(--keychain "$SIGNING_KEYCHAIN"); fi
-    else
-        args+=(--key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER")
-    fi
-    out="$(xcrun "${args[@]}" 2>&1)" || rc=$?
-    printf '%s\n' "$out"
-    [ "$rc" -eq 0 ] || return "$rc"
-    grep -q "status: Accepted" <<<"$out" || return 1
-    xcrun stapler staple "$pkg" || return 1
-    xcrun stapler validate "$pkg" || return 1
-    spctl --assess --type install --verbose=4 "$pkg" || return 1
-}
-if [ "$RELEASE_MODE" = "1" ] || { [ -n "$DEVELOPER_ID_INSTALLER" ] && [ $((HAS_NOTARY_PROFILE + HAS_NOTARY_API_KEY)) -gt 0 ]; }; then
-    run_logged notarize-installer notarize_pkg "$INSTALLER_PKG"
-    run_logged notarize-uninstaller notarize_pkg "$UNINSTALLER_PKG"
-fi
+finalize_pkg installer "$STAGE_DIR/distribution.xml" "$INSTALLER_PKG"
 echo "[installer] Built: $INSTALLER_PKG, $UNINSTALLER_PKG (source: $CORRESPONDING_SOURCE_URL)"

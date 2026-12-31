@@ -11,7 +11,7 @@ settings:
     # Change this prefix to your own reverse-DNS domain before signing for a device.
     BUNDLE_ID_PREFIX: do.claude
     CODE_SIGN_STYLE: Manual
-    MARKETING_VERSION: "0.4.0"
+    MARKETING_VERSION: "0.4.1"
     CURRENT_PROJECT_VERSION: "1"
 packages:
   MicLinkCore:
@@ -73,7 +73,7 @@ targets:
       properties:
         CFBundleDisplayName: SkyMic
         CFBundleName: SkyMic
-        CFBundleShortVersionString: "0.4.0"
+        CFBundleShortVersionString: "0.4.1"
         CFBundleVersion: "1"
         NSSupportsLiveActivities: true
         NSCameraUsageDescription: "SkyMic does not use the camera. A sound library inside the app also contains camera code, so Apple requires this text."

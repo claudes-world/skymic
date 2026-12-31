@@ -26,9 +26,65 @@ public struct MenuBarPopoverView: View {
     public let model: MacReceiverModel
     public let actions: MacReceiverActions
 
+    public struct FooterMenuItem: Sendable {
+        public let title: String
+        public let trailingSymbol: String?
+        public let shortcutText: String?
+        public let accessibilityIdentifier: String?
+        public let isQuit: Bool
+        public let action: @MainActor () -> Void
+    }
+
     public init(model: MacReceiverModel, actions: MacReceiverActions = .noop) {
         self.model = model
         self.actions = actions
+    }
+
+    public var showsUninstallMenuItem: Bool {
+        actions.onUninstall != nil
+    }
+
+    public var footerMenuItems: [FooterMenuItem] {
+        var items: [FooterMenuItem] = []
+        if let onOpenDiagnostics = actions.onOpenDiagnostics {
+            items.append(FooterMenuItem(
+                title: "Diagnostics…",
+                trailingSymbol: "waveform.path.ecg",
+                shortcutText: nil,
+                accessibilityIdentifier: nil,
+                isQuit: false,
+                action: onOpenDiagnostics
+            ))
+        }
+        if let onOpenAbout = actions.onOpenAbout {
+            items.append(FooterMenuItem(
+                title: "About SkyMic…",
+                trailingSymbol: "info.circle",
+                shortcutText: nil,
+                accessibilityIdentifier: nil,
+                isQuit: false,
+                action: onOpenAbout
+            ))
+        }
+        if let onUninstall = actions.onUninstall {
+            items.append(FooterMenuItem(
+                title: MacUninstallerCopy.menuItemTitle,
+                trailingSymbol: "trash",
+                shortcutText: nil,
+                accessibilityIdentifier: "skymic-uninstall-menu-item",
+                isQuit: false,
+                action: onUninstall
+            ))
+        }
+        items.append(FooterMenuItem(
+            title: "Quit SkyMic",
+            trailingSymbol: nil,
+            shortcutText: "⌘Q",
+            accessibilityIdentifier: nil,
+            isQuit: true,
+            action: actions.onQuit
+        ))
+        return items
     }
 
     public var body: some View {
@@ -587,61 +643,42 @@ public struct MenuBarPopoverView: View {
                 launchAtLoginToggle
             }
 
-            if let onOpenDiagnostics = actions.onOpenDiagnostics {
+            ForEach(Array(footerMenuItems.enumerated()), id: \.offset) { _, item in
                 Divider()
-
-                Button {
-                    onOpenDiagnostics()
-                } label: {
-                    HStack {
-                        Text("Diagnostics…")
-                            .font(.system(size: 12.5))
-                        Spacer()
-                        Image(systemName: "waveform.path.ecg")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                footerButton(for: item)
             }
+        }
+    }
 
-            if let onOpenAbout = actions.onOpenAbout {
-                Divider()
-
-                Button {
-                    onOpenAbout()
-                } label: {
-                    HStack {
-                        Text("About SkyMic…")
-                            .font(.system(size: 12.5))
-                        Spacer()
-                        Image(systemName: "info.circle")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            Divider()
-
-            Button {
-                actions.onQuit()
-            } label: {
-                HStack {
-                    Text("Quit SkyMic")
-                        .font(.system(size: 12.5))
-                    Spacer()
-                    Text("⌘Q")
+    @ViewBuilder
+    private func footerButton(for item: FooterMenuItem) -> some View {
+        let baseButton = Button {
+            item.action()
+        } label: {
+            HStack {
+                Text(item.title)
+                    .font(.system(size: 12.5))
+                Spacer()
+                if let symbol = item.trailingSymbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                } else if let shortcut = item.shortcutText {
+                    Text(shortcut)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut("q", modifiers: .command)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        if item.isQuit {
+            baseButton.keyboardShortcut("q", modifiers: .command)
+        } else if let identifier = item.accessibilityIdentifier {
+            baseButton.accessibilityIdentifier(identifier)
+        } else {
+            baseButton
         }
     }
 

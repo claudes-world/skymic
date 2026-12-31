@@ -1,6 +1,6 @@
 # SkyMic Wire Protocol (v2)
 
-This document specifies the pairing, session signalling, SDP boundary, control channel, remote mute, and liveness rules in SkyMic 0.4.0 (`Packages/MicLinkCore` and `Packages/MicLinkRTC`).
+This document specifies the pairing, session signalling, SDP boundary, control channel, remote mute, and liveness rules in SkyMic 0.4.0 and 0.4.1 (`Packages/MicLinkCore` and `Packages/MicLinkRTC`).
 
 Notation:
 
@@ -87,7 +87,7 @@ tagKI = M(K, "key I" | TH)
 
 ## 4. Session exchange (`0x10`–`0x14`, `0x1F`)
 
-Session `Hello` carries protocol version **`0x02`** in SkyMic 0.4.0.
+Session `Hello` carries protocol version **`0x02`** in SkyMic 0.4.0 and 0.4.1.
 
 ```text
 10 (0x10)  I -> R  Hello        0x02 | idI | C
