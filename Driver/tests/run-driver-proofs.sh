@@ -206,19 +206,24 @@ cleanup_sim() {
 trap cleanup_sim EXIT
 
 xcrun simctl boot "$SIM_UDID"
-# Wait until launchd_sim accepts simctl spawn (no need for full LaunchServices Data Migration).
+# Wait until launchd_sim runs a program of ours (no need for full LaunchServices Data Migration).
 # A first boot takes a few seconds on a developer Mac and up to several minutes on a hosted CI machine.
+# The probe is built here because a simulator runtime does not have to contain /usr/bin/true.
+printf 'int main(void) { return 0; }\n' > "$WORK_DIR/sim_probe.c"
+xcrun clang -isysroot "$SIM_SDK" -target arm64-apple-ios17.0-simulator "$WORK_DIR/sim_probe.c" -o "$WORK_DIR/sim_probe"
 SIM_READY=0
 SIM_DEADLINE=$((SECONDS + 420))
 while [ "$SECONDS" -lt "$SIM_DEADLINE" ]; do
-    if perl -e 'alarm 45; exec @ARGV' xcrun simctl spawn "$SIM_UDID" /usr/bin/true >/dev/null 2>&1; then
+    if perl -e 'alarm 45; exec @ARGV' xcrun simctl spawn "$SIM_UDID" "$WORK_DIR/sim_probe" >"$WORK_DIR/sim_probe.log" 2>&1; then
         SIM_READY=1
         break
     fi
     sleep 2
 done
 if [ "$SIM_READY" -ne 1 ]; then
-    echo "ERROR: Ephemeral iOS Simulator did not become ready for simctl spawn" >&2
+    echo "ERROR: Ephemeral iOS Simulator did not become ready for simctl spawn. Last output:" >&2
+    cat "$WORK_DIR/sim_probe.log" >&2
+    xcrun simctl list devices | grep "$SIM_UDID" >&2 || true
     exit 1
 fi
 
