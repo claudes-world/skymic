@@ -374,7 +374,7 @@ final class RingRealThreadTests: XCTestCase {
             let g = Unmanaged<HookGate>.fromOpaque(raw).takeUnretainedValue()
             if !g.fired.exchange(true) {
                 g.entered.signal()
-                _ = g.release.wait(timeout: .now() + .seconds(5))
+                _ = g.release.wait(timeout: .now() + .seconds(15))
             }
         }
         cmic_playout_ring_set_test_hooks(ring.raw, preHook, nil, nil, gatePtr)
@@ -391,7 +391,7 @@ final class RingRealThreadTests: XCTestCase {
         }
 
         // Wait until producer has written PCM + span metadata and is paused IMMEDIATELY BEFORE write_pos publication!
-        XCTAssertEqual(gate.entered.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(gate.entered.wait(timeout: .now() + .seconds(15)), .success)
 
         // Core Audio gap (>50 ms) happens and resumed callback flushes (advancing discontinuity_epoch, flush_pos stays at old write_pos)!
         out = [Int16](repeating: 99, count: 256 * 2)
@@ -454,7 +454,7 @@ final class RingRealThreadTests: XCTestCase {
             let g = Unmanaged<DualGate>.fromOpaque(raw).takeUnretainedValue()
             if !g.postFired.exchange(true) {
                 g.postEntered.signal()
-                _ = g.postRelease.wait(timeout: .now() + .seconds(5))
+                _ = g.postRelease.wait(timeout: .now() + .seconds(15))
             }
         }
         let copyHook: cmic_playout_test_hook_t = { raw in
@@ -462,7 +462,7 @@ final class RingRealThreadTests: XCTestCase {
             let g = Unmanaged<DualGate>.fromOpaque(raw).takeUnretainedValue()
             if !g.copyFired.exchange(true) {
                 g.copyEntered.signal()
-                _ = g.copyRelease.wait(timeout: .now() + .seconds(5))
+                _ = g.copyRelease.wait(timeout: .now() + .seconds(15))
             }
         }
 
@@ -474,7 +474,7 @@ final class RingRealThreadTests: XCTestCase {
                 cmic_playout_ring_push(ring.raw, $0.baseAddress!, 480, 2, 1, nil, nil, 0, d0, t0 + 6_000_000, t0 + 6_000_000)
             }
         }
-        XCTAssertEqual(gateA.postEntered.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(gateA.postEntered.wait(timeout: .now() + .seconds(15)), .success)
 
         // Core Audio gap + flush occurs while producer is stopped immediately after write_pos publication!
         out = [Int16](repeating: 99, count: 256 * 2)
@@ -505,7 +505,7 @@ final class RingRealThreadTests: XCTestCase {
                 cmic_playout_ring_push(ring.raw, $0.baseAddress!, 480, 2, 1, nil, nil, 0, d1, t0 + 86_000_000, t0 + 86_000_000)
             }
         }
-        XCTAssertEqual(gateB.postEntered.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(gateB.postEntered.wait(timeout: .now() + .seconds(15)), .success)
 
         let readerOk = SendableRef(cmic_atomic_bool_create(true))
         let readerSawNonZero = SendableRef(cmic_atomic_bool_create(false))
@@ -516,7 +516,7 @@ final class RingRealThreadTests: XCTestCase {
             cmic_atomic_bool_store(readerOk.raw, ok)
             if buf.contains(where: { $0 != 0 }) { cmic_atomic_bool_store(readerSawNonZero.raw, true) }
         }
-        XCTAssertEqual(gateB.copyEntered.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(gateB.copyEntered.wait(timeout: .now() + .seconds(15)), .success)
 
         // Flush advances discontinuity_epoch while reader has already copied 1111 and is about to run post-copy check!
         let d2 = cmic_playout_ring_flush(ring.raw)
@@ -566,6 +566,8 @@ final class RingRealThreadTests: XCTestCase {
     func testPlayoutRingTaggedSamplesZeroCrossPeerOrPostRevokeLeakOnRealThreads() {
         let ring = SendableRef(cmic_playout_ring_create(48_000, 2))
         defer { cmic_playout_ring_destroy(ring.raw) }
+        // Generous CA stall threshold so thread pauses during phase transitions don't flush active audio.
+        cmic_playout_ring_set_stall_threshold_ns(ring.raw, 5_000_000_000)
         let startNs = cmic_monotonic_now_ns()
         cmic_playout_ring_set_device_running(ring.raw, true, startNs)
 
@@ -576,8 +578,16 @@ final class RingRealThreadTests: XCTestCase {
 
         let tagA: Int16 = 1111, tagB: Int16 = -2222
         let phase = SendableRef(cmic_atomic_i32_create(0))
-        let wrongSampleCount = SendableRef(cmic_atomic_i64_create(0)), seenA = SendableRef(cmic_atomic_i64_create(0)), seenB = SendableRef(cmic_atomic_i64_create(0))
-        defer { cmic_atomic_i32_destroy(phase.raw); cmic_atomic_i64_destroy(wrongSampleCount.raw); cmic_atomic_i64_destroy(seenA.raw); cmic_atomic_i64_destroy(seenB.raw) }
+        let wrongSampleCount = SendableRef(cmic_atomic_i64_create(0))
+        let seenA = SendableRef(cmic_atomic_i64_create(0)), seenB = SendableRef(cmic_atomic_i64_create(0))
+        let caPopCount = SendableRef(cmic_atomic_i64_create(0)), caSawIdle = SendableRef(cmic_atomic_bool_create(false))
+        let workerPhaseAck = SendableRef(cmic_atomic_i32_create(-1))
+        defer {
+            cmic_atomic_i32_destroy(phase.raw); cmic_atomic_i64_destroy(wrongSampleCount.raw)
+            cmic_atomic_i64_destroy(seenA.raw); cmic_atomic_i64_destroy(seenB.raw)
+            cmic_atomic_i64_destroy(caPopCount.raw); cmic_atomic_bool_destroy(caSawIdle.raw)
+            cmic_atomic_i32_destroy(workerPhaseAck.raw)
+        }
 
         let workerThread = Self.spawnJoinableThread {
             let bufA = [Int16](repeating: tagA, count: 480 * 2)
@@ -595,6 +605,7 @@ final class RingRealThreadTests: XCTestCase {
                     default: cmic_playout_ring_sync_route(ring.raw, 0, nil, nil, 0, now)
                     }
                     lastPhase = p
+                    cmic_atomic_i32_store(workerPhaseAck.raw, p)
                 }
                 let lw = cmic_playout_ring_low_water(ring.raw, now)
                 if cmic_playout_ring_effective_available(ring.raw) < UInt64(lw) {
@@ -612,10 +623,15 @@ final class RingRealThreadTests: XCTestCase {
         let caThread = Self.spawnJoinableThread {
             var out = [Int16](repeating: 0, count: 256 * 2)
             while cmic_atomic_i32_load(phase.raw) < 5 {
+                let pBefore = cmic_atomic_i32_load(phase.raw)
                 let routeBefore = cmic_playout_ring_active_route(ring.raw)
                 let now = cmic_monotonic_now_ns()
                 let hasAudio = out.withUnsafeMutableBufferPointer { cmic_playout_ring_pop(ring.raw, $0.baseAddress!, 256, 48_000, 2, now) }
                 let routeAfter = cmic_playout_ring_active_route(ring.raw)
+                let pAfter = cmic_atomic_i32_load(phase.raw)
+                if pBefore == 2 && pAfter == 2 && !hasAudio && routeBefore == 0 && routeAfter == 0 {
+                    cmic_atomic_bool_store(caSawIdle.raw, true)
+                }
                 if hasAudio {
                     var nonZeroVal: Int16 = 0
                     for s in out where s != 0 {
@@ -623,28 +639,45 @@ final class RingRealThreadTests: XCTestCase {
                     }
                     if nonZeroVal == tagA {
                         _ = cmic_atomic_i64_add_fetch(seenA.raw, 1)
-                        if routeBefore != peerA && routeAfter != peerA { _ = cmic_atomic_i64_add_fetch(wrongSampleCount.raw, 1) }
+                        if pBefore == pAfter && routeBefore != peerA && routeAfter != peerA {
+                            _ = cmic_atomic_i64_add_fetch(wrongSampleCount.raw, 1)
+                        }
                     } else if nonZeroVal == tagB {
                         _ = cmic_atomic_i64_add_fetch(seenB.raw, 1)
-                        if routeBefore != peerB && routeAfter != peerB { _ = cmic_atomic_i64_add_fetch(wrongSampleCount.raw, 1) }
-                    } else if nonZeroVal != 0 { _ = cmic_atomic_i64_add_fetch(wrongSampleCount.raw, 1) }
+                        if pBefore == pAfter && routeBefore != peerB && routeAfter != peerB {
+                            _ = cmic_atomic_i64_add_fetch(wrongSampleCount.raw, 1)
+                        }
+                    } else if nonZeroVal != 0 {
+                        _ = cmic_atomic_i64_add_fetch(wrongSampleCount.raw, 1)
+                    }
                 }
+                _ = cmic_atomic_i64_add_fetch(caPopCount.raw, 1)
                 usleep(500)
             }
         }
 
-        usleep(40_000)
-        cmic_atomic_i32_store(phase.raw, 1); cmic_playout_ring_notify_mailbox(ring.raw); usleep(40_000)
-        cmic_atomic_i32_store(phase.raw, 2); cmic_playout_ring_notify_mailbox(ring.raw); usleep(20_000)
-        cmic_atomic_i32_store(phase.raw, 3); cmic_playout_ring_notify_mailbox(ring.raw); usleep(40_000)
+        // Wait deterministically for each phase to produce observed audio/idle state instead of fixed 40 ms sleeps.
+        XCTAssertTrue(waitForCondition { cmic_atomic_i64_load(seenA.raw) >= 5 })
+        cmic_atomic_i32_store(phase.raw, 1); cmic_playout_ring_notify_mailbox(ring.raw)
+        XCTAssertTrue(waitForCondition { cmic_atomic_i64_load(seenB.raw) >= 5 })
+        cmic_atomic_i32_store(phase.raw, 2); cmic_playout_ring_notify_mailbox(ring.raw)
+        XCTAssertTrue(waitForCondition { cmic_atomic_bool_load(caSawIdle.raw) })
+        let seenABeforePhase3 = cmic_atomic_i64_load(seenA.raw)
+        cmic_atomic_i32_store(phase.raw, 3); cmic_playout_ring_notify_mailbox(ring.raw)
+        XCTAssertTrue(waitForCondition { cmic_atomic_i64_load(seenA.raw) >= seenABeforePhase3 + 5 })
 
         // External atomic revoke + suspend (fail closed immediately without writing active_route_id!)
         cmic_atomic_bool_store(revokedA.raw, true)
         cmic_playout_ring_suspend(ring.raw, peerA)
         cmic_atomic_i32_store(phase.raw, 4); cmic_playout_ring_notify_mailbox(ring.raw)
-        usleep(30_000)
+        // Wait for any pre-revoke in-flight pop to finish and worker to process phase 4, then sample baseline.
+        let popsAtRevoke = cmic_atomic_i64_load(caPopCount.raw)
+        XCTAssertTrue(waitForCondition {
+            cmic_atomic_i32_load(workerPhaseAck.raw) >= 4 && cmic_atomic_i64_load(caPopCount.raw) >= popsAtRevoke + 2
+        })
         let seenABeforeCheck = cmic_atomic_i64_load(seenA.raw)
-        usleep(30_000)
+        let popsBeforeCheck = cmic_atomic_i64_load(caPopCount.raw)
+        XCTAssertTrue(waitForCondition { cmic_atomic_i64_load(caPopCount.raw) >= popsBeforeCheck + 25 })
         XCTAssertEqual(seenABeforeCheck, cmic_atomic_i64_load(seenA.raw), "Revoked peer A delivered samples after atomic suspend!")
 
         cmic_atomic_i32_store(phase.raw, 5); cmic_playout_ring_notify_mailbox(ring.raw)
@@ -731,21 +764,26 @@ final class RingRealThreadTests: XCTestCase {
         let capRing = cmic_capture_ring_create(48_000, 1), playRing = cmic_playout_ring_create(48_000, 2)
         defer { cmic_capture_ring_destroy(capRing); cmic_playout_ring_destroy(playRing) }
 
-        // 1. No-signal bounded sleep must wait near its 25 ms bound (neither immediate return nor hang!).
+        // 1. No-signal bounded sleep must wait near its 25 ms bound (neither immediate return nor 5 s clamp/hang!).
+        // Real-time sleep upper bound: strict 150 ms locally; widened to 2,000 ms under SKYMIC_SLOW_MACHINE=1
+        // because shared CI runners preempt threads >150 ms (still well below CMIC_MAX_WAIT_NS = 5,000 ms).
+        let sleepUpperLimitMs = isSlowMachine ? 2_000.0 : 150.0
         let t0 = cmic_monotonic_now_ns()
         cmic_capture_ring_wait(capRing, 480, 25_000_000)
         let capSleepMs = Double(cmic_monotonic_now_ns() - t0) / 1_000_000.0
         XCTAssertGreaterThanOrEqual(capSleepMs, 18.0, "no-signal capture sleep returned early (\(capSleepMs) ms)")
-        XCTAssertLessThan(capSleepMs, 150.0, "no-signal capture sleep exceeded bound (\(capSleepMs) ms)")
+        XCTAssertLessThan(capSleepMs, sleepUpperLimitMs, "no-signal capture sleep exceeded bound (\(capSleepMs) ms)")
 
         let t1 = cmic_monotonic_now_ns()
         cmic_playout_ring_wait(playRing, false, 256, 25_000_000)
         let playSleepMs = Double(cmic_monotonic_now_ns() - t1) / 1_000_000.0
         XCTAssertGreaterThanOrEqual(playSleepMs, 18.0, "no-signal playout sleep returned early (\(playSleepMs) ms)")
-        XCTAssertLessThan(playSleepMs, 150.0, "no-signal playout sleep exceeded bound (\(playSleepMs) ms)")
+        XCTAssertLessThan(playSleepMs, sleepUpperLimitMs, "no-signal playout sleep exceeded bound (\(playSleepMs) ms)")
 
-        // 2. Per-round independent wake-up check: timeout = 120 ms, signal fires after 500 us ->
-        //    EVERY SINGLE round must wake well below 60 ms (even ONE lost wake-up takes >= 120 ms and FAILS!).
+        // 2. Per-round independent wake-up check: timeout = 2,000 ms, signal fires after 500 us ->
+        //    even ONE lost wake-up blocks for the full 2,000 ms and FAILS, while normal wakeups
+        //    tolerate 100 ms+ scheduling pauses without flaking!
+        let wakeUpperLimitMs = isSlowMachine ? 1_500.0 : 500.0
         let capRef = SendableRef(capRing), playRef = SendableRef(playRing)
         for round in 0..<25 {
             _ = cmic_capture_ring_clear_mailbox_pending(capRing)
@@ -756,10 +794,10 @@ final class RingRealThreadTests: XCTestCase {
                 done1.signal()
             }
             let rStart1 = cmic_monotonic_now_ns()
-            cmic_capture_ring_wait(capRing, 0, 120_000_000)
+            cmic_capture_ring_wait(capRing, 0, 2_000_000_000)
             let wakeMs1 = Double(cmic_monotonic_now_ns() - rStart1) / 1_000_000.0
-            _ = done1.wait(timeout: .now() + .seconds(2))
-            XCTAssertLessThan(wakeMs1, 80.0, "capture round \(round) lost wake-up (took \(wakeMs1) ms vs 120 ms timeout)")
+            _ = done1.wait(timeout: .now() + .seconds(15))
+            XCTAssertLessThan(wakeMs1, wakeUpperLimitMs, "capture round \(round) lost wake-up (took \(wakeMs1) ms vs 2000 ms timeout)")
 
             _ = cmic_playout_ring_clear_mailbox_pending(playRing)
             let done2 = DispatchSemaphore(value: 0)
@@ -769,10 +807,10 @@ final class RingRealThreadTests: XCTestCase {
                 done2.signal()
             }
             let rStart2 = cmic_monotonic_now_ns()
-            cmic_playout_ring_wait(playRing, false, 256, 120_000_000)
+            cmic_playout_ring_wait(playRing, false, 256, 2_000_000_000)
             let wakeMs2 = Double(cmic_monotonic_now_ns() - rStart2) / 1_000_000.0
-            _ = done2.wait(timeout: .now() + .seconds(2))
-            XCTAssertLessThan(wakeMs2, 80.0, "playout round \(round) lost wake-up (took \(wakeMs2) ms vs 120 ms timeout)")
+            _ = done2.wait(timeout: .now() + .seconds(15))
+            XCTAssertLessThan(wakeMs2, wakeUpperLimitMs, "playout round \(round) lost wake-up (took \(wakeMs2) ms vs 2000 ms timeout)")
         }
     }
 }

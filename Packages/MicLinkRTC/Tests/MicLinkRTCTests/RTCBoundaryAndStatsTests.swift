@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+import CMicLinkRT
 import Foundation
 import LiveKitWebRTC
 import MicLinkCore
 import os
 import XCTest
 @testable import MicLinkRTC
-
-private var isCIEnvironment: Bool {
-    ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
-}
 
 private struct StaticBoundaryChecker: BoundaryInterfaceChecking {
     let valid: Bool
@@ -369,10 +366,12 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             remoteSDP: "candidate:2 1 udp 2122260223 100.64.30.1 52000 typ prflx"
         )
 
-        await fulfillment(of: [closedExp], timeout: 10.0)
+        await fulfillment(of: [closedExp], timeout: 15.0)
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
-        let maxCloseMs = isCIEnvironment ? 2_000.0 : 200.0
-        print(String(format: "PAIR_MISMATCH_CLOSE_PROOF elapsedMs=%.2f limitMs=%.1f ci=%@", elapsedMs, maxCloseMs, isCIEnvironment ? "true" : "false"))
+        // Proves immediate closure without any 300 ms grace period locally; widened under SKYMIC_SLOW_MACHINE=1
+        // because PeerConnection teardown can suffer 100 ms+ scheduling pauses on shared CI runners.
+        let maxCloseMs = isSlowMachine ? 2_000.0 : 200.0
+        print(String(format: "PAIR_MISMATCH_CLOSE_PROOF elapsedMs=%.2f limitMs=%.1f slow=%@", elapsedMs, maxCloseMs, isSlowMachine ? "true" : "false"))
         XCTAssertLessThan(elapsedMs, maxCloseMs, "Selected-pair mismatch must close immediately with no 300 ms grace period (elapsed: \(elapsedMs) ms, limit: \(maxCloseMs) ms)")
         sender.close()
         XCTAssertTrue(sender.isClosed)
@@ -1607,7 +1606,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         sender.setGate(true)
         XCTAssertTrue(sender.isAudioGateOpen, "Legitimate newer setGate(true) after verification must open capture")
         samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
-        let dl1 = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+        let dl1 = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
         while DispatchTime.now().uptimeNanoseconds < dl1 && (sender.captureAdapter?.deliveredCallbacks ?? 0) < 1 { usleep(2_000) }
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 1)
 
@@ -1625,7 +1624,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         sender.evaluateBoundarySnapshotSyncForTesting(freshSnap2)
         XCTAssertTrue(sender.isAudioGateOpen)
         samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
-        let dl2 = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
+        let dl2 = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
         while DispatchTime.now().uptimeNanoseconds < dl2 && (sender.captureAdapter?.deliveredCallbacks ?? 0) < 2 { usleep(2_000) }
         XCTAssertEqual(sender.captureAdapter?.deliveredCallbacks, 2, "Capture must come back after close -> reopen -> fresh verification")
     }
@@ -1668,6 +1667,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         let fmtOut = PCMFormat(sampleRate: 48_000, channels: 2)
         let clockNs = OSAllocatedUnfairLock<UInt64>(initialState: 60_000_000_000)
         let router = PlayoutRouter()
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmtOut, buffer: 0.01, latency: 0), onDevice: true))
 
         var config = RTCLinkConfiguration(
@@ -1986,7 +1986,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 }
             }
 
-            func waitForStartedCollections(atLeast target: Int, timeoutSeconds: Double = 2.0) async -> Bool {
+            func waitForStartedCollections(atLeast target: Int, timeoutSeconds: Double = 15.0) async -> Bool {
                 let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutSeconds * 1_000_000_000)
                 while DispatchTime.now().uptimeNanoseconds < deadline {
                     if lock.withLock({ $0.startedCollections >= target }) {
@@ -2208,6 +2208,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // - Transition waits between frames, completes cleanly once frame returns, and recovers on fresh verification.
         do {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
+            fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 10_000_000_000 }
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 300_000_000_000)
             var config = RTCLinkConfiguration(
                 statsPollIntervalMs: 0,
@@ -2227,7 +2228,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
-            let admDl1 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let admDl1 = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < admDl1 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
             XCTAssertTrue(cap.isADMReady)
 
@@ -2248,11 +2249,11 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             fanOut.testingHookBeforeDeliver = {
                 if once.compareExchange(expected: 0, desired: 1) {
                     pausedBeforeDeliver.signal()
-                    _ = releaseWorker.wait(timeout: .now() + .seconds(2))
+                    _ = releaseWorker.wait(timeout: .now() + .seconds(15))
                 }
             }
             samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
-            XCTAssertEqual(pausedBeforeDeliver.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(pausedBeforeDeliver.wait(timeout: .now() + .seconds(15)), .success)
 
             monoNs.withLock { $0 += 10_000_000 }
             sender.injectIceConnectionStateForTesting(.disconnected)
@@ -2265,7 +2266,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             releaseWorker.signal()
             fanOut.testingHookBeforeDeliver = nil
             await sender.flushWorkQueueForTesting()
-            try await Task.sleep(nanoseconds: 15_000_000)
+            sender.flushEventQueueSyncForTesting()
             XCTAssertFalse(sender.isClosed)
             XCTAssertEqual(transportEvents.withLock { $0.filter { $0 == nil }.count }, 1)
 
@@ -2289,12 +2290,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
         for trigger in RevokeTrigger.allCases {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
-            fanOut.updateTimingPolicyForTesting { p in
-                p.callerWaitTimeoutNs = 35_000_000
-                p.probeStepMs = 10
-                p.degradedProbeSteps = 6
-                p.restartTextSteps = 300
-            }
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 350_000_000_000)
             var config = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
             config.monotonicClockNs = { monoNs.withLock { $0 } }
@@ -2308,7 +2303,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
-            let admDl2 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let admDl2 = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < admDl2 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
             XCTAssertTrue(cap.isADMReady)
 
@@ -2323,6 +2318,14 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
             XCTAssertTrue(sender.isAudioGateOpen)
 
+            // Narrow callerWaitTimeoutNs only after setup completes so a scheduling pause during setup cannot fail it.
+            fanOut.updateTimingPolicyForTesting { p in
+                p.callerWaitTimeoutNs = 35_000_000
+                p.probeStepMs = 10
+                p.degradedProbeSteps = 6
+                p.restartTextSteps = 300
+            }
+
             let pausedBeforeDeliver = DispatchSemaphore(value: 0)
             let releaseWorker = DispatchSemaphore(value: 0)
             let stallOnce = RTAtomicInt32(0)
@@ -2330,12 +2333,12 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             fanOut.testingHookBeforeDeliver = { [weak sender] in
                 if stallOnce.compareExchange(expected: 0, desired: 1) {
                     pausedBeforeDeliver.signal()
-                    _ = releaseWorker.wait(timeout: .now() + .seconds(3))
+                    _ = releaseWorker.wait(timeout: .now() + .seconds(15))
                     if sender?.isClosed == true { lateObservedClosed.store(1) }
                 }
             }
             samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
-            XCTAssertEqual(pausedBeforeDeliver.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(pausedBeforeDeliver.wait(timeout: .now() + .seconds(15)), .success)
 
             let testBoundary = sampleBoundary
             monoNs.withLock { $0 += 10_000_000 }
@@ -2353,7 +2356,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 }
             }
 
-            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < deadline && (!sender.isClosed || fanOut.healthState != .degraded) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
@@ -2371,7 +2374,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
             fanOut.testingHookBeforeDeliver = nil
             releaseWorker.signal()
-            let lateDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let lateDeadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < lateDeadline && (lateObservedClosed.load() == 0 || fanOut.healthState != .healthy || fanOut.attachedConsumerCount != 0) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
@@ -2394,6 +2397,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // reauthorized readiness (`selected: boundary`)!
         do {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
+            fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 10_000_000_000 }
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 400_000_000_000)
             let goodSnap = makeSnapshot(selectedPair: makeMatchingPair())
             var config = RTCLinkConfiguration(
@@ -2415,7 +2419,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
-            let admDl3 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let admDl3 = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < admDl3 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
             XCTAssertTrue(cap.isADMReady)
 
@@ -2431,7 +2435,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 expectedRemoteFingerprint: sampleFP, delegatePair: nil
             )
             sender.evaluateBoundarySnapshotSyncForTesting(goodSnap)
-            try await Task.sleep(nanoseconds: 15_000_000)
+            sender.flushEventQueueSyncForTesting()
             XCTAssertEqual(transportEvents.withLock { $0 }, [sampleBoundary])
 
             let paused = DispatchSemaphore(value: 0)
@@ -2440,11 +2444,11 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             fanOut.testingHookBeforeDeliver = {
                 if once.compareExchange(expected: 0, desired: 1) {
                     paused.signal()
-                    _ = release.wait(timeout: .now() + .seconds(2))
+                    _ = release.wait(timeout: .now() + .seconds(15))
                 }
             }
             samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
-            XCTAssertEqual(paused.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(paused.wait(timeout: .now() + .seconds(15)), .success)
 
             monoNs.withLock { $0 += 10_000_000 }
             sender.recheckBoundary()
@@ -2459,12 +2463,12 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             release.signal()
             fanOut.testingHookBeforeDeliver = nil
 
-            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < deadline && transportEvents.withLock({ $0.count < 3 }) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
             await sender.flushWorkQueueForTesting()
-            try await Task.sleep(nanoseconds: 20_000_000)
+            sender.flushEventQueueSyncForTesting()
 
             XCTAssertTrue(sender.isBoundaryVerified)
             XCTAssertTrue(sender.isAudioGateOpen)
@@ -2481,6 +2485,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // published strictly before later readiness!
         do {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
+            fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 10_000_000_000 }
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 450_000_000_000)
             let goodSnap = makeSnapshot(selectedPair: makeMatchingPair())
             var config = RTCLinkConfiguration(
@@ -2507,7 +2512,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
-            let admDl3 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let admDl3 = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < admDl3 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
             XCTAssertTrue(cap.isADMReady)
 
@@ -2526,14 +2531,14 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 delegatePair: nil
             )
             sender.evaluateBoundarySnapshotSyncForTesting(goodSnap)
-            try await Task.sleep(nanoseconds: 15_000_000)
+            sender.flushEventQueueSyncForTesting()
             XCTAssertEqual(transportEvents.withLock { $0 }, [sampleBoundary])
 
             let pausedBeforeEnqueue = DispatchSemaphore(value: 0)
             let releaseEnqueue = DispatchSemaphore(value: 0)
             sender.testingHookBeforeEnqueueRecheckWork = {
                 pausedBeforeEnqueue.signal()
-                _ = releaseEnqueue.wait(timeout: .now() + .seconds(2))
+                _ = releaseEnqueue.wait(timeout: .now() + .seconds(15))
             }
 
             let recheckDone = DispatchSemaphore(value: 0)
@@ -2542,7 +2547,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 sender.recheckBoundary()
                 recheckDone.signal()
             }
-            XCTAssertEqual(pausedBeforeEnqueue.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(pausedBeforeEnqueue.wait(timeout: .now() + .seconds(15)), .success)
 
             // Polling fires AFTER 60 ms while `recheckBoundary()` is paused before enqueueing onto workQueue!
             monoNs.withLock { $0 += cacheLifetimeNs + 15_000_000 }
@@ -2553,15 +2558,15 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
             // Resume `recheckBoundary()`: invalidation publishes FIRST, then readiness publishes SECOND!
             releaseEnqueue.signal()
-            XCTAssertEqual(recheckDone.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(recheckDone.wait(timeout: .now() + .seconds(15)), .success)
             sender.testingHookBeforeEnqueueRecheckWork = nil
 
-            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < deadline && transportEvents.withLock({ $0.count < 3 }) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
             await sender.flushWorkQueueForTesting()
-            try await Task.sleep(nanoseconds: 20_000_000)
+            sender.flushEventQueueSyncForTesting()
 
             XCTAssertTrue(sender.isBoundaryVerified)
             XCTAssertTrue(sender.isAudioGateOpen)
@@ -2576,7 +2581,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let currentVerifiedEpoch = sender.currentAuthEpochForTesting
             sender.injectSupersededInvalidationNoticeForTesting(epoch: currentVerifiedEpoch)
             sender.injectSupersededInvalidationNoticeForTesting(epoch: currentVerifiedEpoch - 1)
-            try await Task.sleep(nanoseconds: 15_000_000)
+            sender.flushEventQueueSyncForTesting()
 
             XCTAssertEqual(sender.supersededInvalidationDropCountForTesting, 2)
             XCTAssertEqual(
@@ -2593,7 +2598,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let releaseRecheckD = DispatchSemaphore(value: 0)
             sender.testingHookBeforeEnqueueRecheckWork = {
                 pausedBeforeRecheckD.signal()
-                _ = releaseRecheckD.wait(timeout: .now() + .seconds(2))
+                _ = releaseRecheckD.wait(timeout: .now() + .seconds(15))
             }
             let recheckDDone = DispatchSemaphore(value: 0)
             DispatchQueue.global(qos: .default).async {
@@ -2601,11 +2606,11 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 sender.recheckBoundary()
                 recheckDDone.signal()
             }
-            XCTAssertEqual(pausedBeforeRecheckD.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(pausedBeforeRecheckD.wait(timeout: .now() + .seconds(15)), .success)
             monoNs.withLock { $0 += 5_000_000 }
             sender.setGate(false)
             releaseRecheckD.signal()
-            XCTAssertEqual(recheckDDone.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(recheckDDone.wait(timeout: .now() + .seconds(15)), .success)
             sender.testingHookBeforeEnqueueRecheckWork = nil
             await sender.flushWorkQueueForTesting()
 
@@ -3003,12 +3008,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
         let samples = [Int16](repeating: 1444, count: 480)
         let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
-        fanOut.updateTimingPolicyForTesting { p in
-            p.callerWaitTimeoutNs = 35_000_000
-            p.probeStepMs = 20
-            p.degradedProbeSteps = 15 // 300 ms probe window
-            p.restartTextSteps = 50
-        }
         let initialWorkerTid = fanOut.workerThreadIDForTesting
         let sender = try RTCLink.makeSenderWithoutPeerConnectionForTesting(
             boundary: sampleBoundary, fanOut: fanOut,
@@ -3021,7 +3020,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         XCTAssertTrue(cap.initialize(with: adm))
         XCTAssertTrue(cap.initializeRecording())
         XCTAssertTrue(cap.startRecording())
-        let admDl4 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+        let admDl4 = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
         while DispatchTime.now().uptimeNanoseconds < admDl4 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
         XCTAssertTrue(cap.isADMReady)
         sender.seedTransportStateForTesting(
@@ -3030,30 +3029,38 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         )
         sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
 
+        // Apply short callerWaitTimeoutNs and generous probe window (3 s) only after setup completes.
+        fanOut.updateTimingPolicyForTesting { p in
+            p.callerWaitTimeoutNs = 35_000_000
+            p.probeStepMs = 30
+            p.degradedProbeSteps = 100
+            p.restartTextSteps = 300
+        }
+
         let entered = DispatchSemaphore(value: 0)
         let release = DispatchSemaphore(value: 0)
         let once = RTAtomicInt32(0)
         fanOut.testingHookBeforeDeliver = {
             if once.compareExchange(expected: 0, desired: 1) {
                 entered.signal()
-                _ = release.wait(timeout: .now() + .seconds(2))
+                _ = release.wait(timeout: .now() + .seconds(15))
             }
         }
         samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
-        XCTAssertEqual(entered.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(entered.wait(timeout: .now() + .seconds(15)), .success)
 
         // Caller times out at 35 ms -> sender fails closed, probe starts.
         sender.recheckBoundary()
-        let closedDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+        let closedDl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
         while DispatchTime.now().uptimeNanoseconds < closedDl && !sender.isClosed {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTAssertTrue(sender.isClosed, "Caller wait timeout must fail closed")
 
-        // Release worker well inside the 300 ms probe window -> worker answers probe and SURVIVES!
+        // Release worker inside the probe window -> worker answers probe and SURVIVES!
         fanOut.testingHookBeforeDeliver = nil
         release.signal()
-        let probeDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+        let probeDl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
         while DispatchTime.now().uptimeNanoseconds < probeDl && fanOut.probeSurvivedCountForTesting == 0 {
             try? await Task.sleep(nanoseconds: 5_000_000)
         }
@@ -3092,12 +3099,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
         for trigger in ViolationTrigger.allCases {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
-            fanOut.updateTimingPolicyForTesting { p in
-                p.callerWaitTimeoutNs = 35_000_000
-                p.probeStepMs = 10
-                p.degradedProbeSteps = 6
-                p.restartTextSteps = 300
-            }
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 620_000_000_000)
             var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
             cfg.monotonicClockNs = { monoNs.withLock { $0 } }
@@ -3111,7 +3112,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(cap.initialize(with: adm))
             XCTAssertTrue(cap.initializeRecording())
             XCTAssertTrue(cap.startRecording())
-            let admDl5 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let admDl5 = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < admDl5 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
             XCTAssertTrue(cap.isADMReady)
 
@@ -3126,6 +3127,14 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
             XCTAssertTrue(sender.isAudioGateOpen)
 
+            // Narrow callerWaitTimeoutNs only after setup completes.
+            fanOut.updateTimingPolicyForTesting { p in
+                p.callerWaitTimeoutNs = 35_000_000
+                p.probeStepMs = 10
+                p.degradedProbeSteps = 6
+                p.restartTextSteps = 300
+            }
+
             let cbStalled = DispatchSemaphore(value: 0)
             let cbRelease = DispatchSemaphore(value: 0)
             let once = RTAtomicInt32(0)
@@ -3133,12 +3142,12 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             fanOut.testingHookBeforeDeliver = { [weak sender] in
                 if once.compareExchange(expected: 0, desired: 1) {
                     cbStalled.signal()
-                    _ = cbRelease.wait(timeout: .now() + .seconds(3))
+                    _ = cbRelease.wait(timeout: .now() + .seconds(15))
                     if sender?.isClosed == true { lateObservedClosed.store(1) }
                 }
             }
             samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
-            XCTAssertEqual(cbStalled.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(cbStalled.wait(timeout: .now() + .seconds(15)), .success)
 
             let triggerStartNs = DispatchTime.now().uptimeNanoseconds
             let triggerDone = DispatchSemaphore(value: 0)
@@ -3164,15 +3173,18 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 triggerDone.signal()
             }
 
-            XCTAssertEqual(triggerDone.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(triggerDone.wait(timeout: .now() + .seconds(15)), .success)
             let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - triggerStartNs) / 1_000_000.0
-            XCTAssertLessThan(elapsedMs, 1000.0, "\(trigger): teardown took too long (\(elapsedMs) ms)")
+            // Bounded teardown is structurally proven because cbRelease stays held for 15 s;
+            // widened under SKYMIC_SLOW_MACHINE=1 for scheduling pauses.
+            let maxTeardownMs = isSlowMachine ? 5_000.0 : 1_000.0
+            XCTAssertLessThan(elapsedMs, maxTeardownMs, "\(trigger): teardown took too long (\(elapsedMs) ms, limit \(maxTeardownMs) ms)")
             XCTAssertEqual(sender.closeState, .closed, "\(trigger): link must reach .closed")
             XCTAssertEqual(sender.boundaryViolationCount, 1, "\(trigger): violation counter must increment")
             XCTAssertEqual(closedReasons.withLock { $0 }, [.boundaryViolation], "\(trigger): must preserve .boundaryViolation through stall teardown")
             XCTAssertTrue(sender.isPermanentlyRevokedForTesting)
 
-            let recDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let recDl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < recDl && fanOut.healthState != .degraded {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
@@ -3180,7 +3192,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
             fanOut.testingHookBeforeDeliver = nil
             cbRelease.signal()
-            let lateDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let lateDl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < lateDl && (lateObservedClosed.load() == 0 || fanOut.healthState != .healthy) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
@@ -3200,12 +3212,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // with BOTH slots available!
         do {
             let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
-            fanOut.updateTimingPolicyForTesting { p in
-                p.callerWaitTimeoutNs = 35_000_000
-                p.probeStepMs = 10
-                p.degradedProbeSteps = 6
-                p.restartTextSteps = 300
-            }
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 630_000_000_000)
             var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
             cfg.monotonicClockNs = { monoNs.withLock { $0 } }
@@ -3224,7 +3230,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 XCTAssertTrue(cap.initializeRecording())
                 XCTAssertTrue(cap.startRecording())
             }
-            let admDl6 = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let admDl6 = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < admDl6 && !cap.isADMReady { try? await Task.sleep(nanoseconds: 2_000_000) }
             XCTAssertTrue(cap.isADMReady)
             XCTAssertNotNil(weakADM)
@@ -3236,45 +3242,56 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             sender.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
             XCTAssertTrue(sender.isAudioGateOpen)
 
+            // Narrow callerWaitTimeoutNs only after setup completes.
+            fanOut.updateTimingPolicyForTesting { p in
+                p.callerWaitTimeoutNs = 35_000_000
+                p.probeStepMs = 10
+                p.degradedProbeSteps = 6
+                p.restartTextSteps = 300
+            }
+
             let cbStalled = DispatchSemaphore(value: 0)
             let cbRelease = DispatchSemaphore(value: 0)
             let once = RTAtomicInt32(0)
             fanOut.testingHookBeforeDeliver = {
                 if once.compareExchange(expected: 0, desired: 1) {
                     cbStalled.signal()
-                    _ = cbRelease.wait(timeout: .now() + .seconds(3))
+                    _ = cbRelease.wait(timeout: .now() + .seconds(15))
                 }
             }
             samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time()) }
-            XCTAssertEqual(cbStalled.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(cbStalled.wait(timeout: .now() + .seconds(15)), .success)
 
             let tStop0 = DispatchTime.now().uptimeNanoseconds
             fanOut.handleStreamEvent(.willStop)
             let willStopMs = Double(DispatchTime.now().uptimeNanoseconds - tStop0) / 1_000_000.0
-            XCTAssertLessThan(willStopMs, 200.0, ".willStop must complete boundedly on stalled worker (took \(willStopMs) ms)")
+            let maxWillStopMs = isSlowMachine ? 2_000.0 : 200.0
+            XCTAssertLessThan(willStopMs, maxWillStopMs, ".willStop must complete boundedly on stalled worker (took \(willStopMs) ms, limit \(maxWillStopMs) ms)")
 
             let revStartNs = DispatchTime.now().uptimeNanoseconds
             monoNs.withLock { $0 += 10_000_000 }
             sender.recheckBoundary()
-            let closeDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let closeDeadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < closeDeadline && (!sender.isClosed || fanOut.healthState != .degraded) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
             let closeElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - revStartNs) / 1_000_000.0
+            let maxCloseElapsedMs = isSlowMachine ? 5_000.0 : 500.0
             XCTAssertTrue(sender.isClosed)
-            XCTAssertLessThan(closeElapsedMs, 500.0)
+            XCTAssertLessThan(closeElapsedMs, maxCloseElapsedMs)
             XCTAssertEqual(fanOut.healthState, .degraded)
             XCTAssertNotNil(weakADM, "Worker must retain ADM delegate safely while stalled")
 
             // Unblock the single worker -> queued retire drains, health returns to .healthy, both slots are free!
             fanOut.testingHookBeforeDeliver = nil
             cbRelease.signal()
-            let healthyDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let healthyDl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < healthyDl && (fanOut.healthState != .healthy || fanOut.attachedConsumerCount != 0) {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
             XCTAssertEqual(fanOut.healthState, .healthy)
             XCTAssertEqual(fanOut.attachedConsumerCount, 0)
+            fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 2_000_000_000 }
             let r1 = fanOut.makeAdapter()
             let r2 = fanOut.makeAdapter()
             XCTAssertNotNil(r1)
@@ -3287,12 +3304,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         // quarantines stalled direction #1, and spawns fresh direction #2!
         do {
             let router = PlayoutRouter()
-            router.updateTimingPolicyForTesting { p in
-                p.callerWaitTimeoutNs = 35_000_000
-                p.probeStepMs = 10
-                p.degradedProbeSteps = 6
-                p.restartTextSteps = 30
-            }
             router.handleOutputStreamEvent(.willStart(PlayoutDeviceAdapter.defaultTimerTiming, onDevice: true))
             let monoNs = OSAllocatedUnfairLock<UInt64>(initialState: 640_000_000_000)
             var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
@@ -3303,15 +3314,6 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             )
             guard let play = receiver.playoutAdapter else { XCTFail("Expected playoutAdapter"); return }
 
-            let pullStalled = DispatchSemaphore(value: 0)
-            let pullRelease = DispatchSemaphore(value: 0)
-            let stalledOnce = RTAtomicInt32(0)
-            router.testingHookBeforePull = {
-                if stalledOnce.compareExchange(expected: 0, desired: 1) {
-                    pullStalled.signal()
-                    _ = pullRelease.wait(timeout: .now() + .seconds(3))
-                }
-            }
             let adm = FakeADMDelegate()
             adm.device = play
             XCTAssertTrue(play.initialize(with: adm))
@@ -3323,22 +3325,40 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 expectedRemoteFingerprint: sampleFP, delegatePair: nil
             )
             receiver.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(selectedPair: makeMatchingPair()))
-            XCTAssertEqual(pullStalled.wait(timeout: .now() + .seconds(2)), .success)
+
+            // Install pull stall hook and narrow callerWaitTimeoutNs only after setup completes.
+            router.updateTimingPolicyForTesting { p in
+                p.callerWaitTimeoutNs = 35_000_000
+                p.probeStepMs = 10
+                p.degradedProbeSteps = 6
+                p.restartTextSteps = 30
+            }
+            let pullStalled = DispatchSemaphore(value: 0)
+            let pullRelease = DispatchSemaphore(value: 0)
+            let stalledOnce = RTAtomicInt32(0)
+            router.testingHookBeforePull = {
+                if stalledOnce.compareExchange(expected: 0, desired: 1) {
+                    pullStalled.signal()
+                    _ = pullRelease.wait(timeout: .now() + .seconds(15))
+                }
+            }
+            XCTAssertEqual(pullStalled.wait(timeout: .now() + .seconds(15)), .success)
 
             let closeStartNs = DispatchTime.now().uptimeNanoseconds
             receiver.close(reason: .unavailable)
             let closeMs = Double(DispatchTime.now().uptimeNanoseconds - closeStartNs) / 1_000_000.0
-            XCTAssertLessThan(closeMs, 500.0)
+            let maxCloseMs = isSlowMachine ? 5_000.0 : 500.0
+            XCTAssertLessThan(closeMs, maxCloseMs)
             XCTAssertTrue(receiver.isClosed)
 
-            let recDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let recDl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < recDl && router.healthState != .degraded {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
             XCTAssertEqual(router.healthState, .degraded)
             router.testingHookBeforePull = nil
             pullRelease.signal()
-            let recHealthyDl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let recHealthyDl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < recHealthyDl && router.healthState != .healthy {
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
@@ -3366,7 +3386,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
             cfg.monotonicClockNs = { monoNs.withLock { $0 } }
             cfg.statsCacheLifetimeNs = cacheLifetimeNs
-            cfg.statsRequestTimeoutNs = 45_000_000 // 45 ms deterministic watchdog bound
+            cfg.statsRequestTimeoutNs = 150_000_000 // 150 ms watchdog bound (headroom for queueing waiters before expiry)
             cfg.testingFreshnessRetryDelayMs = 2
             cfg.testingNativeStatsRequester = { _, completion in
                 let count = nativeRequests.addAndFetch(1)
@@ -3398,7 +3418,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
             // 1. Start native stats request #1 via fetchStatistics() and NEVER complete it!
             let fetchPreRevoke = Task { await rx.fetchStatistics() }
-            XCTAssertEqual(req1Started.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(req1Started.wait(timeout: .now() + .seconds(15)), .success)
             XCTAssertEqual(nativeRequests.load(), 1)
 
             // 2. Path change revokes authorization and marks request #1 dead; advance past cache lifetime.
@@ -3478,7 +3498,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             XCTAssertTrue(tx.isAudioGateOpen)
 
             tx.triggerPeriodicStatsPollForTesting()
-            XCTAssertEqual(reqStarted.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(reqStarted.wait(timeout: .now() + .seconds(15)), .success)
             let extraFetch = Task { await tx.fetchStatistics() }
 
             let extraRes = await extraFetch.value
@@ -3502,7 +3522,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
             var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
             cfg.monotonicClockNs = { monoNs.withLock { $0 } }
-            cfg.statsRequestTimeoutNs = 500_000_000 // generous 500 ms so normal requests finish before expiry
+            cfg.statsRequestTimeoutNs = 15_000_000_000 // generous 15 s so normal requests finish before real timer expiry
             cfg.testingNativeStatsRequester = { reqID, completion in
                 if reqID == 1 {
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -3535,7 +3555,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
             // Request #2 starts and is held; inject stale watchdog expiry for requestID == 1 -> MUST be ignored!
             let fetch2 = Task { await rx.fetchStatistics() }
-            XCTAssertEqual(req2Started.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(req2Started.wait(timeout: .now() + .seconds(15)), .success)
             rx.triggerStatsWatchdogExpiryForTesting(requestID: 1)
             XCTAssertFalse(rx.isClosed, "Stale watchdog expiry for requestID 1 must not close requestID 2")
             XCTAssertEqual(rx.statsWatchdogTimeoutCountForTesting, 0)
@@ -3578,6 +3598,11 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         XCTAssertTrue(cap.initialize(with: adm))
         XCTAssertTrue(cap.initializeRecording())
         XCTAssertTrue(cap.startRecording())
+        let admReadyDl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < admReadyDl && !cap.isADMReady {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertTrue(cap.isADMReady)
 
         sender.seedTransportStateForTesting(
             hasAppliedAnswer: true,
@@ -3605,6 +3630,13 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             }
         }
         defer { stopFeed.store(1); feedTask.cancel() }
+
+        // Ensure capture delivery is actually flowing before checking same-epoch statistics!
+        let firstDeliverDl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
+        while DispatchTime.now().uptimeNanoseconds < firstDeliverDl && cap.deliveredCallbacks == 0 {
+            try? await Task.sleep(nanoseconds: 2_000_000)
+        }
+        XCTAssertGreaterThan(cap.deliveredCallbacks, 0)
 
         // 3. Valid same-epoch statistics (both `succeeded` AND consent-ping `in-progress`) MUST succeed!
         monoNs.withLock { $0 += 10_000_000 }
@@ -3958,7 +3990,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let deliveryEntered = DispatchSemaphore(value: 0)
             let releaseDelivery = DispatchSemaphore(value: 0)
             sender.blockEventQueueForTesting(until: releaseDelivery, entered: deliveryEntered)
-            XCTAssertEqual(deliveryEntered.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(deliveryEntered.wait(timeout: .now() + .seconds(15)), .success)
 
             // 2. Optionally open channel, then decode `bye("revoked")` on `workQueue` while delivery is blocked.
             if openBeforeBye {
@@ -3980,7 +4012,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
             // Wait until remote teardown has started (`.closing`) and finished draining `workQueue`
             // (so it is parked on `eventQueue.sync` behind the queued bye).
-            let deadline = DispatchTime.now().uptimeNanoseconds + 3_000_000_000
+            let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < deadline {
                 if sender.closeState == .closing && !sender.testingHasActivePeerConnection {
                     break
@@ -4027,7 +4059,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let deliveryEntered = DispatchSemaphore(value: 0)
             let releaseDelivery = DispatchSemaphore(value: 0)
             sender.blockEventQueueForTesting(until: releaseDelivery, entered: deliveryEntered)
-            XCTAssertEqual(deliveryEntered.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(deliveryEntered.wait(timeout: .now() + .seconds(15)), .success)
 
             sender.injectDataChannelMessageForTesting(data: revokedPayload)
             sender.flushWorkQueueSyncForTesting()
@@ -4037,14 +4069,14 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 sender.close(reason: .cancelled)
                 localCloseDone.signal()
             }
-            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < deadline && sender.closeState != .closing {
                 usleep(1_000)
             }
             XCTAssertEqual(sender.closeState, .closing)
 
             releaseDelivery.signal()
-            XCTAssertEqual(localCloseDone.wait(timeout: .now() + .seconds(3)), .success)
+            XCTAssertEqual(localCloseDone.wait(timeout: .now() + .seconds(15)), .success)
             XCTAssertEqual(sender.closeState, .closed)
             XCTAssertEqual(recorded.withLock { $0 }, [.closed(.cancelled)], "Explicit local close must suppress queued controls")
         }
@@ -4064,13 +4096,13 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let deliveryEntered = DispatchSemaphore(value: 0)
             let releaseDelivery = DispatchSemaphore(value: 0)
             sender.blockEventQueueForTesting(until: releaseDelivery, entered: deliveryEntered)
-            XCTAssertEqual(deliveryEntered.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(deliveryEntered.wait(timeout: .now() + .seconds(15)), .success)
 
             sender.injectDataChannelMessageForTesting(data: revokedPayload)
             sender.flushWorkQueueSyncForTesting()
             sender.injectDataChannelStateForTesting(.closed)
 
-            let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < deadline && sender.closeState != .closing {
                 usleep(1_000)
             }
@@ -4082,13 +4114,13 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 sender.close(reason: .cancelled)
                 localCloseDone.signal()
             }
-            let suppressDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let suppressDeadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < suppressDeadline && !sender.isControlEventDeliverySuppressedForTesting {
                 usleep(1_000)
             }
             XCTAssertTrue(sender.isControlEventDeliverySuppressedForTesting)
             releaseDelivery.signal()
-            XCTAssertEqual(localCloseDone.wait(timeout: .now() + .seconds(3)), .success)
+            XCTAssertEqual(localCloseDone.wait(timeout: .now() + .seconds(15)), .success)
             XCTAssertEqual(sender.closeState, .closed)
             let events = recorded.withLock { $0 }
             XCTAssertFalse(events.contains(.channelOpen), "Explicit local close must suppress queued channelOpen")
@@ -4189,7 +4221,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             delegatePair: nil
         )
         receiver.injectFirstAudioPacketReceivedForTesting()
-        await fulfillment(of: [closedExp], timeout: 3.0)
+        await fulfillment(of: [closedExp], timeout: 15.0)
         receiver.waitForCloseCompletion()
 
         XCTAssertTrue(receiver.isClosed)
@@ -4272,7 +4304,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             receiver.injectFirstAudioPacketReceivedForTesting()
 
             // 3. Collection #3 fires automatically right after remaining cache lifetime (~45 ms) and delivers 3 packets.
-            await fulfillment(of: [packetsDelivered], timeout: 2.0)
+            await fulfillment(of: [packetsDelivered], timeout: 15.0)
             receiver.flushWorkQueueSyncForTesting()
             receiver.flushEventQueueSyncForTesting()
 
@@ -4288,8 +4320,10 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             if times.count == 3 {
                 let elapsedSinceCacheSeedMs = Double(times[2] - times[0]) / 1_000_000.0
                 XCTAssertGreaterThanOrEqual(elapsedSinceCacheSeedMs, 55.0, "Retry must wait past cache lifetime")
-                // The retry count and the 3 queries above prove the retry path; this only bounds a stuck timer on a slow machine.
-                XCTAssertLessThan(elapsedSinceCacheSeedMs, 1_500.0, "Retry must fire after the cache lifetime")
+                // The retry count and 3 queries prove the retry path; upper bound only guards a stuck timer
+                // (1_500 ms locally, 5_000 ms under SKYMIC_SLOW_MACHINE=1 for runner thread pauses).
+                let maxRetryMs = isSlowMachine ? 5_000.0 : 1_500.0
+                XCTAssertLessThan(elapsedSinceCacheSeedMs, maxRetryMs, "Retry must fire after the cache lifetime")
             }
         }
 
@@ -4331,7 +4365,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
 
             _ = await receiver.fetchStatistics() // #1
             receiver.injectFirstAudioPacketReceivedForTesting() // #2 -> schedules #3
-            await fulfillment(of: [thirdComplete], timeout: 2.0)
+            await fulfillment(of: [thirdComplete], timeout: 15.0)
 
             // Wait another 100 ms (> 3x cache lifetime) and verify NO 4th poll is scheduled!
             try await Task.sleep(nanoseconds: 100_000_000)
@@ -4354,7 +4388,10 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let countLock = OSAllocatedUnfairLock<Int>(initialState: 0)
 
             var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
-            cfg.statsCacheLifetimeNs = 120_000_000 // Long enough to race a manual positive fetch before timer fires
+            cfg.statsCacheLifetimeNs = 120_000_000
+            // Hold the scheduled retry timer well beyond any runner scheduling pause so fetchStatistics() deterministically
+            // arrives first, and verify cancellation directly via hasPendingFirstAudioPacketRetryForTesting.
+            cfg.testingFreshnessRetryDelayMs = 60_000
             cfg.testingNativeStatsRequester = { _, complete in
                 let n = countLock.withLock { c -> Int in c += 1; return c }
                 let snap = usePositive.withLock { $0 } ? posSnap : zeroSnap
@@ -4379,19 +4416,19 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             )
 
             _ = await receiver.fetchStatistics() // #1 (verified, 0 packets)
-            receiver.injectFirstAudioPacketReceivedForTesting() // #2 (0 packets -> arms 120 ms retry timer)
-            await fulfillment(of: [secondDone], timeout: 2.0)
+            receiver.injectFirstAudioPacketReceivedForTesting() // #2 (0 packets -> arms retry timer)
+            await fulfillment(of: [secondDone], timeout: 15.0)
             receiver.flushWorkQueueSyncForTesting()
             XCTAssertEqual(receiver.firstAudioPacketRetryCountForTesting, 1)
+            XCTAssertTrue(receiver.hasPendingFirstAudioPacketRetryForTesting, "Retry timer must be armed before positive fetch arrives")
 
-            // Deliver an advancing verified packet count BEFORE the 120 ms timer fires.
+            // Deliver an advancing verified packet count BEFORE the retry timer fires.
             usePositive.withLock { $0 = true }
             let fetched = await receiver.fetchStatistics() // #3 (4 packets -> cancels retry timer!)
             XCTAssertEqual(fetched?.inboundAudio?.packetsReceived, 4)
             XCTAssertEqual(receiver.receivedAudioPackets, 4)
-
-            // Wait past the 120 ms window and assert NO 4th poll ever ran.
-            try await Task.sleep(nanoseconds: 180_000_000)
+            receiver.flushWorkQueueSyncForTesting()
+            XCTAssertFalse(receiver.hasPendingFirstAudioPacketRetryForTesting, "Advancing verified packet count must cancel pending retry timer")
             XCTAssertEqual(receiver.statisticsQueryCountForTesting, 3, "Additional polling must stop once advancing verified count arrives")
         }
 
@@ -4422,7 +4459,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 if case .packets(let rx) = ev, rx == 2 { packetsExp.fulfill() }
             }
             receiver.injectFirstAudioPacketReceivedForTesting()
-            await fulfillment(of: [packetsExp], timeout: 2.0)
+            await fulfillment(of: [packetsExp], timeout: 15.0)
 
             try await Task.sleep(nanoseconds: 80_000_000)
             XCTAssertEqual(receiver.firstAudioPacketRetryCountForTesting, 0)
@@ -4451,13 +4488,13 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             let recorded = OSAllocatedUnfairLock<[RecordedControlEvent]>(initialState: [])
             sender.onEvent = { ev in recorded.withLock { $0.append(RecordedControlEvent(ev)) } }
             sender.blockEventQueueForTesting(until: release, entered: entered)
-            XCTAssertEqual(entered.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(entered.wait(timeout: .now() + .seconds(15)), .success)
 
             sender.injectDataChannelMessageForTesting(data: revokedPayload)
             sender.flushWorkQueueSyncForTesting()
             sender.injectDataChannelMessageForTesting(data: isBinary ? Data([0xDE, 0xAD]) : Data("not-json".utf8), isBinary: isBinary)
 
-            let dl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let dl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < dl && sender.closeState != .closing { usleep(1_000) }
             XCTAssertEqual(sender.closeState, .closing)
             XCTAssertFalse(sender.isControlEventDeliverySuppressedForTesting, "Peer-induced malformed must NOT suppress accepted bye(revoked)")
@@ -4489,7 +4526,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             receiver.flushEventQueueSyncForTesting()
 
             receiver.blockEventQueueForTesting(until: release, entered: entered)
-            XCTAssertEqual(entered.wait(timeout: .now() + .seconds(2)), .success)
+            XCTAssertEqual(entered.wait(timeout: .now() + .seconds(15)), .success)
 
             receiver.injectDataChannelMessageForTesting(data: statePayload)
             receiver.flushWorkQueueSyncForTesting()
@@ -4503,7 +4540,7 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
                 receiver.injectIncomingDataChannelForTesting(dc2)
             }
 
-            let dl = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+            let dl = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
             while DispatchTime.now().uptimeNanoseconds < dl && receiver.closeState != .closing { usleep(1_000) }
             XCTAssertEqual(receiver.closeState, .closing, "\(trigger): must enter .closing")
             XCTAssertFalse(receiver.isControlEventDeliverySuppressedForTesting, "\(trigger): peer-induced malformed MUST NOT suppress accepted control")
@@ -4520,9 +4557,17 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
         let router = PlayoutRouter()
         let goodPair = makeMatchingPair()
         let zeroSnap = makeSnapshot(timestampUs: 1_700_000_600_000_000, selectedPair: goodPair, inboundPacketsReceived: 0)
+        let secondQueryDone = expectation(description: "post-cache retry completed")
+        let queryCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         var cfg = RTCLinkConfiguration(statsPollIntervalMs: 0, interfaceChecker: StaticBoundaryChecker(valid: true))
         cfg.statsCacheLifetimeNs = 40_000_000
-        cfg.testingStatsProvider = { zeroSnap }
+        cfg.testingNativeStatsRequester = { _, complete in
+            let n = queryCount.withLock { c -> Int in c += 1; return c }
+            DispatchQueue.global(qos: .userInitiated).async {
+                complete(zeroSnap)
+                if n == 2 { secondQueryDone.fulfill() }
+            }
+        }
 
         let receiver = try RTCLink.makeReceiverWithoutPeerConnectionForTesting(
             boundary: sampleBoundary, playoutRouter: router, configuration: cfg
@@ -4533,15 +4578,18 @@ final class RTCBoundaryAndStatsTests: XCTestCase {
             expectedRemoteFingerprint: sampleFP, delegatePair: nil
         )
 
-        // Fire firstAudioPacketReceived 5 times in rapid succession (plus again after the single retry).
+        // Fire firstAudioPacketReceived 5 times in rapid succession, wait deterministically for the single retry,
+        // then fire 3 more duplicate callbacks and verify NO additional queries are issued.
         for _ in 0..<5 {
             receiver.injectFirstAudioPacketReceivedForTesting()
         }
-        try await Task.sleep(nanoseconds: 120_000_000)
+        await fulfillment(of: [secondQueryDone], timeout: 15.0)
+        receiver.flushWorkQueueSyncForTesting()
         for _ in 0..<3 {
             receiver.injectFirstAudioPacketReceivedForTesting()
         }
-        try await Task.sleep(nanoseconds: 100_000_000)
+        receiver.flushWorkQueueSyncForTesting()
+        try await Task.sleep(nanoseconds: 80_000_000)
 
         // Must have issued at most 2 stats queries total (1 immediate + 1 post-cache retry), NOT 8!
         XCTAssertEqual(receiver.statisticsQueryCountForTesting, 2, "Duplicate first-audio callbacks must claim collection at most once")

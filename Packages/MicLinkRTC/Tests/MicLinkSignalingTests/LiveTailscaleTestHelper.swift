@@ -26,7 +26,7 @@ func requireLiveTailscale(
 ) async throws -> LiveTailscaleEnvironment {
     let identity: TailscaleIdentity
     do {
-        identity = try await TailscaleCLIIdentityProvider().currentIdentity()
+        identity = try await TailscaleCLIIdentityProvider(timeoutSeconds: isSlowMachine ? 15.0 : 5.0).currentIdentity()
     } catch let error as TailscaleIdentityError {
         switch error {
         case .cliNotFound:

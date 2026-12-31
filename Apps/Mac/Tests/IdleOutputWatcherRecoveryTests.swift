@@ -30,12 +30,12 @@ final class IdleOutputWatcherRecoveryTests: XCTestCase {
             }
         }
 
-        wait(for: [fallbackExp], timeout: 2.0)
+        wait(for: [fallbackExp], timeout: 15.0)
         XCTAssertTrue(watcher.isRecheckTimerArmedForTesting, "Recheck timer must be armed while started")
 
         // SkyMic becomes usable without emitting any Core Audio device-list event.
         currentDevice.withLock { $0 = KnownOutputDevices.skyMic }
-        wait(for: [skyMicExp], timeout: 2.0)
+        wait(for: [skyMicExp], timeout: 15.0)
         XCTAssertTrue(watcher.isRecheckTimerArmedForTesting, "Recheck timer remains armed while SkyMic is selected (M10)")
         XCTAssertEqual(
             observed.withLock { $0 },
@@ -65,11 +65,11 @@ final class IdleOutputWatcherRecoveryTests: XCTestCase {
             }
         }
 
-        wait(for: [nilExp], timeout: 2.0)
+        wait(for: [nilExp], timeout: 15.0)
         XCTAssertTrue(watcher.isRecheckTimerArmedForTesting)
 
         currentDevice.withLock { $0 = KnownOutputDevices.skyMic }
-        wait(for: [skyMicExp], timeout: 2.0)
+        wait(for: [skyMicExp], timeout: 15.0)
         XCTAssertTrue(watcher.isRecheckTimerArmedForTesting)
 
         watcher.stop()
@@ -100,12 +100,12 @@ final class IdleOutputWatcherRecoveryTests: XCTestCase {
             }
         }
 
-        wait(for: [skyMicExp], timeout: 2.0)
+        wait(for: [skyMicExp], timeout: 15.0)
         XCTAssertTrue(watcher.isRecheckTimerArmedForTesting, "Timer must stay armed while SkyMic is selected")
 
         // SkyMic loses capabilities while staying enumerated (no device-list event emitted).
         currentDevice.withLock { $0 = KnownOutputDevices.blackHole2ch }
-        wait(for: [fallbackExp], timeout: 2.0)
+        wait(for: [fallbackExp], timeout: 15.0)
         XCTAssertEqual(
             observed.withLock { $0 },
             [KnownOutputDevices.skyMic, KnownOutputDevices.blackHole2ch]
@@ -141,15 +141,18 @@ final class IdleOutputWatcherRecoveryTests: XCTestCase {
             }
         }
 
-        wait(for: [skyMicExp], timeout: 2.0)
+        wait(for: [skyMicExp], timeout: 15.0)
         currentDevice.withLock { $0 = nil }
-        wait(for: [nilExp], timeout: 2.0)
+        wait(for: [nilExp], timeout: 15.0)
 
         watcher.stop()
         XCTAssertFalse(watcher.isRecheckTimerArmedForTesting)
-        usleep(40_000)
+        // Synchronously drain any already-queued probe work on the watcher's serial queue
+        // before sampling `callsAfterStop` so a slow `.utility` thread pause cannot race.
+        watcher.flushQueueForTesting()
         let callsAfterStop = probeCalls.withLock { $0 }
         usleep(100_000)
+        watcher.flushQueueForTesting()
         XCTAssertEqual(probeCalls.withLock { $0 }, callsAfterStop)
     }
 
@@ -166,7 +169,7 @@ final class IdleOutputWatcherRecoveryTests: XCTestCase {
             XCTAssertFalse(overloaded)
             belowExp.fulfill()
         }
-        wait(for: [belowExp], timeout: 2.0)
+        wait(for: [belowExp], timeout: 15.0)
         XCTAssertEqual(readCalls.withLock { $0 }, 1)
 
         var idleState = MachineState()
@@ -188,7 +191,7 @@ final class IdleOutputWatcherRecoveryTests: XCTestCase {
             XCTAssertTrue(overloaded)
             atThresholdExp.fulfill()
         }
-        wait(for: [atThresholdExp], timeout: 2.0)
+        wait(for: [atThresholdExp], timeout: 15.0)
         XCTAssertEqual(readCalls.withLock { $0 }, 2)
 
         let startupOverloaded = MacReceiverModel.from(
@@ -219,7 +222,7 @@ final class IdleOutputWatcherRecoveryTests: XCTestCase {
             XCTAssertFalse(overloaded)
             nilExp.fulfill()
         }
-        wait(for: [nilExp], timeout: 2.0)
+        wait(for: [nilExp], timeout: 15.0)
         XCTAssertEqual(readCalls.withLock { $0 }, 3)
 
         XCTAssertTrue(MacAppComposer.didOutputStartFail(from: .starting, to: .failed("err")))

@@ -51,6 +51,12 @@ final class IdleBlackHolePresenceWatcher: @unchecked Sendable {
         lock.withLock { recheckTimer != nil }
     }
 
+    #if DEBUG
+    func flushQueueForTesting() {
+        queue.sync {}
+    }
+    #endif
+
     func start(onDeviceChanged: @escaping @Sendable (KnownOutputDevice?) -> Void) {
         stop()
         lock.withLock {

@@ -301,12 +301,13 @@ private final class FakeReceiverOutput: ReceiverOutputDriving, @unchecked Sendab
 // MARK: - Tests
 
 final class ReceiverEffectRunnerTests: XCTestCase {
+    private static let isSlowMachine = ProcessInfo.processInfo.environment["SKYMIC_SLOW_MACHINE"] == "1"
     private let peerID = DeviceID(bytes: Array(UInt8(0x10)...UInt8(0x1F)))!
     private let boundary = LinkBoundary(local: "100.64.10.1", remote: "100.64.10.1", index: 11)
     private let sampleSDP = Data("v=0\r\no=- 1 1 IN IP4 100.64.10.1\r\ns=-\r\n".utf8)
 
     private func waitUntil(
-        timeoutSeconds: TimeInterval = 2.0,
+        timeoutSeconds: TimeInterval = 15.0,
         _ predicate: @Sendable () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -319,7 +320,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
     @MainActor
     private func waitUntilMain(
-        timeoutSeconds: TimeInterval = 2.0,
+        timeoutSeconds: TimeInterval = 15.0,
         _ predicate: @MainActor () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -721,7 +722,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         if case .succeeded = coord.pairingSheet.status {} else {
             XCTFail("Promotion must show dedicated .succeeded state before auto-dismissing, got \(coord.pairingSheet.status)")
         }
-        let autoDismissed = await waitUntilMain(timeoutSeconds: 1.0) {
+        let autoDismissed = await waitUntilMain(timeoutSeconds: 15.0) {
             !coord.isSheetVisible && dismissWindowCount == 1
         }
         XCTAssertTrue(autoDismissed, "Success state must automatically dismiss the pairing window")
@@ -892,7 +893,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
             }
             if shouldPause {
                 wakeSuspended.signal()
-                _ = releaseWake.wait(timeout: .now() + .seconds(3))
+                _ = releaseWake.wait(timeout: .now() + .seconds(15))
             }
         }
 
@@ -940,7 +941,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         realScheduler.arm(epoch: runner.currentSnapshot().machine.state.epoch, alarm: answerAlarm) { [weak runner] in
             runner?.send(.deviceReturned)
         }
-        XCTAssertEqual(wakeSuspended.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(wakeSuspended.wait(timeout: .now() + .seconds(15)), .success)
 
         // Now let `acceptOfferAndPrepareAnswer` complete and enter `commitAnswerSynchronously`
         // WHILE the timer wake is still suspended!
@@ -1547,7 +1548,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         let box = RunnerBox()
 
         let listener = SignalingListener(
-            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 5_000),
+            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 30_000),
             executor: executor,
             identityProvider: idProvider,
             interfaceProvider: ifProvider,
@@ -1626,7 +1627,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         //    WITHOUT waiting for call #2 to return!
         runner.sendSync(.sleep)
 
-        let tornDownOnSleep = await waitUntil(timeoutSeconds: 1.0) {
+        let tornDownOnSleep = await waitUntil(timeoutSeconds: 15.0) {
             listenerFactory.allCreated[0].stopped && preSleepConn.isClosedSnapshot
         }
         XCTAssertTrue(
@@ -1640,7 +1641,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         // 4. WAKE: Starts fresh post-wake reconcile (call #3), STILL while pre-sleep call #2 has not returned.
         runner.sendSync(.wake)
-        let enteredPostWakeQuery = await waitUntil(timeoutSeconds: 1.5) { idProvider.hasEntered(call: 3) }
+        let enteredPostWakeQuery = await waitUntil(timeoutSeconds: 15.0) { idProvider.hasEntered(call: 3) }
         XCTAssertTrue(enteredPostWakeQuery, "Wake must start a fresh post-wake identity query after sleep's stop barrier")
         XCTAssertEqual(listenerFactory.allCreated.count, 1, "No listener may be active before fresh post-wake identity succeeds")
 
@@ -1663,7 +1664,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         // 6. Fresh post-wake identity result (call #3) succeeds -> creates brand-new listener generation 2.
         idProvider.release(call: 3, with: postWakeIdentity)
-        let listeningAfterWake = await waitUntil(timeoutSeconds: 2.0) {
+        let listeningAfterWake = await waitUntil(timeoutSeconds: 15.0) {
             if case .listening = runner.currentSnapshot().machine.state.listener,
                listenerFactory.allCreated.count == 2
             {
@@ -1982,7 +1983,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         let box = RunnerBox()
 
         let listener = SignalingListener(
-            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 5_000),
+            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 30_000),
             executor: executor,
             identityProvider: idProvider,
             interfaceProvider: ifProvider,
@@ -2121,7 +2122,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         //    then cancels token 2's identity request without invalidating the healthy identity.
         gatedDriver.releaseGate()
 
-        let token2CancelledAndToken3Entered = await waitUntil(timeoutSeconds: 2.0) {
+        let token2CancelledAndToken3Entered = await waitUntil(timeoutSeconds: 15.0) {
             idProvider.wasCancelled(call: 2) && idProvider.hasEntered(call: 3)
         }
         XCTAssertTrue(
@@ -2139,7 +2140,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         // Complete token 3's identity request with the same healthy identity.
         idProvider.release(call: 3, with: healthyIdentity)
-        let token3Reported = await waitUntil(timeoutSeconds: 2.0) {
+        let token3Reported = await waitUntil(timeoutSeconds: 15.0) {
             box.stateHistory.withLock { history in
                 history.contains { tok, st in
                     guard tok == 3 else { return false }
@@ -2165,7 +2166,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         // 7. Finish the pending Offer connection cleanly (signed Answer delivered and verified).
         answerCont.withLock { c -> CheckedContinuation<Result<Data, SignalFailure>, Never>? in let v = c; c = nil; return v }?.resume(returning: .success(answerSDP))
 
-        let gotAnswer = await waitUntil(timeoutSeconds: 2.0) {
+        let gotAnswer = await waitUntil(timeoutSeconds: 15.0) {
             offerConn.recordedWrites.contains { $0.rawType == FrameType.answer.rawValue }
         }
         XCTAssertTrue(gotAnswer, "Pending Offer connection must finish with a signed Answer")
@@ -2182,7 +2183,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         }
         pairConn.pushInbound(confirmIFrame)
 
-        let gotPairConfirmR = await waitUntil(timeoutSeconds: 2.0) {
+        let gotPairConfirmR = await waitUntil(timeoutSeconds: 15.0) {
             pairConn.recordedWrites.contains { $0.rawType == FrameType.pairConfirmR.rawValue }
         }
         XCTAssertTrue(gotPairConfirmR, "Pending pairing exchange must receive PairConfirmR")
@@ -2196,7 +2197,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         }
         pairConn.pushInbound(pairDoneFrame)
 
-        let pairingPromoted = await waitUntil(timeoutSeconds: 2.0) {
+        let pairingPromoted = await waitUntil(timeoutSeconds: 15.0) {
             guard let loaded = try? store.load() else { return false }
             return loaded.active.contains { $0.id == newPairPeerID && $0.name == "New iPad" }
         }
@@ -2364,7 +2365,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         })
 
         runner.sendSync(.boot(47_611))
-        let enteredAndStored = await waitUntil(timeoutSeconds: 2.0) {
+        let enteredAndStored = await waitUntil(timeoutSeconds: 15.0) {
             signaling.hasEnteredNonStop(token: 1) && storedTokens.withLock { $0.contains(1) }
         }
         XCTAssertTrue(enteredAndStored)
@@ -2372,12 +2373,12 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         runner.sendSync(.sleep)
 
-        let cancelledAtOnce = await waitUntil(timeoutSeconds: 1.0) {
+        let cancelledAtOnce = await waitUntil(timeoutSeconds: 15.0) {
             signaling.wasCancelledNonStop(token: 1) && signaling.hasFinishedNonStop(token: 1)
         }
         XCTAssertTrue(cancelledAtOnce, "Sleep must cancel the hanging reconcile task in the runner at once")
 
-        let stopObserved = await waitUntil(timeoutSeconds: 1.0) {
+        let stopObserved = await waitUntil(timeoutSeconds: 15.0) {
             signaling.observedStopTokens.contains(2)
         }
         XCTAssertTrue(stopObserved)
@@ -2410,7 +2411,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
             })
 
             runner.sendSync(.boot(47_611))
-            let enteredAndStored = await waitUntil(timeoutSeconds: 2.0) {
+            let enteredAndStored = await waitUntil(timeoutSeconds: 15.0) {
                 signaling.hasEnteredNonStop(token: 1) && storedTokens.withLock { $0.contains(1) }
             }
             XCTAssertTrue(enteredAndStored)
@@ -2418,7 +2419,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
             _ = runner.shutdown()
 
-            let cancelledAtOnce = await waitUntil(timeoutSeconds: 1.0) {
+            let cancelledAtOnce = await waitUntil(timeoutSeconds: 15.0) {
                 signaling.wasCancelledNonStop(token: 1) && signaling.hasFinishedNonStop(token: 1)
             }
             XCTAssertTrue(cancelledAtOnce, "Quit (shutdown) must cancel the hanging reconcile task in the runner at once")
@@ -2443,7 +2444,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
                 storedTokens.withLock { _ = $0.insert(token) }
             })
             runner?.sendSync(.boot(47_611))
-            let enteredAndStored = await waitUntil(timeoutSeconds: 2.0) {
+            let enteredAndStored = await waitUntil(timeoutSeconds: 15.0) {
                 signaling.hasEnteredNonStop(token: 1) && storedTokens.withLock { $0.contains(1) }
             }
             XCTAssertTrue(enteredAndStored)
@@ -2451,7 +2452,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
             runner = nil
 
-            let cancelledOnDeinit = await waitUntil(timeoutSeconds: 1.0) {
+            let cancelledOnDeinit = await waitUntil(timeoutSeconds: 15.0) {
                 signaling.wasCancelledNonStop(token: 1) && signaling.hasFinishedNonStop(token: 1)
             }
             XCTAssertTrue(cancelledOnDeinit, "Runner invalidation on deinit must cancel the hanging reconcile task at once")
@@ -2522,7 +2523,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         runner.sendSync(.boot(47_611))
 
-        let pausedBetweenReserveAndStore = await waitUntil(timeoutSeconds: 2.0) {
+        let pausedBetweenReserveAndStore = await waitUntil(timeoutSeconds: 15.0) {
             gateState.withLock { $0.entered } && signaling.hasEnteredNonStop(token: 1)
         }
         XCTAssertTrue(pausedBetweenReserveAndStore)
@@ -2543,7 +2544,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         // Release consumer loop to run the store check.
         releaseGate()
 
-        let cancelledAndFinished = await waitUntil(timeoutSeconds: 1.0) {
+        let cancelledAndFinished = await waitUntil(timeoutSeconds: 15.0) {
             afterStoreSnapshot.withLock { $0.fired }
                 && signaling.wasCancelledNonStop(token: 1)
                 && signaling.hasFinishedNonStop(token: 1)
@@ -2554,7 +2555,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         XCTAssertEqual(snap.countAtAfterStore, 0, "Task cancelled at store time must never be stored in activeListenTasks")
         XCTAssertTrue(snap.cancelledAtAfterStore, "Store check itself must cancel the task before subsequent stream commands")
 
-        let stopObserved = await waitUntil(timeoutSeconds: 1.0) {
+        let stopObserved = await waitUntil(timeoutSeconds: 15.0) {
             signaling.observedStopTokens.contains(2)
         }
         XCTAssertTrue(stopObserved)
@@ -2616,7 +2617,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
             )
 
             runner.sendSync(.boot(47_611))
-            let finishedBeforeStore = await waitUntil(timeoutSeconds: 2.0) {
+            let finishedBeforeStore = await waitUntil(timeoutSeconds: 15.0) {
                 gateState.withLock { $0.entered }
                     && signaling.hasFinishedNonStop(token: 1)
                     && runner.testingActiveListenTaskCount == 0
@@ -2624,7 +2625,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
             XCTAssertTrue(finishedBeforeStore, "Task should finish and remove its reservation while store is paused")
 
             releaseGate()
-            let afterStoreDone = await waitUntil(timeoutSeconds: 1.0) {
+            let afterStoreDone = await waitUntil(timeoutSeconds: 15.0) {
                 storedTokens.withLock { $0.contains(1) }
             }
             XCTAssertTrue(afterStoreDone)
@@ -2661,7 +2662,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
                 await signaling.waitUntilFinished(token: expectedToken)
             }
 
-            let drained = await waitUntil(timeoutSeconds: 2.0) {
+            let drained = await waitUntil(timeoutSeconds: 15.0) {
                 lastStoredToken.withLock { $0 >= 1_000 } && runner.testingActiveListenTaskCount == 0
             }
             XCTAssertTrue(drained)
@@ -2694,7 +2695,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         })
 
         runner.sendSync(.boot(47_611))
-        let firstRunning = await waitUntil(timeoutSeconds: 2.0) {
+        let firstRunning = await waitUntil(timeoutSeconds: 15.0) {
             signaling.hasEnteredNonStop(token: 1) && storedTokens.withLock { $0.contains(1) }
         }
         XCTAssertTrue(firstRunning)
@@ -2702,7 +2703,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         // Newer non-stop replacement arrives while token 1 is hanging.
         runner.sendSync(.pathChanged)
-        let secondRunning = await waitUntil(timeoutSeconds: 2.0) {
+        let secondRunning = await waitUntil(timeoutSeconds: 15.0) {
             signaling.hasEnteredNonStop(token: 2) && storedTokens.withLock { $0.contains(2) }
         }
         XCTAssertTrue(secondRunning)
@@ -2712,7 +2713,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         // Sleep cancels BOTH tracked tasks at once.
         runner.sendSync(.sleep)
-        let bothCancelled = await waitUntil(timeoutSeconds: 1.0) {
+        let bothCancelled = await waitUntil(timeoutSeconds: 15.0) {
             signaling.wasCancelledNonStop(token: 1)
                 && signaling.hasFinishedNonStop(token: 1)
                 && signaling.wasCancelledNonStop(token: 2)
@@ -2720,7 +2721,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         }
         XCTAssertTrue(bothCancelled, "Sleep must cancel both tracked non-stop reconcile tasks at once")
 
-        let stopObserved = await waitUntil(timeoutSeconds: 1.0) {
+        let stopObserved = await waitUntil(timeoutSeconds: 15.0) {
             signaling.observedStopTokens.contains(3)
         }
         XCTAssertTrue(stopObserved)
@@ -2790,7 +2791,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
             }
         }
         XCTAssertEqual(connectRC, 0)
-        let droppedAfterTimeout = await waitUntil(timeoutSeconds: 1.5) { server.activeClientCount == 0 }
+        let droppedAfterTimeout = await waitUntil(timeoutSeconds: 15.0) { server.activeClientCount == 0 }
         XCTAssertTrue(droppedAfterTimeout, "Idle client must be disconnected after ioTimeoutSeconds")
 
         // 4. Screenshot path validator restricts outputs strictly inside designated directory.
@@ -2835,7 +2836,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         XCTAssertEqual(shutConnRC, 0)
         let reqBytes = Array("{\"cmd\":\"ping\"}\n".utf8)
         _ = reqBytes.withUnsafeBufferPointer { Darwin.write(clientFD, $0.baseAddress!, $0.count) }
-        let enteredHandler = await waitUntil(timeoutSeconds: 2.0) { handlerEntered.withLock { $0 } }
+        let enteredHandler = await waitUntil(timeoutSeconds: 15.0) { handlerEntered.withLock { $0 } }
         XCTAssertTrue(enteredHandler)
 
         // Stop server while client task is still alive inside handler: FD remains registered until task exits!
@@ -2844,7 +2845,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         // Resume handler: task observes cancellation, exits, unregisters, and performs sole close.
         releaseHandler.withLock { c -> CheckedContinuation<Void, Never>? in let v = c; c = nil; return v }?.resume()
-        let closedByTask = await waitUntil(timeoutSeconds: 2.0) { shutServer.activeClientCount == 0 }
+        let closedByTask = await waitUntil(timeoutSeconds: 15.0) { shutServer.activeClientCount == 0 }
         XCTAssertTrue(closedByTask, "Client task must perform sole final close and unregister")
     }
     #endif
@@ -2879,10 +2880,10 @@ final class ReceiverEffectRunnerTests: XCTestCase {
             writerDone.signal()
         }
 
-        // Wait until first 4096-frame analysis buffer is published.
-        let deadline = Date().addingTimeInterval(2.0)
+        // Wait until at least 6 analysis buffers are observed AND the writer has lapped the triple buffer.
+        let deadline = Date().addingTimeInterval(15.0)
         var observedPitches: [Double] = []
-        while Date() < deadline && observedPitches.count < 6 {
+        while Date() < deadline && (observedPitches.count < 6 || probe.droppedAnalysisBuffers == 0) {
             // Artificially deschedule reader for 20 ms while holding the claimed slot;
             // producer blasts thousands of frames (>100 ms worth) concurrently and must never overwrite it!
             if let pitch = probe.computeDominantPitchHz(sampleRate: 48_000, testingMidReadDelayMs: 20) {
@@ -2893,7 +2894,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         }
 
         stopWriter.withLock { $0 = true }
-        XCTAssertEqual(writerDone.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(writerDone.wait(timeout: .now() + .seconds(15)), .success)
 
         XCTAssertGreaterThanOrEqual(observedPitches.count, 5)
         for pitch in observedPitches {
@@ -3382,8 +3383,11 @@ final class ReceiverEffectRunnerTests: XCTestCase {
     func testMacTerminationCoordinatorNormalUnblockedCompletesPromptly() {
         let exp = expectation(description: "normal shutdown completes")
         var finishCount = 0
+        // Normal unblocked shutdown spawns a thread + Task + MainActor hop; widen deadline on slow
+        // shared CI runners (SKYMIC_SLOW_MACHINE=1) while keeping strict 500 ms locally.
+        let deadlineMs: UInt64 = Self.isSlowMachine ? 5_000 : 500
         let coord = MacTerminationCoordinator(
-            deadlineMs: 500,
+            deadlineMs: deadlineMs,
             hooks: .init(
                 shutdownRunner: { ReceiverShutdownTokens(listenerToken: 11, outputStopToken: 42) },
                 stopOutput: { _ in },
@@ -3397,7 +3401,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
             exp.fulfill()
         })
         XCTAssertFalse(immediate, "Must return .terminateLater promptly")
-        wait(for: [exp], timeout: 2.0)
+        wait(for: [exp], timeout: 15.0)
         XCTAssertFalse(coord.didTimeOut)
         XCTAssertTrue(coord.beginShutdown(onMainBeforeBackground: {}, onFinished: { finishCount += 1 }), "Subsequent call after finish returns .terminateNow")
         XCTAssertEqual(finishCount, 1)
@@ -3429,11 +3433,15 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         })
         let callMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
         XCTAssertFalse(immediate)
-        XCTAssertLessThan(callMs, 200.0, "MainActor must return .terminateLater without waiting for blocked runner")
-        wait(for: [exp], timeout: 2.0)
+        // Non-joining return & deadline bounds: strict locally, widened on SKYMIC_SLOW_MACHINE=1
+        // (still strictly below the 8 s semaphore block, and `unblock` stays held until defer).
+        let maxCallMs = Self.isSlowMachine ? 2_000.0 : 200.0
+        let maxElapsedMs = Self.isSlowMachine ? 6_000.0 : 2_000.0
+        XCTAssertLessThan(callMs, maxCallMs, "MainActor must return .terminateLater without waiting for blocked runner")
+        wait(for: [exp], timeout: 15.0)
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
         XCTAssertTrue(coord.didTimeOut)
-        XCTAssertLessThan(elapsedMs, 2_000.0, "Blocked runner must terminate at deadline without joining 8s block")
+        XCTAssertLessThan(elapsedMs, maxElapsedMs, "Blocked runner must terminate at deadline without joining 8s block")
         XCTAssertEqual(finishCount, 1)
     }
 
@@ -3458,10 +3466,12 @@ final class ReceiverEffectRunnerTests: XCTestCase {
             finishCount += 1
             exp.fulfill()
         }))
-        wait(for: [exp], timeout: 2.0)
+        wait(for: [exp], timeout: 15.0)
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
         XCTAssertTrue(coord.didTimeOut)
-        XCTAssertLessThan(elapsedMs, 2_000.0, "Blocked output stop must terminate at deadline without joining 8s block")
+        // Deadline bound: strict 2 s locally, widened to 6 s on SKYMIC_SLOW_MACHINE=1 (still < 8 s block).
+        let maxElapsedMs = Self.isSlowMachine ? 6_000.0 : 2_000.0
+        XCTAssertLessThan(elapsedMs, maxElapsedMs, "Blocked output stop must terminate at deadline without joining 8s block")
         XCTAssertEqual(finishCount, 1)
     }
 
@@ -3492,10 +3502,12 @@ final class ReceiverEffectRunnerTests: XCTestCase {
             finishCount += 1
             exp.fulfill()
         }))
-        wait(for: [exp], timeout: 2.0)
+        wait(for: [exp], timeout: 15.0)
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
         XCTAssertTrue(coord.didTimeOut)
-        XCTAssertLessThan(elapsedMs, 2_000.0, "Permanently suspended listener must not block deadline")
+        // Deadline bound: strict 2 s locally, widened to 6 s on SKYMIC_SLOW_MACHINE=1 (continuation stays suspended until defer).
+        let maxElapsedMs = Self.isSlowMachine ? 6_000.0 : 2_000.0
+        XCTAssertLessThan(elapsedMs, maxElapsedMs, "Permanently suspended listener must not block deadline")
         XCTAssertEqual(finishCount, 1)
     }
 
@@ -3981,7 +3993,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         // Receiver MUST synchronously publish the authoritative active revision BEFORE admitting the Offer,
         // so ReceiverMachine accepts the Offer and commits a signed Answer (NOT RejectPlain.notRecognised)!
-        let gotReply = await waitUntil(timeoutSeconds: 3.0) {
+        let gotReply = await waitUntil(timeoutSeconds: 15.0) {
             conn.recordedWrites.contains {
                 $0.rawType == FrameType.answer.rawValue || $0.rawType == FrameType.rejectPlain.rawValue
             }
@@ -4046,7 +4058,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
 
         // Recover Keychain: serialized retry task must publish peerRevision automatically without any incoming Offer!
         store.setFailLoads(false)
-        let autoPublished = await waitUntil(timeoutSeconds: 2.0) {
+        let autoPublished = await waitUntil(timeoutSeconds: 15.0) {
             published.withLock { $0.last == .some(peerRevision) }
         }
         XCTAssertTrue(autoPublished, "Serialized executor retry must publish active revision once Keychain recovers")
@@ -4324,7 +4336,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         XCTAssertEqual(dismissCount, 0)
 
         // 2. Window closes by itself after the brief success display!
-        let dismissed = await waitUntilMain(timeoutSeconds: 1.0) {
+        let dismissed = await waitUntilMain(timeoutSeconds: 15.0) {
             !coord.isSheetVisible && dismissCount == 1
         }
         XCTAssertTrue(dismissed, "Actual pairing window must auto-dismiss after showing success state")
@@ -4354,7 +4366,7 @@ final class ReceiverEffectRunnerTests: XCTestCase {
         let stagedRev3 = UUID()
         coord.handleStagedPending(codeToken: 3, revision: stagedRev3, replacingDeviceName: nil)
         coord.handlePromoted(revision: stagedRev3, deviceName: "iPad Air")
-        let dismissed2 = await waitUntilMain(timeoutSeconds: 1.0) {
+        let dismissed2 = await waitUntilMain(timeoutSeconds: 15.0) {
             !coord.isSheetVisible && dismissCount == 2
         }
         XCTAssertTrue(dismissed2)

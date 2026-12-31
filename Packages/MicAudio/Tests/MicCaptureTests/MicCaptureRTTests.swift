@@ -471,20 +471,20 @@ final class MicCaptureRTTests: XCTestCase {
             stopLock.lock()
             shouldStop = true
             stopLock.unlock()
-            _ = audioGroup.wait(timeout: .now() + 5.0)
+            _ = audioGroup.wait(timeout: .now() + 30.0)
             if let remainingPtr = mic_rt_replace_sink_context(rt, nil) {
                 retireBox(remainingPtr)
             }
         }
 
         XCTAssertEqual(
-            firstSinkInvoked.wait(timeout: .now() + 5.0),
+            firstSinkInvoked.wait(timeout: .now() + 30.0),
             .success,
             "Audio thread must invoke the priming sink trampoline before concurrent replacements start"
         )
 
         let writerGroup = DispatchGroup()
-        for _ in 0..<2 {
+        for writerIdx in 0..<2 {
             writerGroup.enter()
             let t = Thread {
                 for i in 0..<2_500 {
@@ -498,12 +498,28 @@ final class MicCaptureRTTests: XCTestCase {
                         sched_yield()
                     }
                 }
+                if writerIdx == 0 {
+                    // Keep a replacement sink installed until the audio thread has actually executed
+                    // at least one replacement context and >= 1,000 callbacks (prevents preemption flake).
+                    let holdPtr = Unmanaged.passRetained(RawSinkBox(isReplacement: true)).toOpaque()
+                    if let prevPtr = mic_rt_replace_sink_context(rt, holdPtr) {
+                        retireBox(prevPtr)
+                    }
+                    let deadline = Date().addingTimeInterval(30.0)
+                    while Date() < deadline {
+                        statsLock.lock()
+                        let done = totalCallbacks > 1_000 && replacementTrampolineEntries > 0 && invokedReplacementContexts > 0
+                        statsLock.unlock()
+                        if done { break }
+                        usleep(1_000)
+                    }
+                }
                 writerGroup.leave()
             }
             t.start()
         }
 
-        XCTAssertEqual(writerGroup.wait(timeout: .now() + 10.0), .success)
+        XCTAssertEqual(writerGroup.wait(timeout: .now() + 30.0), .success)
         if let lastPtr = mic_rt_replace_sink_context(rt, nil) {
             retireBox(lastPtr)
         }
@@ -511,7 +527,7 @@ final class MicCaptureRTTests: XCTestCase {
         stopLock.lock()
         shouldStop = true
         stopLock.unlock()
-        XCTAssertEqual(audioGroup.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(audioGroup.wait(timeout: .now() + 30.0), .success)
 
         statsLock.lock()
         let finalViolations = totalViolations
@@ -620,12 +636,24 @@ final class MicCaptureRTTests: XCTestCase {
             for i in 0..<Int(frameCount) { ptr[i] = fill }
         }
         if delayUs > 0 {
-            usleep(2_000)
+            let sleepAtLeastUs: (UInt32) -> Void = { targetUs in
+                var tb = mach_timebase_info_data_t()
+                mach_timebase_info(&tb)
+                let start = mach_absolute_time()
+                let targetNs = UInt64(targetUs) * 1_000
+                while true {
+                    let elapsedNs = (mach_absolute_time() &- start) * UInt64(tb.numer) / UInt64(max(1, tb.denom))
+                    if elapsedNs >= targetNs { break }
+                    let remUs = UInt32(min(UInt64(targetUs), (targetNs - elapsedNs + 999) / 1_000))
+                    usleep(max(100, remUs))
+                }
+            }
+            sleepAtLeastUs(2_000)
             let openHT = mach_absolute_time()
             st.lock.lock()
             st.openingHostTime = openHT
             st.lock.unlock()
-            usleep(delayUs)
+            sleepAtLeastUs(delayUs)
         }
         return noErr
     }

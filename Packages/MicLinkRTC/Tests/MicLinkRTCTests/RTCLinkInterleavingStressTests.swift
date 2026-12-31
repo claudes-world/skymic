@@ -704,6 +704,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
         try autoreleasepool {
             let fanOut = CaptureFanOut(stream: physCap, assumeStreamInitiallyActive: true)
             let router = PlayoutRouter(output: physOut)
+            cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
             weakFanOut = fanOut; weakRouter = router
             weakCapWorker = fanOut.worker; weakPlayWorker = router.worker
             #if DEBUG
@@ -736,6 +737,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
 
             let poisonTag: Int16 = -9999, openTag: Int16 = 4321
             let activeTag = RTAtomicInt32(Int32(poisonTag))
+            let openPushes = RTAtomicInt64(0)
             let stop = RTAtomicInt32(0)
             let playLeaks = RTAtomicInt64(0), playNonZero = RTAtomicInt64(0)
             let rxClosedGate = RTAtomicInt32(1)
@@ -748,9 +750,13 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                 defer { wg.leave() }
                 var buf = [Int16](repeating: 0, count: 480)
                 while stop.load() == 0 {
+                    // Capture hostTime BEFORE reading activeTag so a poisonTag chunk can never be
+                    // stamped with a post-opening timestamp if this thread is preempted mid-loop.
+                    let hostTime = mach_absolute_time()
                     let tag = Int16(truncatingIfNeeded: activeTag.load())
                     for i in 0..<480 { buf[i] = tag }
-                    buf.withUnsafeBufferPointer { installedSink($0.baseAddress!, 480, fmtIn, mach_absolute_time()) }
+                    buf.withUnsafeBufferPointer { installedSink($0.baseAddress!, 480, fmtIn, hostTime) }
+                    if tag == openTag { _ = openPushes.addAndFetch(1) }
                     usleep(1_000)
                 }
             }
@@ -788,15 +794,23 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                 activeTag.store(Int32(poisonTag))
                 usleep(6_000)
 
+                let openBefore = openPushes.load()
                 activeTag.store(Int32(openTag))
-                usleep(2_000)
+                // Wait until the capture thread has completed at least one openTag push so no
+                // in-flight poisonTag push can carry a post-opening timestamp.
+                XCTAssertTrue(waitForCondition { openPushes.load() > openBefore })
                 clockNs.withLock { $0 += 30_000_000 }
                 tx.setGate(true)
                 tx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: Double(cycle + 1), pair: makeGoodPair()))
                 rxClosedGate.store(0)
                 rx.evaluateBoundarySnapshotSyncForTesting(makeSnapshot(timestampUs: Double(cycle + 1), pair: makeGoodPair()))
                 _ = router.route(to: play)
-                usleep(8_000)
+                if cycle == 19 {
+                    // Ensure at least one open-period capture and playout delivery occurred even under pauses.
+                    XCTAssertTrue(waitForCondition { admTx.recordedSamples.contains(openTag) && playNonZero.load() > 0 })
+                } else {
+                    usleep(8_000)
+                }
             }
 
             stop.store(1)
@@ -892,13 +906,13 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     g.enter(); DispatchQueue.global(qos: .default).async { g.leave() }
                     g.enter(); DispatchQueue.global(qos: .userInitiated).async { g.leave() }
                 }
-                _ = g.wait(timeout: .now() + .seconds(5))
+                _ = g.wait(timeout: .now() + .seconds(15))
                 let sem1 = DispatchSemaphore(value: 0)
                 let sem2 = DispatchSemaphore(value: 0)
                 Task { sem1.signal() }
                 Task { sem2.signal() }
-                _ = sem1.wait(timeout: .now() + .seconds(5))
-                _ = sem2.wait(timeout: .now() + .seconds(5))
+                _ = sem1.wait(timeout: .now() + .seconds(15))
+                _ = sem2.wait(timeout: .now() + .seconds(15))
                 tx.close(); rx.close()
             }
             var warmTracker = ReleaseWaitTracker()
@@ -1469,7 +1483,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         freshFetchPkts.store(res.map { Int64($0.inboundAudioPacketsReceived) } ?? -2)
                         freshFetchDone.signal()
                     }
-                    _ = fetchSubmitted.wait(timeout: .now() + .seconds(5))
+                    _ = fetchSubmitted.wait(timeout: .now() + .seconds(15))
                     rx.flushWorkQueueSyncForTesting()
 
                     XCTAssertEqual(coalescer.totalNativeRequests, 1)
@@ -1478,10 +1492,10 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
 
                     coalescer.releaseHeldCollection()
                     if startKind == 1 {
-                        XCTAssertEqual(deadFetchDone.wait(timeout: .now() + .seconds(5)), .success)
+                        XCTAssertEqual(deadFetchDone.wait(timeout: .now() + .seconds(15)), .success)
                         XCTAssertEqual(deadFetchGotNil.load(), 1)
                     }
-                    XCTAssertEqual(freshFetchDone.wait(timeout: .now() + .seconds(5)), .success)
+                    XCTAssertEqual(freshFetchDone.wait(timeout: .now() + .seconds(15)), .success)
                     XCTAssertEqual(coalescer.coalescedOverlapCount, 0)
                     XCTAssertEqual(coalescer.maxConcurrentNative, 1)
                     XCTAssertEqual(rx.maxConcurrentNativeStatsRequestsForTesting, 1)
@@ -1489,7 +1503,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
 
                     if postIsForeign {
                         XCTAssertEqual(freshFetchPkts.load(), -2)
-                        XCTAssertTrue(rx.isClosed)
+                        XCTAssertTrue(waitForCondition { rx.isClosed })
                         XCTAssertEqual(rx.boundaryViolationCount, 1)
                         XCTAssertEqual(rx.receivedAudioPackets, 0)
                     } else {
@@ -1522,7 +1536,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     let release = DispatchSemaphore(value: 0)
                     tx.testingHookBeforeEnqueueRecheckWork = {
                         paused.signal()
-                        _ = release.wait(timeout: .now() + .seconds(5))
+                        _ = release.wait(timeout: .now() + .seconds(15))
                     }
                     let recheckDone = DispatchSemaphore(value: 0)
                     workerA.async {
@@ -1530,7 +1544,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         tx.recheckBoundary()
                         recheckDone.signal()
                     }
-                    XCTAssertEqual(paused.wait(timeout: .now() + .seconds(5)), .success)
+                    XCTAssertEqual(paused.wait(timeout: .now() + .seconds(15)), .success)
 
                     clockNs.withLock { $0 += cacheLifetimeNs + 15_000_000 }
                     tx.triggerPeriodicStatsPollForTesting()
@@ -1538,10 +1552,10 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     XCTAssertFalse(tx.isBoundaryVerified, "iter \(i): polling reverified ahead of pending recheck!")
 
                     release.signal()
-                    XCTAssertEqual(recheckDone.wait(timeout: .now() + .seconds(5)), .success)
+                    XCTAssertEqual(recheckDone.wait(timeout: .now() + .seconds(15)), .success)
                     tx.testingHookBeforeEnqueueRecheckWork = nil
 
-                    XCTAssertEqual(thirdSem.wait(timeout: .now() + .seconds(5)), .success)
+                    XCTAssertEqual(thirdSem.wait(timeout: .now() + .seconds(15)), .success)
                     tx.flushWorkQueueSyncForTesting()
                     tx.injectSupersededInvalidationNoticeForTesting(epoch: tx.currentAuthEpochForTesting)
                     XCTAssertGreaterThanOrEqual(tx.supersededInvalidationDropCountForTesting, 1)
@@ -1579,7 +1593,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         if await tx.fetchStatistics() != nil { fetchOK.store(1) }
                         fetchDone.signal()
                     }
-                    XCTAssertEqual(fetchDone.wait(timeout: .now() + .seconds(5)), .success)
+                    XCTAssertEqual(fetchDone.wait(timeout: .now() + .seconds(15)), .success)
                     XCTAssertEqual(fetchOK.load(), 1)
                     XCTAssertTrue(tx.isBoundaryVerified)
 
@@ -1604,7 +1618,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         tx.injectIceConnectionStateForTesting(.disconnected); tx.flushWorkQueueSyncForTesting()
                         XCTAssertFalse(tx.isBoundaryVerified)
                         tx.injectIceConnectionStateForTesting(.failed); tx.flushWorkQueueSyncForTesting()
-                        XCTAssertTrue(tx.isClosed)
+                        XCTAssertTrue(waitForCondition { tx.isClosed })
                     }
 
                 case 9:
@@ -1642,7 +1656,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                     let (rx, admRx) = try makeCheapReceiver(
                         router: router,
                         clockNs: clockNs,
-                        statsRequestTimeoutNs: dropCompletion ? 2_000_000 : 500_000_000,
+                        statsRequestTimeoutNs: dropCompletion ? 2_000_000 : 15_000_000_000,
                         nativeStatsRequester: { _, completion in
                             _ = nativeCount.addAndFetch(1)
                             reqStarted.signal()
@@ -1664,7 +1678,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                         if await rx.fetchStatistics() != nil { gotSnap1.store(1) }
                         fetchDone1.signal()
                     }
-                    XCTAssertEqual(reqStarted.wait(timeout: .now() + .seconds(5)), .success)
+                    XCTAssertEqual(reqStarted.wait(timeout: .now() + .seconds(15)), .success)
 
                     if dropCompletion {
                         if rng.nextBool() {
@@ -1677,15 +1691,15 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             if await rx.fetchStatistics() != nil { gotSnap2.store(1) }
                             fetchDone2.signal()
                         }
-                        XCTAssertEqual(fetchDone1.wait(timeout: .now() + .seconds(5)), .success)
-                        XCTAssertEqual(fetchDone2.wait(timeout: .now() + .seconds(5)), .success)
+                        XCTAssertEqual(fetchDone1.wait(timeout: .now() + .seconds(15)), .success)
+                        XCTAssertEqual(fetchDone2.wait(timeout: .now() + .seconds(15)), .success)
                         XCTAssertEqual(gotSnap1.load(), 0)
                         XCTAssertEqual(gotSnap2.load(), 0)
-                        XCTAssertTrue(rx.isClosed)
+                        XCTAssertTrue(waitForCondition { rx.isClosed })
                         XCTAssertEqual(closedReasons.withLock { $0 }, [.unavailable])
                         XCTAssertEqual(nativeCount.load(), 1)
                     } else {
-                        XCTAssertEqual(fetchDone1.wait(timeout: .now() + .seconds(5)), .success)
+                        XCTAssertEqual(fetchDone1.wait(timeout: .now() + .seconds(15)), .success)
                         XCTAssertEqual(gotSnap1.load(), 1)
                         XCTAssertFalse(rx.isClosed)
                     }
@@ -1881,7 +1895,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
             ? SystemBoundaryInterfaceChecker()
             : StressBoundaryChecker(valid: true)
 
-        func waitAsync(timeoutSeconds: Double = 8.0, pollMs: UInt64 = 10, _ pred: () -> Bool) async -> Bool {
+        func waitAsync(timeoutSeconds: Double = 20.0, pollMs: UInt64 = 10, _ pred: () -> Bool) async -> Bool {
             let dl = cmic_monotonic_now_ns() &+ UInt64(timeoutSeconds * 1_000_000_000.0)
             while cmic_monotonic_now_ns() < dl {
                 if pred() { return true }
@@ -2088,7 +2102,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
             guard case .success = await sender.applyAnswer(Data(proxiedAnswer.utf8)) else {
                 return false
             }
-            return await waitAsync(timeoutSeconds: 8.0, pollMs: 10) {
+            return await waitAsync(timeoutSeconds: 20.0, pollMs: 10) {
                 (sender.isBoundaryVerified && receiver.isBoundaryVerified && sender.isControlChannelOpen)
                     || sender.isClosed
                     || receiver.isClosed
@@ -2117,16 +2131,18 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
 
             try await {
                 let requireExplicitGate = rng.nextBool()
-                let cfg = RTCLinkConfiguration(
+                var cfg = RTCLinkConfiguration(
                     requireExplicitGate: requireExplicitGate,
                     statsPollIntervalMs: 50,
                     interfaceChecker: interfaceChecker
                 )
-                let rxCfg = RTCLinkConfiguration(
+                cfg.gatherTimeoutSeconds = 15.0
+                var rxCfg = RTCLinkConfiguration(
                     requireExplicitGate: false,
                     statsPollIntervalMs: 50,
                     interfaceChecker: interfaceChecker
                 )
+                rxCfg.gatherTimeoutSeconds = 15.0
 
                 switch scenario {
                 case 0:
@@ -2275,7 +2291,7 @@ final class RTCLinkInterleavingStressTests: XCTestCase {
                             entered.store(1)
                         }
                         let applyTask = Task { await sender.applyAnswer(ans.sdpData) }
-                        _ = await waitAsync(timeoutSeconds: 2.0, pollMs: 1) { entered.load() == 1 }
+                        _ = await waitAsync(timeoutSeconds: 15.0, pollMs: 1) { entered.load() == 1 }
                         sender.recheckBoundary()
                         sender.close(reason: .cancelled)
                         _ = await applyTask.value

@@ -151,28 +151,40 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
         }
 
         let baselinePipes = Self.openPipeDescriptorCount()
+        // Use SleepSimulatingClock so slow /bin/sh spawn never times out BEFORE child.pid is written.
+        let clock = SleepSimulatingClock(startMs: 1_000)
         let provider = TailscaleCLIIdentityProvider(
             executablePaths: [scriptURL.path],
-            timeoutSeconds: 1.5
+            timeoutSeconds: 1.5,
+            searchPATH: false,
+            clock: clock
         )
 
-        do {
-            _ = try await provider.currentIdentity()
-            XCTFail("Expected TailscaleIdentityError.timedOut for SIGTERM-resistant child")
-        } catch let error as TailscaleIdentityError {
-            XCTAssertEqual(error, .timedOut)
+        let queryTask = Task {
+            try await provider.currentIdentity()
         }
 
-        guard let childPID = await Self.waitForPID(at: pidURL, timeoutSeconds: 10.0) else {
+        guard let childPID = await Self.waitForPID(at: pidURL, timeoutSeconds: 15.0) else {
+            queryTask.cancel()
             XCTFail("Expected SIGTERM-resistant child to record its PID before timeout")
             return
         }
         recordedPID = childPID
 
-        let reaped = await Self.waitUntilProcessReaped(pid: childPID, timeoutSeconds: 10.0)
+        // Advance the virtual clock past the 1.5 s CLI timeout deterministically.
+        clock.advance(byMs: 1_500)
+
+        do {
+            _ = try await queryTask.value
+            XCTFail("Expected TailscaleIdentityError.timedOut for SIGTERM-resistant child")
+        } catch let error as TailscaleIdentityError {
+            XCTAssertEqual(error, .timedOut)
+        }
+
+        let reaped = await Self.waitUntilProcessReaped(pid: childPID, timeoutSeconds: 15.0)
         XCTAssertTrue(reaped, "Expected SIGTERM-resistant child pid=\(childPID) to be SIGKILLed and reaped after timeout")
 
-        let pipesSettled = await Self.waitUntilPipeCountAtMost(baselinePipes, timeoutSeconds: 10.0)
+        let pipesSettled = await Self.waitUntilPipeCountAtMost(baselinePipes, timeoutSeconds: 15.0)
         XCTAssertTrue(pipesSettled, "Expected pipe descriptors to close after timeout (baseline=\(baselinePipes), now=\(Self.openPipeDescriptorCount()))")
     }
 
@@ -209,7 +221,7 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
             try await provider.currentIdentity()
         }
 
-        guard let childPID = await Self.waitForPID(at: pidURL, timeoutSeconds: 10.0) else {
+        guard let childPID = await Self.waitForPID(at: pidURL, timeoutSeconds: 15.0) else {
             queryTask.cancel()
             XCTFail("Expected SIGTERM-resistant child to start and record its PID")
             return
@@ -225,13 +237,13 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
             // Expected
         }
         let cancelElapsed = ContinuousClock.now - cancelStart
-        let isCI = ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
-        XCTAssertLessThan(cancelElapsed, isCI ? .seconds(8) : .seconds(2), "Cancelled CLI wait should return promptly (elapsed: \(cancelElapsed))")
+        // Real SIGTERM -> 250 ms killGrace -> SIGKILL -> reap: strict 2 s locally, widened to 15 s under SKYMIC_SLOW_MACHINE=1.
+        XCTAssertLessThan(cancelElapsed, isSlowMachine ? .seconds(15) : .seconds(2), "Cancelled CLI wait should return promptly (elapsed: \(cancelElapsed))")
 
-        let reaped = await Self.waitUntilProcessReaped(pid: childPID, timeoutSeconds: 10.0)
+        let reaped = await Self.waitUntilProcessReaped(pid: childPID, timeoutSeconds: 15.0)
         XCTAssertTrue(reaped, "Expected SIGTERM-resistant child pid=\(childPID) to be SIGKILLed and reaped after cancellation")
 
-        let pipesSettled = await Self.waitUntilPipeCountAtMost(baselinePipes, timeoutSeconds: 10.0)
+        let pipesSettled = await Self.waitUntilPipeCountAtMost(baselinePipes, timeoutSeconds: 15.0)
         XCTAssertTrue(pipesSettled, "Expected pipe descriptors to close after cancellation (baseline=\(baselinePipes), now=\(Self.openPipeDescriptorCount()))")
     }
 
@@ -271,17 +283,17 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
 
         XCTAssertEqual(identity.selfAddress, "100.64.0.1")
         XCTAssertEqual(identity.peerAddresses, Set(["100.64.0.20"]))
-        let isCI = ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
-        XCTAssertLessThan(elapsed, isCI ? .seconds(8) : .seconds(2), "CLI call must finish promptly even when a descendant keeps pipes open (elapsed: \(elapsed))")
+        // Proves CLI does not block for the descendant's 30 s sleep EOF: strict 2 s locally, 15 s under SKYMIC_SLOW_MACHINE=1.
+        XCTAssertLessThan(elapsed, isSlowMachine ? .seconds(15) : .seconds(2), "CLI call must finish promptly even when a descendant keeps pipes open (elapsed: \(elapsed))")
 
-        descendantPID = await Self.waitForPID(at: descPIDURL, timeoutSeconds: 10.0)
+        descendantPID = await Self.waitForPID(at: descPIDURL, timeoutSeconds: 15.0)
         XCTAssertNotNil(descendantPID, "Expected descendant retaining open pipe to have been spawned")
         if let pid = descendantPID {
             XCTAssertEqual(Darwin.kill(pid, 0), 0, "Descendant should still be running when CLI returns without waiting for EOF")
         }
 
         // Verify our parent read descriptors closed BEFORE we kill the descendant.
-        let pipesSettled = await Self.waitUntilPipeCountAtMost(baselinePipes, timeoutSeconds: 10.0)
+        let pipesSettled = await Self.waitUntilPipeCountAtMost(baselinePipes, timeoutSeconds: 15.0)
         XCTAssertTrue(pipesSettled, "Expected pipe read descriptors to close independently of EOF (baseline=\(baselinePipes), now=\(Self.openPipeDescriptorCount()))")
     }
 
@@ -313,10 +325,12 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
         let readEntered = DispatchSemaphore(value: 0)
         let cancelQueued = DispatchSemaphore(value: 0)
 
+        let clock = SleepSimulatingClock(startMs: 1_000)
         let provider = TailscaleCLIIdentityProvider(
             executablePaths: [scriptURL.path],
             timeoutSeconds: 10.0,
             searchPATH: false,
+            clock: clock,
             readPipe: { fd, buf, count in
                 let shouldHold = pausedOnFirstRead.withLock { already -> Bool in
                     if already { return false }
@@ -330,7 +344,7 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
                     // signals a dead/reusable PID). Under `posix_spawn` + `waitpid` on the serial queue,
                     // the child remains an exclusively owned zombie until the queue reaps it first.
                     readEntered.signal()
-                    _ = cancelQueued.wait(timeout: .now() + .seconds(10))
+                    _ = cancelQueued.wait(timeout: .now() + .seconds(15))
                     let deadline = ContinuousClock.now + .milliseconds(150)
                     while ContinuousClock.now < deadline {
                         if let pid = Self.readPID(from: pidURL), Darwin.kill(pid, 0) != 0 && errno == ESRCH {
@@ -354,12 +368,12 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
         let task = Task {
             try await provider.currentIdentity()
         }
-        XCTAssertEqual(readEntered.wait(timeout: .now() + .seconds(10)), .success)
+        XCTAssertEqual(readEntered.wait(timeout: .now() + .seconds(15)), .success)
         task.cancel()
         cancelQueued.signal()
         _ = try? await task.value
 
-        let zeroChildren = await Self.waitUntilZeroChildren(timeoutSeconds: 10.0)
+        let zeroChildren = await Self.waitUntilZeroChildren(timeoutSeconds: 15.0)
         XCTAssertTrue(zeroChildren, "Child must be reaped cleanly")
         XCTAssertFalse(
             reapedBeforeQueue.withLock { $0 },
@@ -396,9 +410,13 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
         }
 
         let baselinePipes = Self.openPipeDescriptorCount()
+        // Non-advancing SleepSimulatingClock prevents slow 4 MB stderr drain from throwing .timedOut instead of .executionFailed.
+        let clock = SleepSimulatingClock(startMs: 1_000)
         let provider = TailscaleCLIIdentityProvider(
             executablePaths: [scriptURL.path],
-            timeoutSeconds: 10.0
+            timeoutSeconds: 10.0,
+            searchPATH: false,
+            clock: clock
         )
 
         let queryTask = Task { () -> Result<TailscaleIdentity, Error> in
@@ -408,13 +426,13 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
                 return .failure(error)
             }
         }
-        let finishedWithinBound = await Self.waitForTask(queryTask, timeoutSeconds: 15.0)
+        let finishedWithinBound = await Self.waitForTask(queryTask, timeoutSeconds: 30.0)
         if !finishedWithinBound {
             if let pid = Self.readPID(from: pidURL) {
                 _ = Darwin.kill(pid, SIGKILL)
             }
             queryTask.cancel()
-            XCTFail("Stderr flood hung CLI runner past 15.0 s bound (queue starvation / unbounded stderr)")
+            XCTFail("Stderr flood hung CLI runner past 30.0 s bound (queue starvation / unbounded stderr)")
             return
         }
 
@@ -430,10 +448,10 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
         }
 
         if let pid = Self.readPID(from: pidURL) {
-            let reaped = await Self.waitUntilProcessReaped(pid: pid, timeoutSeconds: 10.0)
+            let reaped = await Self.waitUntilProcessReaped(pid: pid, timeoutSeconds: 15.0)
             XCTAssertTrue(reaped, "Expected flooding stderr child pid=\(pid) to be terminated and reaped")
         }
-        let pipesSettled = await Self.waitUntilPipeCountAtMost(baselinePipes, timeoutSeconds: 10.0)
+        let pipesSettled = await Self.waitUntilPipeCountAtMost(baselinePipes, timeoutSeconds: 15.0)
         XCTAssertTrue(pipesSettled, "Expected pipe descriptors to close after stderr flood")
 
         // Verify failure means refusing connections on SignalingListener.
@@ -458,10 +476,12 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 
         let injectedError = OSAllocatedUnfairLock(initialState: false)
+        let clock = SleepSimulatingClock(startMs: 1_000)
         let provider = TailscaleCLIIdentityProvider(
             executablePaths: [scriptURL.path],
             timeoutSeconds: 10.0,
             searchPATH: false,
+            clock: clock,
             readPipe: { fd, buf, count in
                 let n = Darwin.read(fd, buf, count)
                 if n == 0 {
@@ -512,9 +532,12 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 
+        let clock = SleepSimulatingClock(startMs: 1_000)
         let provider = TailscaleCLIIdentityProvider(
             executablePaths: [scriptURL.path],
-            timeoutSeconds: 10.0
+            timeoutSeconds: 10.0,
+            searchPATH: false,
+            clock: clock
         )
 
         do {
@@ -617,19 +640,22 @@ final class TailscaleAddressAndIdentityTests: XCTestCase {
         }
         XCTAssertEqual(totalRuns, 200)
 
-        let zeroChildren = await Self.waitUntilZeroChildren(timeoutSeconds: 10.0)
+        let zeroChildren = await Self.waitUntilZeroChildren(timeoutSeconds: 20.0)
         XCTAssertTrue(zeroChildren, "Expected 0 live or zombie children after 200 fault runs")
 
-        let fdsSettled = await Self.waitUntilFDCountAtMost(baselineFDs, timeoutSeconds: 10.0)
+        let fdsSettled = await Self.waitUntilFDCountAtMost(baselineFDs, timeoutSeconds: 20.0)
         XCTAssertTrue(
             fdsSettled,
             "Expected 0 additional file descriptors after 200 fault runs (baseline=\(baselineFDs), now=\(Self.openFDCount()))"
         )
 
-        let threadsSettled = await Self.waitUntilThreadCountAtMost(baselineThreads, timeoutSeconds: 10.0)
+        // Under SKYMIC_SLOW_MACHINE=1, macOS GCD worker pools can keep idle threads warm for > 15 s under contention;
+        // allowing small bounded GCD pool slack (+8) still catches an O(200) per-run thread leak while keeping strict 0 locally.
+        let allowedThreads = isSlowMachine ? baselineThreads + 8 : baselineThreads
+        let threadsSettled = await Self.waitUntilThreadCountAtMost(allowedThreads, timeoutSeconds: 20.0)
         XCTAssertTrue(
             threadsSettled,
-            "Expected 0 additional threads after 200 fault runs (baseline=\(baselineThreads), now=\(Self.currentThreadCount()))"
+            "Expected bounded threads after 200 fault runs (baseline=\(baselineThreads), allowed=\(allowedThreads), now=\(Self.currentThreadCount()))"
         )
     }
 

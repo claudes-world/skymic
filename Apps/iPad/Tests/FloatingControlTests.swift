@@ -476,7 +476,7 @@ private final class ConnectedFloatingHarness {
     }
 
     func waitUntilMain(
-        timeoutSeconds: TimeInterval = 3.0,
+        timeoutSeconds: TimeInterval = 15.0,
         _ predicate: @MainActor () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -501,7 +501,7 @@ private final class ConnectedFloatingHarness {
 
     func assertEventually(
         _ message: String = "Timed out waiting for expected state",
-        timeoutSeconds: TimeInterval = 3.0,
+        timeoutSeconds: TimeInterval = 15.0,
         file: StaticString = #filePath,
         line: UInt = #line,
         _ predicate: @MainActor () -> Bool
@@ -1952,7 +1952,7 @@ final class FloatingControlTests: XCTestCase {
             controller.simulateSuspensionObserverCallbackForTesting(false)
             partADone.signal()
         }
-        XCTAssertEqual(partADone.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(partADone.wait(timeout: .now() + 15.0), .success)
 
         clockNs += 5_000_000
         controller.simulatePiPWillStopForTesting()
@@ -2002,7 +2002,7 @@ final class FloatingControlTests: XCTestCase {
             controllerB.simulateSuspensionObserverCallbackForTesting(false)
             partBDone.signal()
         }
-        XCTAssertEqual(partBDone.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(partBDone.wait(timeout: .now() + 15.0), .success)
 
         controllerB.simulatePiPSetPlayingForTesting(true)
         XCTAssertTrue(muteRequestsB.isEmpty)
@@ -2019,7 +2019,7 @@ final class FloatingControlTests: XCTestCase {
             controllerB.simulateSuspensionObserverCallbackForTesting(false)
             partCDone.signal()
         }
-        XCTAssertEqual(partCDone.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(partCDone.wait(timeout: .now() + 15.0), .success)
         controllerB.simulatePiPSetPlayingForTesting(true)
         XCTAssertTrue(muteRequestsB.isEmpty)
         XCTAssertTrue(controllerB.isUnmuteArmed)
@@ -2670,9 +2670,11 @@ final class FloatingControlTests: XCTestCase {
             XCTAssertFalse(createdController.hasAnyActiveKVOObservationForTesting, "All KVO observations must invalidate once AVKit reports stop")
             XCTAssertNil(createdController.pipControllerForTesting, "Internal pipController reference must be cleared once AVKit reports stop")
         }
-        // Drain one main-runloop turn so any autoreleased UIKit/AVKit references finish releasing.
+        // Wait for autoreleased UIKit/AVKit references to release across runloop turns.
         await Task.yield()
-        try await Task.sleep(for: .milliseconds(50))
+        _ = await h.waitUntilMain(timeoutSeconds: 15.0) {
+            weakController == nil && weakAVKitController == nil
+        }
         XCTAssertNil(h.composer.floatingControl, "Disabling option must release FloatingControlController")
         XCTAssertNil(weakController, "FloatingControlController must deallocate when AVKit reports stop")
         XCTAssertNil(weakAVKitController, "Created AVPictureInPictureController must deallocate when AVKit reports stop")
@@ -2732,7 +2734,7 @@ final class FloatingControlTests: XCTestCase {
             XCTAssertNil(floating.onRequestMuted)
         }
         await Task.yield()
-        try await Task.sleep(for: .milliseconds(50))
+        _ = await h.waitUntilMain(timeoutSeconds: 15.0) { weakRetiring1 == nil }
         XCTAssertNil(weakRetiring1, "Retiring controller must deallocate once AVKit reports stop")
 
         // 2. Muted + window open (eligible for 1-tap Play) -> option switched OFF -> immediate Play is REFUSED!
@@ -2759,7 +2761,7 @@ final class FloatingControlTests: XCTestCase {
             floating.simulatePiPDidStopForTesting()
         }
         await Task.yield()
-        try await Task.sleep(for: .milliseconds(50))
+        _ = await h.waitUntilMain(timeoutSeconds: 15.0) { weakRetiring2 == nil }
         XCTAssertNil(weakRetiring2)
 
         // 3. Unmuted + window open -> option switched OFF -> NO Pause, only willStop + didStop -> stays unmuted!
@@ -2784,7 +2786,7 @@ final class FloatingControlTests: XCTestCase {
             XCTAssertFalse(h.capture.muted)
         }
         await Task.yield()
-        try await Task.sleep(for: .milliseconds(50))
+        _ = await h.waitUntilMain(timeoutSeconds: 15.0) { weakRetiring3 == nil }
         XCTAssertNil(weakRetiring3)
     }
 
@@ -3475,15 +3477,24 @@ final class FloatingControlTests: XCTestCase {
             fmt.scale = 2.0
             fmt.opaque = true
             let imgRenderer = UIGraphicsImageRenderer(size: shot.size, format: fmt)
-            let image = imgRenderer.image { _ in
+            let renderDeadline = Date().addingTimeInterval(5.0)
+            var image = imgRenderer.image { _ in
                 hosting.view.drawHierarchy(in: CGRect(origin: .zero, size: shot.size), afterScreenUpdates: true)
+            }
+            var data = try XCTUnwrap(image.pngData())
+            while data.count <= 5_000 && Date() < renderDeadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                hosting.view.layoutIfNeeded()
+                image = imgRenderer.image { _ in
+                    hosting.view.drawHierarchy(in: CGRect(origin: .zero, size: shot.size), afterScreenUpdates: true)
+                }
+                data = try XCTUnwrap(image.pngData())
             }
 
             hosting.willMove(toParent: nil)
             hosting.view.removeFromSuperview()
             hosting.removeFromParent()
 
-            let data = try XCTUnwrap(image.pngData())
             XCTAssertGreaterThan(data.count, 5_000, "Shot \(shot.filename) unexpectedly small")
             try data.write(to: outputDir.appendingPathComponent(shot.filename), options: .atomic)
         }

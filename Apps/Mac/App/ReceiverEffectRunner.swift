@@ -112,6 +112,12 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
 
     // All mutable state below is accessed strictly on `runnerQueue`.
     var machine: ReceiverMachine
+    #if DEBUG
+    private let debugMutedAudioMonitorTicks = OSAllocatedUnfairLock<Int>(initialState: 0)
+    var debugMutedAudioMonitorTickCount: Int {
+        debugMutedAudioMonitorTicks.withLock { $0 }
+    }
+    #endif
     var links: [UUID: ActiveLinkEntry] = [:]
     var isShutDown: Bool = false
     private var runnerGeneration: UInt64 = 0
@@ -1105,6 +1111,9 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
             if becameContradicted {
                 self.publishSnapshotLocked(nowMs: nowMs)
             }
+            #if DEBUG
+            self.debugMutedAudioMonitorTicks.withLock { $0 += 1 }
+            #endif
         }
         mutedAudioCheckTimer = timer
         mutedAudioCheckTimerIntervalMs = clampedMs
@@ -1126,6 +1135,9 @@ public final class ReceiverEffectRunner: @unchecked Sendable {
             } else if self.shouldMonitorMutedAudioContradictionLocked && self.mutedAudioCheckTimer == nil {
                 self.armMutedAudioRepeatingMonitorLocked(intervalMs: Self.mutedAudioWatchPollIntervalMs)
             }
+            #if DEBUG
+            self.debugMutedAudioMonitorTicks.withLock { $0 += 1 }
+            #endif
         }
         mutedAudioCheckTimer = timer
         mutedAudioCheckTimerIntervalMs = 0

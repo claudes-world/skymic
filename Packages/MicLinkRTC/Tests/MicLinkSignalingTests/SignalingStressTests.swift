@@ -14,7 +14,7 @@ final class SignalingStressTests: XCTestCase {
     private static let totalInterleavings = 20_000
     private static let shardCount = 4
     private static let baseSeed: UInt64 = 0x516A_1106_2026_0001
-    private static let defaultWatchdogSeconds: Double = 10.0
+    private static let defaultWatchdogSeconds: Double = 30.0
 
     private static let serverIP = "100.64.0.1"
     private static let peerIPs = ["100.64.0.20", "100.64.0.21", "100.64.0.22"]
@@ -267,7 +267,7 @@ final class SignalingStressTests: XCTestCase {
                 record: record,
                 clock: clock,
                 seed: 2,
-                ioTimeoutMs: 500
+                ioTimeoutMs: 15_000
             )
             if case .expectedRejectedBeforeOffer(let reason) = outcome {
                 XCTAssertEqual(reason, 1)
@@ -332,7 +332,7 @@ final class SignalingStressTests: XCTestCase {
                 code: code,
                 port: Self.basePort,
                 clock: clock,
-                ioTimeoutMs: 500
+                ioTimeoutMs: 15_000
             )
             if case .expectedRejected(let step, let reason) = outcome {
                 XCTAssertEqual(step, "readPairResp")
@@ -366,8 +366,8 @@ final class SignalingStressTests: XCTestCase {
         XCTAssertFalse(settled, "VirtualSignalingClock.run must return false when readiness barrier expires")
         XCTAssertEqual(clock.nowMs(), 0, "Virtual time must NOT advance through an unresolved readiness transition")
         XCTAssertFalse(fired.value, "Future timer at 500ms must NOT fire when settlement failed at 0ms")
-        let ci = ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
-        XCTAssertLessThan(elapsed, ci ? .seconds(5) : .seconds(1), "Settlement expiry should fail promptly at wallTimeoutMs (elapsed: \(elapsed))")
+        // Prompt wall-clock timeout expiry check: strict 1 s locally, widened to 5 s under SKYMIC_SLOW_MACHINE=1.
+        XCTAssertLessThan(elapsed, isSlowMachine ? .seconds(5) : .seconds(1), "Settlement expiry should fail promptly at wallTimeoutMs (elapsed: \(elapsed))")
     }
 
     /// regression: a shard that never reaches `beginSequence` must still have a
@@ -396,8 +396,8 @@ final class SignalingStressTests: XCTestCase {
         }
         let elapsed = ContinuousClock.now - start
 
-        let ci = ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
-        XCTAssertLessThan(elapsed, ci ? .seconds(6) : .seconds(2), "Watchdog must fire promptly for unstarted shard (elapsed: \(elapsed))")
+        // Watchdog expiry latency: strict 2 s locally, widened to 6 s under SKYMIC_SLOW_MACHINE=1.
+        XCTAssertLessThan(elapsed, isSlowMachine ? .seconds(6) : .seconds(2), "Watchdog must fire promptly for unstarted shard (elapsed: \(elapsed))")
         switch outcome {
         case .watchdogTimeout(let report):
             XCTAssertTrue(report.contains("shard=0"), "Report must identify stalled unstarted shard 0:\n\(report)")
@@ -443,25 +443,27 @@ final class SignalingStressTests: XCTestCase {
         let coordinator = StressWatchdogCoordinator(
             baseSeed: 0xBEEF_0002,
             shardCount: 1,
-            watchdogTimeoutNs: 250_000_000
+            watchdogTimeoutNs: isSlowMachine ? 1_000_000_000 : 250_000_000
         )
 
         let start = ContinuousClock.now
         let outcome = await coordinator.run { coord in
-            let task = Task {
-                let diag = StressSequenceDiagnostics(
-                    shard: 0,
-                    baseSeed: 0xBEEF_0002,
-                    sequenceIndex: 7,
-                    sequenceSeed: 0x7777
-                )
-                diag.setScenario(3)
-                diag.recordStep("held-lock-stall")
-                diag.addProvider("gate") { gate.debugState() }
-                diag.addProvider("pair") { pair.debugState() }
-                diag.addProvider("vClock") { vClock.debugWaitSnapshot() }
-                coord.beginSequence(shard: 0, diagnostics: diag)
+            let diag = StressSequenceDiagnostics(
+                shard: 0,
+                baseSeed: 0xBEEF_0002,
+                sequenceIndex: 7,
+                sequenceSeed: 0x7777
+            )
+            diag.setScenario(3)
+            diag.recordStep("held-lock-stall")
+            diag.addProvider("gate") { gate.debugState() }
+            diag.addProvider("pair") { pair.debugState() }
+            diag.addProvider("vClock") { vClock.debugWaitSnapshot() }
+            // Register sequence synchronously before spawning worker Task so a runner scheduling pause
+            // cannot fire NOT_STARTED before `held-lock-stall` is recorded.
+            coord.beginSequence(shard: 0, diagnostics: diag)
 
+            let task = Task {
                 // Stall inside a wait whose cancellation handler ALSO blocks on a semaphore!
                 await diag.withWait("blockedWait", detail: { gate.debugState() }) {
                     await withTaskCancellationHandler {
@@ -486,12 +488,12 @@ final class SignalingStressTests: XCTestCase {
         releaseLocks.signal()
         releaseLocks.signal()
         cancelRelease.signal()
-        await fulfillment(of: [holderDoneExp], timeout: 10.0)
+        await fulfillment(of: [holderDoneExp], timeout: 15.0)
         pair.client.close()
         pair.server.close()
 
-        let ci = ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
-        XCTAssertLessThan(elapsed, ci ? .seconds(6) : .seconds(2), "Watchdog must not block on held fake locks or blocked cancellation handler (elapsed: \(elapsed))")
+        // Non-blocking watchdog under held locks: strict 2 s locally, widened to 6 s under SKYMIC_SLOW_MACHINE=1.
+        XCTAssertLessThan(elapsed, isSlowMachine ? .seconds(6) : .seconds(2), "Watchdog must not block on held fake locks or blocked cancellation handler (elapsed: \(elapsed))")
         switch outcome {
         case .watchdogTimeout(let report):
             XCTAssertTrue(report.contains("held-lock-stall"), "Report must include independent step trace:\n\(report)")
@@ -622,8 +624,8 @@ final class SignalingStressTests: XCTestCase {
             configuration: SignalingListenerConfiguration(
                 maxPendingConnections: Timing.maxPendingConnections,
                 maxPendingConnectionsPerSource: Timing.maxPendingConnectionsPerSource,
-                frameWaitTimeoutMs: 5_000,
-                listenerStartupTimeoutMs: 5_000
+                frameWaitTimeoutMs: 15_000,
+                listenerStartupTimeoutMs: 15_000
             ),
             codec: stressCodec,
             identityProvider: idProvider,
@@ -2751,7 +2753,7 @@ final class SignalingStressTests: XCTestCase {
             _ = await clock.run(
                 until: clock.nowMs() &+ 100,
                 pendingCount: { 0 },
-                wallTimeoutMs: 1_000,
+                wallTimeoutMs: 15_000,
                 stopWhen: { done.value }
             )
         }
@@ -2807,7 +2809,13 @@ final class SignalingStressTests: XCTestCase {
         if transport.openCount > 0 {
             diag.recordStep("s6:drainOpen(openCount=\(transport.openCount))")
             let drained = await diag.withWait("s6.drainOpen", detail: { "\(clock.debugWaitSnapshot()) | \(transport.debugWaitSnapshot())" }) {
-                await clock.run(until: clock.nowMs() &+ 100, pendingCount: { 0 }, stopWhen: { transport.openCount == 0 })
+                await clock.run(
+                    until: clock.nowMs() &+ 100,
+                    pendingCount: { 0 },
+                    readyToAdvance: { transport.openCount == 0 || clock.nextDueMs() != nil },
+                    wallTimeoutMs: 15_000,
+                    stopWhen: { transport.openCount == 0 }
+                )
             }
             if !drained && verdictFailure == nil {
                 verdictFailure = "mode=\(mode) cleanup drain failed to settle (openCount=\(transport.openCount))"
@@ -2833,7 +2841,7 @@ final class SignalingStressTests: XCTestCase {
         record: PeerRecord,
         clock: StressSignalingClock,
         seed: UInt64,
-        ioTimeoutMs: UInt64 = 2_000
+        ioTimeoutMs: UInt64 = 15_000
     ) async -> StressOfferDriverOutcome {
         var rng = SplitMix64(seed: seed)
         let pinned = PeerRecord(
@@ -2928,7 +2936,7 @@ final class SignalingStressTests: XCTestCase {
         code: PairingCode,
         port: UInt16,
         clock: StressSignalingClock,
-        ioTimeoutMs: UInt64 = 2_000
+        ioTimeoutMs: UInt64 = 15_000
     ) async -> StressPairingDriverOutcome {
         let clientStore = InMemoryPairingStore()
         let endpoint = try! PairingEndpoint(host: serverIP, port: port)

@@ -425,8 +425,8 @@ final class TwoNodeRunnerTests: XCTestCase {
                             ])
                         case .failure(let f):
                             let violCount = receiver.boundaryViolationCount
-                            // Give eventQueue a brief moment to record mismatchPairs if closed via violation.
-                            try? await Task.sleep(nanoseconds: 20_000_000)
+                            // Flush eventQueue deterministically so mismatchPairs are recorded before reading status.
+                            receiver.flushEventQueueSyncForTesting()
                             let st = session.statusDict(output: output)
                             receiver.close()
                             sessions.removeValue(forKey: id)
@@ -514,7 +514,7 @@ final class TwoNodeRunnerTests: XCTestCase {
                     case .success:
                         writeJSONLine(fd: clientFD, object: ["ok": true, "id": id])
                     case .failure(let f):
-                        try? await Task.sleep(nanoseconds: 20_000_000)
+                        session.link.flushEventQueueSyncForTesting()
                         var st = session.statusDict()
                         st["ok"] = false
                         st["error"] = String(describing: f)
@@ -559,7 +559,7 @@ final class TwoNodeRunnerTests: XCTestCase {
                             break
                         }
                         if case .success = await tx.applyAnswer(ans.sdpData) {
-                            let deadline = DispatchTime.now().uptimeNanoseconds + 6_000_000_000
+                            let deadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
                             while DispatchTime.now().uptimeNanoseconds < deadline {
                                 if tx.isBoundaryVerified && rx.isBoundaryVerified && tx.isAudioGateOpen { break }
                                 if tx.isClosed || rx.isClosed { break }
@@ -567,7 +567,7 @@ final class TwoNodeRunnerTests: XCTestCase {
                             }
                             if !tx.isClosed && !rx.isClosed && tx.isBoundaryVerified && rx.isBoundaryVerified {
                                 router.route(to: rx.playoutAdapter)
-                                let audioDeadline = DispatchTime.now().uptimeNanoseconds + 4_000_000_000
+                                let audioDeadline = DispatchTime.now().uptimeNanoseconds + 15_000_000_000
                                 while DispatchTime.now().uptimeNanoseconds < audioDeadline && rx.receivedAudioPackets < 5 {
                                     try? await Task.sleep(nanoseconds: 25_000_000)
                                 }

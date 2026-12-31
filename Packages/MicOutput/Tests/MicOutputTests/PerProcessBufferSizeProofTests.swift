@@ -157,7 +157,7 @@ int main(void) {
         // Wait for observer to print READY
         let outHandle = outPipe.fileHandleForReading
         var acc = ""
-        let readyDeadline = Date().addingTimeInterval(5.0)
+        let readyDeadline = Date().addingTimeInterval(15.0)
         while !acc.contains("READY ") && Date() < readyDeadline {
             if let chunk = try? outHandle.availableData, !chunk.isEmpty, let s = String(data: chunk, encoding: .utf8) {
                 acc += s
@@ -183,10 +183,18 @@ int main(void) {
             }
         }
         output.setRunning(true, token: 1)
-        XCTAssertEqual(runningSem.wait(timeout: .now() + .seconds(5)), .success, "BlackHoleOutput failed to reach .running")
+        XCTAssertEqual(runningSem.wait(timeout: .now() + .seconds(15)), .success, "BlackHoleOutput failed to reach .running")
 
-        // Let both our 256-frame output and the separate 512-frame observer run together for 400 ms.
-        usleep(400_000)
+        // Wait until our own 256-frame output observes at least 50 callbacks (~270 ms at 48 kHz)
+        // AND at least 400 ms of monotonic time has passed so the separate 512-frame observer has >10 callbacks.
+        let runStartNs = DispatchTime.now().uptimeNanoseconds
+        let runDeadline = Date().addingTimeInterval(15.0)
+        while Date() < runDeadline {
+            let haveCallbacks = observedSizes.withLock { $0.count >= 50 }
+            let elapsedEnough = (DispatchTime.now().uptimeNanoseconds - runStartNs) >= 400_000_000
+            if haveCallbacks && elapsedEnough { break }
+            usleep(10_000)
+        }
 
         let metrics = output.metricsSnapshot()
         let sizes = observedSizes.withLock { $0 }

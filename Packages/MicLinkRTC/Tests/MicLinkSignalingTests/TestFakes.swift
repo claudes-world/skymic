@@ -5,6 +5,11 @@ import MicLinkCore
 @testable import MicLinkSignaling
 import os
 
+/// True when `SKYMIC_SLOW_MACHINE=1` is set (shared CI runners / loaded machines).
+internal var isSlowMachine: Bool {
+    ProcessInfo.processInfo.environment["SKYMIC_SLOW_MACHINE"] == "1"
+}
+
 // MARK: - Thread-safe test recorder
 
 final class LockedBox<Value>: @unchecked Sendable {
@@ -913,18 +918,21 @@ final class LoopbackConnectionPair: @unchecked Sendable {
         clientBoundary: LinkBoundary,
         serverBoundary: LinkBoundary,
         dropClientFinalWriteWith: SignalFailure? = nil,
-        holdServerFinalWrite: Bool = false
+        holdServerFinalWrite: Bool = false,
+        clock: VirtualSignalingClock? = nil
     ) {
         let clientEnd = LoopbackEndpointConnection(
             remoteIPv4Hint: clientBoundary.remoteAddress,
             boundary: clientBoundary,
-            failFinalWriteWith: dropClientFinalWriteWith
+            failFinalWriteWith: dropClientFinalWriteWith,
+            clock: clock
         )
         let serverEnd = LoopbackEndpointConnection(
             remoteIPv4Hint: serverBoundary.remoteAddress,
             boundary: serverBoundary,
             failFinalWriteWith: nil,
-            holdFinalWrite: holdServerFinalWrite
+            holdFinalWrite: holdServerFinalWrite,
+            clock: clock
         )
         clientEnd.attachPeer(serverEnd)
         serverEnd.attachPeer(clientEnd)
@@ -939,6 +947,7 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
     private let boundary: LinkBoundary
     private let failFinalWriteWith: SignalFailure?
     private let holdFinalWrite: Bool
+    private let virtualClock: VirtualSignalingClock?
 
     private struct State {
         weak var peer: LoopbackEndpointConnection?
@@ -947,6 +956,7 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
         var peerClosed = false
         var readWaiter: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?
         var readWaitToken: UInt64 = 0
+        var readVirtualTimerID: UInt64?
         var watchHandler: (@Sendable (SignalFailure) -> Void)?
         var sentFrames: [(frame: WireFrame, isFinal: Bool)] = []
         var sentRawWireFrames: [Data] = []
@@ -956,6 +966,7 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
         var finalWriteQueuedWaiter: (token: UInt64, cont: CheckedContinuation<Bool, Never>, timer: DispatchSourceTimer)?
         var heldFinalWrite: (frame: WireFrame, completion: @Sendable (Result<Void, SignalFailure>) -> Void)?
         var heldFinalWriteTimer: DispatchSourceTimer?
+        var heldFinalWriteVirtualTimerID: UInt64?
     }
 
     private let state = LockedBox(State())
@@ -1015,13 +1026,15 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
         remoteIPv4Hint: String?,
         boundary: LinkBoundary,
         failFinalWriteWith: SignalFailure?,
-        holdFinalWrite: Bool = false
+        holdFinalWrite: Bool = false,
+        clock: VirtualSignalingClock? = nil
     ) {
         self.connectionID = connectionID
         self.remoteIPv4Hint = remoteIPv4Hint
         self.boundary = boundary
         self.failFinalWriteWith = failFinalWriteWith
         self.holdFinalWrite = holdFinalWrite
+        self.virtualClock = clock
     }
 
     fileprivate func attachPeer(_ peer: LoopbackEndpointConnection) {
@@ -1072,6 +1085,26 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
                 return
             }
             let tok = registered.token
+            if let vClock = self.virtualClock {
+                let tid = vClock.schedule(at: vClock.nowMs() &+ timeoutMs) { [weak self] in
+                    guard let self else { return }
+                    let waiter = self.state.withLock { s -> CheckedContinuation<Result<WireFrame, SignalFailure>, Never>? in
+                        guard s.readWaitToken == tok, let w = s.readWaiter else { return nil }
+                        s.readWaiter = nil
+                        s.readVirtualTimerID = nil
+                        s.closed = true
+                        return w
+                    }
+                    waiter?.resume(returning: .failure(.timeout))
+                }
+                let cancelNow = self.state.withLock { s -> Bool in
+                    guard s.readWaitToken == tok, s.readWaiter != nil else { return true }
+                    s.readVirtualTimerID = tid
+                    return false
+                }
+                if cancelNow { vClock.cancelScheduled(tid) }
+                return
+            }
             let task = Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(Int64(clamping: timeoutMs)))
                 guard !Task.isCancelled, let self else { return }
@@ -1111,31 +1144,35 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
             completion(.failure(forcedErr))
             return
         }
-        let (peer, hook, queuedWaiter, held, timer): (
+        let (peer, hook, queuedWaiter, held, timer, vClockForHeld): (
             LoopbackEndpointConnection?,
             (@Sendable (WireFrame) -> Void)?,
             (token: UInt64, cont: CheckedContinuation<Bool, Never>, timer: DispatchSourceTimer)?,
             Bool,
-            DispatchSourceTimer?
+            DispatchSourceTimer?,
+            VirtualSignalingClock?
         ) = state.withLock { s in
             s.watchHandler = nil
-            if s.closed { return (nil, nil, nil, false, nil) }
+            if s.closed { return (nil, nil, nil, false, nil, nil) }
             s.sentFrames.append((decoded, isFinal))
             s.sentRawWireFrames.append(wire)
             if isFinal && holdFinalWrite {
                 s.finalWriteQueued = true
                 s.heldFinalWrite = (decoded, completion)
+                let qw = s.finalWriteQueuedWaiter
+                s.finalWriteQueuedWaiter = nil
+                if let vClock = self.virtualClock {
+                    return (s.peer, s.onEnqueueHook, qw, true, nil, vClock)
+                }
                 let t = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
                 t.schedule(deadline: .now() + .milliseconds(Int(min(timeoutMs, 86_400_000))))
                 t.setEventHandler { [weak self] in
                     self?.timeoutHeldFinalWrite()
                 }
                 s.heldFinalWriteTimer = t
-                let qw = s.finalWriteQueuedWaiter
-                s.finalWriteQueuedWaiter = nil
-                return (s.peer, s.onEnqueueHook, qw, true, t)
+                return (s.peer, s.onEnqueueHook, qw, true, t, nil)
             }
-            return (s.peer, s.onEnqueueHook, nil, false, nil)
+            return (s.peer, s.onEnqueueHook, nil, false, nil, nil)
         }
         guard let peer else {
             if let timer {
@@ -1151,7 +1188,19 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
         }
         hook?(decoded)
         if held {
-            timer?.resume()
+            if let vClockForHeld {
+                let tid = vClockForHeld.schedule(at: vClockForHeld.nowMs() &+ timeoutMs) { [weak self] in
+                    self?.timeoutHeldFinalWrite()
+                }
+                let cancelNow = state.withLock { s -> Bool in
+                    guard !s.closed, s.heldFinalWrite != nil else { return true }
+                    s.heldFinalWriteVirtualTimerID = tid
+                    return false
+                }
+                if cancelNow { vClockForHeld.cancelScheduled(tid) }
+            } else {
+                timer?.resume()
+            }
             if let queuedWaiter {
                 queuedWaiter.timer.cancel()
                 queuedWaiter.cont.resume(returning: true)
@@ -1164,20 +1213,24 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
 
     @discardableResult
     func releaseHeldFinalWrite() -> Bool {
-        let (peer, held, timer): (
+        let (peer, held, timer, vTimerID): (
             LoopbackEndpointConnection?,
             (frame: WireFrame, completion: @Sendable (Result<Void, SignalFailure>) -> Void)?,
-            DispatchSourceTimer?
+            DispatchSourceTimer?,
+            UInt64?
         ) = state.withLock { s in
             let t = s.heldFinalWriteTimer
             s.heldFinalWriteTimer = nil
+            let vt = s.heldFinalWriteVirtualTimerID
+            s.heldFinalWriteVirtualTimerID = nil
             guard !s.closed, let h = s.heldFinalWrite else {
-                return (nil, nil, t)
+                return (nil, nil, t, vt)
             }
             s.heldFinalWrite = nil
-            return (s.peer, h, t)
+            return (s.peer, h, t, vt)
         }
         timer?.cancel()
+        if let vTimerID { virtualClock?.cancelScheduled(vTimerID) }
         guard let held else { return false }
         if let peer {
             peer.deliver(frame: held.frame, isFinal: true)
@@ -1189,25 +1242,33 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
     }
 
     private func timeoutHeldFinalWrite() {
-        let (peer, waiter, held, timer): (
+        let (peer, waiter, held, timer, readVT, heldVT): (
             LoopbackEndpointConnection?,
             CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?,
             (@Sendable (Result<Void, SignalFailure>) -> Void)?,
-            DispatchSourceTimer?
+            DispatchSourceTimer?,
+            UInt64?,
+            UInt64?
         ) = state.withLock { s in
             let t = s.heldFinalWriteTimer
             s.heldFinalWriteTimer = nil
+            let hvt = s.heldFinalWriteVirtualTimerID
+            s.heldFinalWriteVirtualTimerID = nil
             guard !s.closed, let h = s.heldFinalWrite else {
-                return (nil, nil, nil, t)
+                return (nil, nil, nil, t, nil, hvt)
             }
             s.heldFinalWrite = nil
             s.closed = true
             s.watchHandler = nil
             let w = s.readWaiter
             s.readWaiter = nil
-            return (s.peer, w, h.completion, t)
+            let rvt = s.readVirtualTimerID
+            s.readVirtualTimerID = nil
+            return (s.peer, w, h.completion, t, rvt, hvt)
         }
         timer?.cancel()
+        if let readVT { virtualClock?.cancelScheduled(readVT) }
+        if let heldVT { virtualClock?.cancelScheduled(heldVT) }
         waiter?.resume(returning: .failure(.cancelled))
         held?(.failure(.timeout))
         peer?.notifyPeerClosed()
@@ -1247,28 +1308,36 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
     }
 
     func close() {
-        let (waiter, peer, heldFinal, heldTimer, queuedWaiter, finalQueued) = state.withLock { s -> (
+        let (waiter, peer, heldFinal, heldTimer, queuedWaiter, finalQueued, readVT, heldVT) = state.withLock { s -> (
             CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?,
             LoopbackEndpointConnection?,
             (@Sendable (Result<Void, SignalFailure>) -> Void)?,
             DispatchSourceTimer?,
             (token: UInt64, cont: CheckedContinuation<Bool, Never>, timer: DispatchSourceTimer)?,
-            Bool
+            Bool,
+            UInt64?,
+            UInt64?
         ) in
-            if s.closed { return (nil, nil, nil, nil, nil, s.finalWriteQueued) }
+            if s.closed { return (nil, nil, nil, nil, nil, s.finalWriteQueued, nil, nil) }
             s.closed = true
             s.watchHandler = nil
             let w = s.readWaiter
             s.readWaiter = nil
+            let rvt = s.readVirtualTimerID
+            s.readVirtualTimerID = nil
             let hf = s.heldFinalWrite?.completion
             s.heldFinalWrite = nil
             let ht = s.heldFinalWriteTimer
             s.heldFinalWriteTimer = nil
+            let hvt = s.heldFinalWriteVirtualTimerID
+            s.heldFinalWriteVirtualTimerID = nil
             let qw = s.finalWriteQueuedWaiter
             s.finalWriteQueuedWaiter = nil
-            return (w, s.peer, hf, ht, qw, s.finalWriteQueued)
+            return (w, s.peer, hf, ht, qw, s.finalWriteQueued, rvt, hvt)
         }
         heldTimer?.cancel()
+        if let readVT { virtualClock?.cancelScheduled(readVT) }
+        if let heldVT { virtualClock?.cancelScheduled(heldVT) }
         waiter?.resume(returning: .failure(.cancelled))
         heldFinal?(.failure(.cancelled))
         if let queuedWaiter {
@@ -1283,47 +1352,55 @@ final class LoopbackEndpointConnection: SignalingConnection, @unchecked Sendable
     }
 
     private func deliver(frame: WireFrame, isFinal: Bool) {
-        let (waiter, watcher) = state.withLock { s -> (
+        let (waiter, watcher, readVT) = state.withLock { s -> (
             CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?,
-            (@Sendable (SignalFailure) -> Void)?
+            (@Sendable (SignalFailure) -> Void)?,
+            UInt64?
         ) in
-            if s.closed { return (nil, nil) }
+            if s.closed { return (nil, nil, nil) }
             if let h = s.watchHandler {
                 s.watchHandler = nil
                 s.closed = true
-                return (nil, h)
+                return (nil, h, nil)
             }
             if isFinal {
                 s.peerClosed = true
             }
             if let w = s.readWaiter {
                 s.readWaiter = nil
-                return (w, nil)
+                let rvt = s.readVirtualTimerID
+                s.readVirtualTimerID = nil
+                return (w, nil, rvt)
             }
             s.incoming.append(frame)
-            return (nil, nil)
+            return (nil, nil, nil)
         }
+        if let readVT { virtualClock?.cancelScheduled(readVT) }
         waiter?.resume(returning: .success(frame))
         watcher?(.malformed)
     }
 
     private func notifyPeerClosed() {
-        let (waiter, watcher) = state.withLock { s -> (
+        let (waiter, watcher, readVT) = state.withLock { s -> (
             CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?,
-            (@Sendable (SignalFailure) -> Void)?
+            (@Sendable (SignalFailure) -> Void)?,
+            UInt64?
         ) in
             s.peerClosed = true
             if let h = s.watchHandler {
                 s.watchHandler = nil
                 s.closed = true
-                return (nil, h)
+                return (nil, h, nil)
             }
             if s.incoming.isEmpty, let w = s.readWaiter {
                 s.readWaiter = nil
-                return (w, nil)
+                let rvt = s.readVirtualTimerID
+                s.readVirtualTimerID = nil
+                return (w, nil, rvt)
             }
-            return (nil, nil)
+            return (nil, nil, nil)
         }
+        if let readVT { virtualClock?.cancelScheduled(readVT) }
         waiter?.resume(returning: .failure(.cancelled))
         watcher?(.cancelled)
     }
@@ -1931,16 +2008,18 @@ final class ControllableConnectConnection: SignalingConnection, @unchecked Senda
 /// Deterministic virtual-time `SignalingClock` supporting both `async` `sleep(untilMs:)`
 /// (used by `SignalingClient`'s stagger and deadline loops) and synchronous timer callbacks
 /// (used by `VirtualConnectConnection` for connect/read/write delays and timeouts).
-final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
+final class VirtualSignalingClock: SignalingClock, DebugActivityTrackingClock, @unchecked Sendable {
     private final class SleepEntry: @unchecked Sendable {
         let id: UInt64
         let dueMs: UInt64
+        let reacquireWork: Bool
         var cancelled = false
         var continuation: CheckedContinuation<Void, any Error>?
 
-        init(id: UInt64, dueMs: UInt64) {
+        init(id: UInt64, dueMs: UInt64, reacquireWork: Bool = false) {
             self.id = id
             self.dueMs = dueMs
+            self.reacquireWork = reacquireWork
         }
     }
 
@@ -1957,12 +2036,45 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
         var callbacks: [UInt64: ScheduledCallback] = [:]
         var mutationSeq: UInt64 = 0
         var lastFiredSleepDueMs: UInt64?
+        var activeWorkCount: Int = 0
     }
 
     private let state: LockedBox<State>
 
     init(startMs: UInt64 = 0) {
         self.state = LockedBox(State(nowMs: startMs))
+    }
+
+    func debugBeginWork() {
+        state.withLock { s in
+            s.activeWorkCount += 1
+            s.mutationSeq &+= 1
+        }
+    }
+
+    func debugEndWork() {
+        state.withLock { s in
+            s.activeWorkCount -= 1
+            s.mutationSeq &+= 1
+        }
+    }
+
+    func activeWorkCount() -> Int {
+        state.value.activeWorkCount
+    }
+
+    /// Spawns a Task that holds a virtual-clock work token from BEFORE scheduling until AFTER
+    /// `operation` completes (including any caller `done = true` flag), eliminating t=0 and return races.
+    func spawnTracked<T: Sendable>(
+        _ operation: @escaping @Sendable () async -> T
+    ) -> Task<T, Never> {
+        debugBeginWork()
+        return Task {
+            await DebugVirtualClockTaskLocal.$isTrackedByCaller.withValue(true) {
+                defer { self.debugEndWork() }
+                return await operation()
+            }
+        }
     }
 
     func nowMs() -> UInt64 {
@@ -2027,10 +2139,18 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
     }
 
     func sleep(untilMs deadlineMs: UInt64) async throws {
+        try await sleepImpl(untilMs: deadlineMs, reacquireWork: false)
+    }
+
+    func debugSleepReacquiringWork(untilMs deadlineMs: UInt64) async throws {
+        try await sleepImpl(untilMs: deadlineMs, reacquireWork: true)
+    }
+
+    private func sleepImpl(untilMs deadlineMs: UInt64, reacquireWork: Bool) async throws {
         let entry = state.withLock { s -> SleepEntry in
             let id = s.nextID
             s.nextID &+= 1
-            return SleepEntry(id: id, dueMs: deadlineMs)
+            return SleepEntry(id: id, dueMs: deadlineMs, reacquireWork: reacquireWork)
         }
 
         try await withTaskCancellationHandler {
@@ -2044,6 +2164,9 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
                     }
                     entry.continuation = cont
                     s.sleepWaiters[entry.id] = entry
+                    if reacquireWork {
+                        s.activeWorkCount -= 1
+                    }
                     s.mutationSeq &+= 1
                     return nil
                 }
@@ -2057,6 +2180,9 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
                 _ = s.sleepWaiters.removeValue(forKey: entry.id)
                 let c = entry.continuation
                 entry.continuation = nil
+                if c != nil && entry.reacquireWork {
+                    s.activeWorkCount += 1
+                }
                 s.mutationSeq &+= 1
                 return c
             }
@@ -2110,6 +2236,9 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
                 _ = s.sleepWaiters.removeValue(forKey: entry.id)
                 if let cont = entry.continuation {
                     entry.continuation = nil
+                    if entry.reacquireWork {
+                        s.activeWorkCount += 1
+                    }
                     s.lastFiredSleepDueMs = entry.dueMs
                     due.append((entry.dueMs, entry.id, .sleep(cont)))
                 }
@@ -2138,7 +2267,7 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
     /// Polls until `predicate()` returns `true` (bounded by real wall-clock timeout).
     @discardableResult
     func waitUntil(
-        wallTimeoutMs: UInt64 = 10_000,
+        wallTimeoutMs: UInt64 = 20_000,
         _ predicate: @escaping @Sendable () -> Bool
     ) async -> Bool {
         let deadline = ContinuousClock.now + .milliseconds(Int64(clamping: wallTimeoutMs))
@@ -2153,7 +2282,7 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
         return true
     }
 
-    /// Waits briefly until `pendingCount() == 0`, `readyToAdvance()` (if supplied) is `true`,
+    /// Waits briefly until `pendingCount() == 0`, `activeWorkCount() == 0`, `readyToAdvance()` (if supplied) is `true`,
     /// and virtual-clock registrations settle.
     /// Returns `true` iff `isDone()` became true or readiness settled before `wallTimeoutMs`;
     /// returns `false` if the wall-clock barrier expired while an unresolved transition remained.
@@ -2162,27 +2291,28 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
         isDone: @escaping @Sendable () -> Bool,
         pendingCount: @escaping @Sendable () -> Int = { 0 },
         readyToAdvance: (@Sendable () -> Bool)? = nil,
-        wallTimeoutMs: UInt64 = 10_000
+        wallTimeoutMs: UInt64 = 20_000
     ) async -> Bool {
         var stableCycles = 0
         var lastSeq = mutationSequence()
         let start = ContinuousClock.now
         let deadline = start + .milliseconds(Int64(clamping: wallTimeoutMs))
-        let firstRegistrationDeadline = start + .milliseconds(Int64(min(500, wallTimeoutMs)))
+        let firstRegistrationDeadline = start + .milliseconds(Int64(min(isSlowMachine ? 5_000 : 1_500, wallTimeoutMs)))
         while !isDone() && ContinuousClock.now < deadline {
             await Task.yield()
             if isDone() { return true }
             let pending = pendingCount()
+            let activeWork = activeWorkCount()
             let seq = mutationSequence()
-            if readyToAdvance == nil && seq == 0 && nowMs() == 0 && ContinuousClock.now < firstRegistrationDeadline {
+            if readyToAdvance == nil && seq == 0 && activeWork == 0 && nowMs() == 0 && ContinuousClock.now < firstRegistrationDeadline {
                 stableCycles = 0
                 try? await Task.sleep(for: .milliseconds(1))
                 continue
             }
             let ready = readyToAdvance?() ?? true
-            if pending == 0 && ready && seq == lastSeq {
+            if pending == 0 && activeWork == 0 && ready && seq == lastSeq {
                 stableCycles += 1
-                let requiredCycles = (readyToAdvance != nil) ? 2 : 4
+                let requiredCycles = (readyToAdvance != nil) ? 2 : (isSlowMachine ? 10 : 4)
                 if stableCycles >= requiredCycles {
                     return true
                 }
@@ -2192,7 +2322,7 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
             } else {
                 stableCycles = 0
                 lastSeq = seq
-                if pending > 0 || !ready {
+                if pending > 0 || activeWork > 0 || !ready {
                     try? await Task.sleep(for: .milliseconds(1))
                 }
             }
@@ -2208,7 +2338,7 @@ final class VirtualSignalingClock: SignalingClock, @unchecked Sendable {
         until targetMs: UInt64,
         pendingCount: @escaping @Sendable () -> Int = { 0 },
         readyToAdvance: (@Sendable () -> Bool)? = nil,
-        wallTimeoutMs: UInt64 = 10_000,
+        wallTimeoutMs: UInt64 = 20_000,
         stopWhen: @escaping @Sendable () -> Bool
     ) async -> Bool {
         guard await settle(
@@ -2255,7 +2385,7 @@ enum VirtualSocketEvent: Equatable, Sendable {
 }
 
 /// Fake TCP connection driven exclusively by `VirtualSignalingClock` (zero wall-clock sleeps).
-final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
+final class VirtualConnectConnection: SignalingConnection, DebugActivityTrackingConnection, @unchecked Sendable {
     enum ConnectPlan: Sendable {
         case immediate(Result<LinkBoundary, SignalFailure>)
         case immediateConnect(SignalingConnectResult)
@@ -2276,6 +2406,7 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
         var didNotifyStart = false
         var startedAtMs: UInt64?
         var connectContinuation: CheckedContinuation<SignalingConnectResult, Never>?
+        var connectReacquireWork = false
         var connectTimerID: UInt64?
         var manualPendingResult: SignalingConnectResult?
         var ignoreCloseBeforeResume: Bool
@@ -2283,6 +2414,7 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
         var incomingFrames: [(delayMs: UInt64, result: Result<WireFrame, SignalFailure>)]
         var sentFrames: [(frame: WireFrame, isFinal: Bool, atMs: UInt64)] = []
         var readWaiter: CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?
+        var readReacquireWork = false
         var readSetupInFlight = false
         var readTimeoutTimerID: UInt64?
         var readDeliverTimerID: UInt64?
@@ -2292,7 +2424,8 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
         var writeDelayMs: UInt64
         var watchHandler: (@Sendable (SignalFailure) -> Void)?
         var descriptorReleased = false
-        var closeReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+        var closeReleaseWaiters: [(cont: CheckedContinuation<Void, Never>, reacquireWork: Bool)] = []
+        var readTimeoutMsHistory: [UInt64] = []
     }
 
     private let plan: ConnectPlan
@@ -2308,8 +2441,9 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
     var closeCount: Int { state.value.closeCount }
     var startedAtMs: UInt64? { state.value.startedAtMs }
     var sentFrames: [(frame: WireFrame, isFinal: Bool, atMs: UInt64)] { state.value.sentFrames }
+    var readTimeoutMsHistory: [UInt64] { state.value.readTimeoutMsHistory }
     var hasActiveCloseReleaseWaiter: Bool { state.withLock { !$0.closeReleaseWaiters.isEmpty } }
-    var hasActiveIOWaiter: Bool { state.withLock { !$0.closed && ($0.readWaiter != nil || $0.writeWaiter != nil) } }
+    var hasActiveIOWaiter: Bool { state.withLock { !$0.closed && ($0.readWaiter != nil || $0.writeWaiter != nil || $0.writeTimerID != nil) } }
     var isAwaitingTransition: Bool {
         state.withLock { s in
             if s.readSetupInFlight { return true }
@@ -2320,8 +2454,8 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
             if s.closed {
                 return s.closeCount == 0
             }
-            // Connected socket awaits `handleAttemptOutcome -> openSession -> readFrame()` (or completion).
-            return s.readWaiter == nil
+            // Connected socket awaits `handleAttemptOutcome -> openSession -> readFrame()/writeFrame()` (or completion).
+            return s.readWaiter == nil && s.writeWaiter == nil && s.writeTimerID == nil
         }
     }
 
@@ -2388,17 +2522,20 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
     }
 
     func resolveConnectExplicit(_ result: SignalingConnectResult) {
-        let (cont, timerID) = state.withLock { s -> (CheckedContinuation<SignalingConnectResult, Never>?, UInt64?) in
+        let (cont, reacquire, timerID) = state.withLock { s -> (CheckedContinuation<SignalingConnectResult, Never>?, Bool, UInt64?) in
             let tid = s.connectTimerID
             s.connectTimerID = nil
             if let c = s.connectContinuation {
+                let req = s.connectReacquireWork
                 s.connectContinuation = nil
-                return (c, tid)
+                s.connectReacquireWork = false
+                return (c, req, tid)
             }
             s.manualPendingResult = result
-            return (nil, tid)
+            return (nil, false, tid)
         }
         if let timerID { clock.cancelScheduled(timerID) }
+        if cont != nil && reacquire { clock.debugBeginWork() }
         cont?.resume(returning: result)
     }
 
@@ -2437,6 +2574,29 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
         timeoutMs: UInt64,
         interfaceProvider: any LocalInterfaceProvider
     ) async -> SignalingConnectResult {
+        await connectAndResolveBoundaryImpl(
+            timeoutMs: timeoutMs,
+            interfaceProvider: interfaceProvider,
+            reacquireWork: false
+        )
+    }
+
+    func debugConnectAndResolveReacquiringWork(
+        timeoutMs: UInt64,
+        interfaceProvider: any LocalInterfaceProvider
+    ) async -> SignalingConnectResult {
+        await connectAndResolveBoundaryImpl(
+            timeoutMs: timeoutMs,
+            interfaceProvider: interfaceProvider,
+            reacquireWork: true
+        )
+    }
+
+    private func connectAndResolveBoundaryImpl(
+        timeoutMs: UInt64,
+        interfaceProvider: any LocalInterfaceProvider,
+        reacquireWork: Bool
+    ) async -> SignalingConnectResult {
         let now = clock.nowMs()
         let alreadyClosed = state.withLock { s -> Bool in
             if s.startedAtMs == nil { s.startedAtMs = now }
@@ -2460,16 +2620,17 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
             return result
 
         case .afterDelayMs(let delayMs, let result):
-            return await runVirtualDelayedConnect(now: now, delayMs: delayMs, timeoutMs: timeoutMs, result: Self.mapResult(result))
+            return await runVirtualDelayedConnect(now: now, delayMs: delayMs, timeoutMs: timeoutMs, result: Self.mapResult(result), reacquireWork: reacquireWork)
 
         case .afterDelayConnect(let delayMs, let result):
-            return await runVirtualDelayedConnect(now: now, delayMs: delayMs, timeoutMs: timeoutMs, result: result)
+            return await runVirtualDelayedConnect(now: now, delayMs: delayMs, timeoutMs: timeoutMs, result: result, reacquireWork: reacquireWork)
 
         case .hangUntilClosed:
             return await withCheckedContinuation { cont in
                 let early: SignalingConnectResult? = state.withLock { s in
                     if s.closed { return .cancelled(connectStarted: true) }
                     s.connectContinuation = cont
+                    s.connectReacquireWork = reacquireWork
                     return nil
                 }
                 if let early {
@@ -2479,14 +2640,17 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
                 }
                 let timerID = clock.schedule(at: now &+ timeoutMs) { [weak self] in
                     guard let self else { return }
-                    let pending = self.state.withLock { s -> CheckedContinuation<SignalingConnectResult, Never>? in
+                    let (pending, req) = self.state.withLock { s -> (CheckedContinuation<SignalingConnectResult, Never>?, Bool) in
                         s.connectTimerID = nil
                         let c = s.connectContinuation
+                        let r = s.connectReacquireWork
                         s.connectContinuation = nil
-                        return c
+                        s.connectReacquireWork = false
+                        return (c, r)
                     }
                     if pending != nil {
                         self.markClosedInternally()
+                        if req { self.clock.debugBeginWork() }
                     }
                     pending?.resume(returning: .transient(connectStarted: true, failure: .timeout))
                 }
@@ -2497,6 +2661,7 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
                 }
                 if shouldCancel { clock.cancelScheduled(timerID) }
                 notifyStartEnteredOnce()
+                if reacquireWork { clock.debugEndWork() }
             }
 
         case .manual(let ignoreCloseBeforeResume):
@@ -2510,11 +2675,14 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
                         return .cancelled(connectStarted: true)
                     }
                     s.connectContinuation = cont
+                    s.connectReacquireWork = reacquireWork
                     return nil
                 }
                 notifyStartEnteredOnce()
                 if let immediate {
                     cont.resume(returning: immediate)
+                } else if reacquireWork {
+                    clock.debugEndWork()
                 }
             }
         }
@@ -2524,12 +2692,14 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
         now: UInt64,
         delayMs: UInt64,
         timeoutMs: UInt64,
-        result: SignalingConnectResult
+        result: SignalingConnectResult,
+        reacquireWork: Bool
     ) async -> SignalingConnectResult {
         await withCheckedContinuation { cont in
             let early: SignalingConnectResult? = state.withLock { s in
                 if s.closed { return .cancelled(connectStarted: result.didStartConnect) }
                 s.connectContinuation = cont
+                s.connectReacquireWork = reacquireWork
                 return nil
             }
             if let early {
@@ -2543,14 +2713,17 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
                 : result
             let timerID = clock.schedule(at: fireAtMs) { [weak self] in
                 guard let self else { return }
-                let pending = self.state.withLock { s -> CheckedContinuation<SignalingConnectResult, Never>? in
+                let (pending, req) = self.state.withLock { s -> (CheckedContinuation<SignalingConnectResult, Never>?, Bool) in
                     s.connectTimerID = nil
                     let c = s.connectContinuation
+                    let r = s.connectReacquireWork
                     s.connectContinuation = nil
-                    return c
+                    s.connectReacquireWork = false
+                    return (c, r)
                 }
                 if pending != nil {
                     if case .connected = outcome { } else { self.markClosedInternally() }
+                    if req { self.clock.debugBeginWork() }
                 }
                 pending?.resume(returning: outcome)
             }
@@ -2561,12 +2734,22 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
             }
             if shouldCancel { clock.cancelScheduled(timerID) }
             notifyStartEnteredOnce()
+            if reacquireWork { clock.debugEndWork() }
         }
     }
 
     func readFrame(timeoutMs: UInt64) async -> Result<WireFrame, SignalFailure> {
+        await readFrameImpl(timeoutMs: timeoutMs, reacquireWork: false)
+    }
+
+    func debugReadFrameReacquiringWork(timeoutMs: UInt64) async -> Result<WireFrame, SignalFailure> {
+        await readFrameImpl(timeoutMs: timeoutMs, reacquireWork: true)
+    }
+
+    private func readFrameImpl(timeoutMs: UInt64, reacquireWork: Bool) async -> Result<WireFrame, SignalFailure> {
         let now = clock.nowMs()
         let nextAction: (immediate: Result<WireFrame, SignalFailure>?, delayed: (delayMs: UInt64, result: Result<WireFrame, SignalFailure>)?) = state.withLock { s in
+            s.readTimeoutMsHistory.append(timeoutMs)
             if s.closed { return (.failure(.cancelled), nil) }
             if !s.incomingFrames.isEmpty {
                 let item = s.incomingFrames.removeFirst()
@@ -2591,6 +2774,7 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
                     return true
                 }
                 s.readWaiter = cont
+                s.readReacquireWork = reacquireWork
                 return false
             }
             if alreadyClosed {
@@ -2603,31 +2787,39 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
             if let delayed = nextAction.delayed {
                 deliverTimerID = clock.schedule(at: now &+ delayed.delayMs) { [weak self] in
                     guard let self else { return }
-                    let (w, tID) = self.state.withLock { s -> (CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?, UInt64?) in
+                    let (w, req, tID) = self.state.withLock { s -> (CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?, Bool, UInt64?) in
                         s.readDeliverTimerID = nil
                         let t = s.readTimeoutTimerID
                         s.readTimeoutTimerID = nil
                         let waiter = s.readWaiter
+                        let r = s.readReacquireWork
                         s.readWaiter = nil
-                        return (waiter, t)
+                        s.readReacquireWork = false
+                        return (waiter, r, t)
                     }
                     if let tID { self.clock.cancelScheduled(tID) }
+                    if w != nil && req { self.clock.debugBeginWork() }
                     w?.resume(returning: delayed.result)
                 }
             }
 
             let timeoutTimerID = clock.schedule(at: now &+ timeoutMs) { [weak self] in
                 guard let self else { return }
-                let (w, deliverID) = self.state.withLock { s -> (CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?, UInt64?) in
+                let (w, req, deliverID) = self.state.withLock { s -> (CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?, Bool, UInt64?) in
                     s.readTimeoutTimerID = nil
                     let d = s.readDeliverTimerID
                     s.readDeliverTimerID = nil
                     let waiter = s.readWaiter
+                    let r = s.readReacquireWork
                     s.readWaiter = nil
-                    return (waiter, d)
+                    s.readReacquireWork = false
+                    return (waiter, r, d)
                 }
                 if let deliverID { self.clock.cancelScheduled(deliverID) }
-                if w != nil { self.markClosedInternally() }
+                if w != nil {
+                    self.markClosedInternally()
+                    if req { self.clock.debugBeginWork() }
+                }
                 w?.resume(returning: .failure(.timeout))
             }
 
@@ -2643,12 +2835,29 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
                 if let deliverTimerID { clock.cancelScheduled(deliverTimerID) }
             }
             onReadEntered?()
+            if reacquireWork { clock.debugEndWork() }
         }
     }
 
     func writeFrame(_ frame: WireFrame, isFinal: Bool, timeoutMs: UInt64) async -> Result<Void, SignalFailure> {
         let waiter = EnqueuedWriteWaiter()
         enqueueWriteFrame(frame, isFinal: isFinal, timeoutMs: timeoutMs) { waiter.resolve($0) }
+        return await waiter.wait()
+    }
+
+    func debugWriteFrameReacquiringWork(_ frame: WireFrame, isFinal: Bool, timeoutMs: UInt64) async -> Result<Void, SignalFailure> {
+        let waiter = EnqueuedWriteWaiter()
+        let clockRef = clock
+        let endedWork = LockedBox(false)
+        enqueueWriteFrame(frame, isFinal: isFinal, timeoutMs: timeoutMs) { res in
+            if endedWork.withLock({ let was = $0; $0 = true; return was }) {
+                clockRef.debugBeginWork()
+            }
+            waiter.resolve(res)
+        }
+        if endedWork.withLock({ let was = $0; if !was { $0 = true }; return !was }) {
+            clockRef.debugEndWork()
+        }
         return await waiter.wait()
     }
 
@@ -2758,10 +2967,12 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
 
     func close() {
         let now = clock.nowMs()
-        let (firstClose, connectCont, readWaiter, writeWaiter, timerIDs) = state.withLock { s -> (
+        let (firstClose, connectCont, connectReq, readWaiter, readReq, writeWaiter, timerIDs) = state.withLock { s -> (
             Bool,
             CheckedContinuation<SignalingConnectResult, Never>?,
+            Bool,
             CheckedContinuation<Result<WireFrame, SignalFailure>, Never>?,
+            Bool,
             (@Sendable (Result<Void, SignalFailure>) -> Void)?,
             [UInt64]
         ) in
@@ -2789,17 +3000,23 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
             }
 
             let c: CheckedContinuation<SignalingConnectResult, Never>?
+            let cReq: Bool
             if s.ignoreCloseBeforeResume {
                 c = nil
+                cReq = false
             } else {
                 c = s.connectContinuation
+                cReq = s.connectReacquireWork
                 s.connectContinuation = nil
+                s.connectReacquireWork = false
             }
             let r = s.readWaiter
+            let rReq = s.readReacquireWork
             s.readWaiter = nil
+            s.readReacquireWork = false
             let w = s.writeWaiter
             s.writeWaiter = nil
-            return (!wasClosed, c, r, w, timers)
+            return (!wasClosed, c, cReq, r, rReq, w, timers)
         }
 
         for tid in timerIDs { clock.cancelScheduled(tid) }
@@ -2814,31 +3031,44 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
                 }
             }
         }
+        if connectCont != nil && connectReq { clock.debugBeginWork() }
         connectCont?.resume(returning: .cancelled(connectStarted: true))
+        if readWaiter != nil && readReq { clock.debugBeginWork() }
         readWaiter?.resume(returning: .failure(.cancelled))
         writeWaiter?(.failure(.cancelled))
     }
 
     func waitForDescriptorClosedForTest() async {
+        await waitForDescriptorClosedImpl(reacquireWork: false)
+    }
+
+    private func waitForDescriptorClosedImpl(reacquireWork: Bool) async {
         await withCheckedContinuation { cont in
             let done = state.withLock { s -> Bool in
                 if s.descriptorReleased { return true }
-                s.closeReleaseWaiters.append(cont)
+                s.closeReleaseWaiters.append((cont, reacquireWork))
                 return false
             }
             if done {
                 cont.resume()
+            } else if reacquireWork {
+                clock.debugEndWork()
             }
         }
     }
 
     func closeAndWaitForDescriptorClosed() async {
         close()
-        await waitForDescriptorClosedForTest()
+        await waitForDescriptorClosedImpl(reacquireWork: false)
+    }
+
+    func debugCloseAndWaitReacquiringWork() async {
+        close()
+        await waitForDescriptorClosedImpl(reacquireWork: true)
     }
 
     private func releaseDescriptorNow(atMs: UInt64) {
-        let (didRelease, waiters) = state.withLock { s -> (Bool, [CheckedContinuation<Void, Never>]) in
+        let (didRelease, waiters) = state.withLock { s -> (Bool, [(cont: CheckedContinuation<Void, Never>, reacquireWork: Bool)]) in
             guard !s.descriptorReleased else { return (false, []) }
             s.descriptorReleased = true
             let w = s.closeReleaseWaiters
@@ -2849,7 +3079,8 @@ final class VirtualConnectConnection: SignalingConnection, @unchecked Sendable {
             onFirstClose?(index, connectionID, atMs)
         }
         for w in waiters {
-            w.resume()
+            if w.reacquireWork { clock.debugBeginWork() }
+            w.cont.resume()
         }
     }
 
@@ -3008,4 +3239,63 @@ func makeFakeOfferFrame(session: UUID, sdp: Data, tagByte: UInt8 = 0xAA) -> Wire
     body.append(sdp)
     body.append(Data(repeating: tagByte, count: 32))
     return WireFrame(type: .offer, body: body)
+}
+
+/// Deterministic manual clock supporting `advance(byMs:)` and cancellable `sleep(untilMs:)` for
+/// tests exercising real subprocesses/BSD sockets alongside virtual deadline control.
+final class SleepSimulatingClock: SignalingClock, Sendable {
+    private struct State {
+        var nowMs: UInt64
+        var waiters: [(id: UInt64, deadlineMs: UInt64, cont: CheckedContinuation<Void, Error>)] = []
+        var nextID: UInt64 = 1
+    }
+
+    private let state: LockedBox<State>
+
+    init(startMs: UInt64 = 1_000) {
+        self.state = LockedBox(State(nowMs: startMs))
+    }
+
+    func nowMs() -> UInt64 {
+        state.withLock { $0.nowMs }
+    }
+
+    func advance(byMs delta: UInt64) {
+        let ready: [CheckedContinuation<Void, Error>] = state.withLock { s in
+            s.nowMs &+= delta
+            let due = s.waiters.filter { $0.deadlineMs <= s.nowMs }.map(\.cont)
+            s.waiters.removeAll { $0.deadlineMs <= s.nowMs }
+            return due
+        }
+        for cont in ready {
+            cont.resume()
+        }
+    }
+
+    func sleep(untilMs deadlineMs: UInt64) async throws {
+        let waiterID = state.withLock { s -> UInt64 in
+            let id = s.nextID
+            s.nextID &+= 1
+            return id
+        }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let immediate: Result<Void, Error>? = state.withLock { s -> Result<Void, Error>? in
+                    if Task.isCancelled { return .failure(CancellationError()) }
+                    if s.nowMs >= deadlineMs { return .success(()) }
+                    s.waiters.append((id: waiterID, deadlineMs: deadlineMs, cont: cont))
+                    return nil
+                }
+                if let immediate {
+                    cont.resume(with: immediate)
+                }
+            }
+        } onCancel: {
+            let removed: CheckedContinuation<Void, Error>? = state.withLock { s -> CheckedContinuation<Void, Error>? in
+                guard let idx = s.waiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
+                return s.waiters.remove(at: idx).cont
+            }
+            removed?.resume(throwing: CancellationError())
+        }
+    }
 }

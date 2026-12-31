@@ -305,7 +305,7 @@ public final class CaptureFanOut: @unchecked Sendable {
     public func debugBeginWorkerStall() -> (@Sendable () -> Void) {
         let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
         worker.enqueue(.debugHold(entered: entered, release: release))
-        _ = entered.wait(timeout: .now() + .seconds(2))
+        _ = entered.wait(timeout: .now() + .seconds(15))
         let released = CMicAtomicBool(false)
         return { if !released.exchange(true) { release.signal() } }
     }

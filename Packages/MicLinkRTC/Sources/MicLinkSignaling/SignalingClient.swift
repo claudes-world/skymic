@@ -117,6 +117,28 @@ public final class SignalingOpenHandle: Sendable {
 
 private typealias ConnectedEndpoint = (connection: any SignalingConnection, boundary: LinkBoundary)
 
+#if DEBUG
+internal enum DebugVirtualClockTaskLocal {
+    @TaskLocal static var isTrackedByCaller = false
+}
+
+internal protocol DebugActivityTrackingClock: SignalingClock {
+    func debugBeginWork()
+    func debugEndWork()
+    func debugSleepReacquiringWork(untilMs deadlineMs: UInt64) async throws
+}
+
+internal protocol DebugActivityTrackingConnection: SignalingConnection {
+    func debugConnectAndResolveReacquiringWork(
+        timeoutMs: UInt64,
+        interfaceProvider: any LocalInterfaceProvider
+    ) async -> SignalingConnectResult
+    func debugCloseAndWaitReacquiringWork() async
+    func debugWriteFrameReacquiringWork(_ frame: WireFrame, isFinal: Bool, timeoutMs: UInt64) async -> Result<Void, SignalFailure>
+    func debugReadFrameReacquiringWork(timeoutMs: UInt64) async -> Result<WireFrame, SignalFailure>
+}
+#endif
+
 /// Coordinates one staggered parallel TCP open step:
 /// - Starts a new connect every `connectStaggerMs` (400 ms) while none has connected, with no new connect
 ///   in the last `connectStaggerMs` (400 ms) of the `openTimeoutMs` (3000 ms) open step.
@@ -141,6 +163,9 @@ private final class OpenAttemptController: Sendable {
         var staggerTask: Task<Void, Never>?
         var deadlineTask: Task<Void, Never>?
         var connectContinuation: CheckedContinuation<Result<ConnectedEndpoint, SignalFailure>, Never>?
+        #if DEBUG
+        var debugTracker: (any DebugActivityTrackingClock)?
+        #endif
     }
 
     private enum ResolutionAction {
@@ -164,9 +189,19 @@ private final class OpenAttemptController: Sendable {
         state.withLock { $0.isClosed || $0.isConnectResolved }
     }
 
+    #if DEBUG
+    func setDebugTracker(_ tracker: (any DebugActivityTrackingClock)?) {
+        state.withLock { $0.debugTracker = tracker }
+    }
+    #endif
+
     func installConnectContinuation(
         _ continuation: CheckedContinuation<Result<ConnectedEndpoint, SignalFailure>, Never>
     ) -> Bool {
+        #if DEBUG
+        // Read before the continuation is installed: it can be resumed as soon as the lock is released.
+        let tracker = state.withLock { $0.debugTracker }
+        #endif
         let alreadyClosed = state.withLock { s -> Bool in
             if s.isClosed {
                 s.isConnectResolved = true
@@ -179,6 +214,9 @@ private final class OpenAttemptController: Sendable {
             continuation.resume(returning: .failure(.cancelled))
             return false
         }
+        #if DEBUG
+        tracker?.debugEndWork()
+        #endif
         return true
     }
 
@@ -484,7 +522,12 @@ private final class OpenAttemptController: Sendable {
             for conn in connectionsToClose {
                 conn.close()
             }
-            continuation?.resume(returning: result)
+            if let continuation {
+                #if DEBUG
+                state.withLock { $0.debugTracker }?.debugBeginWork()
+                #endif
+                continuation.resume(returning: result)
+            }
         }
     }
 }
@@ -763,6 +806,36 @@ public struct SignalingClient: Sendable {
         }
     }
 
+    private func writeFrameTracked(
+        _ connection: any SignalingConnection,
+        _ frame: WireFrame,
+        isFinal: Bool,
+        timeoutMs: UInt64
+    ) async -> Result<Void, SignalFailure> {
+        #if DEBUG
+        if clock is any DebugActivityTrackingClock,
+           let tracked = connection as? any DebugActivityTrackingConnection
+        {
+            return await tracked.debugWriteFrameReacquiringWork(frame, isFinal: isFinal, timeoutMs: timeoutMs)
+        }
+        #endif
+        return await connection.writeFrame(frame, isFinal: isFinal, timeoutMs: timeoutMs)
+    }
+
+    private func readFrameTracked(
+        _ connection: any SignalingConnection,
+        timeoutMs: UInt64
+    ) async -> Result<WireFrame, SignalFailure> {
+        #if DEBUG
+        if clock is any DebugActivityTrackingClock,
+           let tracked = connection as? any DebugActivityTrackingConnection
+        {
+            return await tracked.debugReadFrameReacquiringWork(timeoutMs: timeoutMs)
+        }
+        #endif
+        return await connection.readFrame(timeoutMs: timeoutMs)
+    }
+
     private func runOpenSession(
         host: String,
         port: UInt16,
@@ -770,6 +843,20 @@ public struct SignalingClient: Sendable {
         timeoutMs: UInt64?,
         attempt: OpenAttemptController
     ) async -> Result<SignalingSessionChannel, SignalFailure> {
+        #if DEBUG
+        let debugTracker = clock as? any DebugActivityTrackingClock
+        let ownsWorkToken: Bool
+        if let debugTracker, !DebugVirtualClockTaskLocal.isTrackedByCaller {
+            debugTracker.debugBeginWork()
+            ownsWorkToken = true
+        } else {
+            ownsWorkToken = false
+        }
+        defer {
+            if ownsWorkToken { debugTracker?.debugEndWork() }
+        }
+        #endif
+
         guard !attempt.isClosed, !Task.isCancelled else {
             attempt.close()
             return .failure(.cancelled)
@@ -842,7 +929,7 @@ public struct SignalingClient: Sendable {
             connection.close()
             return .failure(.timeout)
         }
-        if case .failure(let err) = await connection.writeFrame(outbound.frame, isFinal: false, timeoutMs: sendTimeout) {
+        if case .failure(let err) = await writeFrameTracked(connection, outbound.frame, isFinal: false, timeoutMs: sendTimeout) {
             if err == .timeout {
                 await codec.handleWaitTimeout(waitToken: outbound.wait.token, deadlineMs: outbound.wait.deadlineMs)
             }
@@ -862,7 +949,7 @@ public struct SignalingClient: Sendable {
             return .failure(.timeout)
         }
         let challengeFrame: WireFrame
-        switch await connection.readFrame(timeoutMs: readTimeout) {
+        switch await readFrameTracked(connection, timeoutMs: readTimeout) {
         case .success(let frame):
             guard !attempt.isClosed, !Task.isCancelled else {
                 attempt.close()
@@ -972,6 +1059,20 @@ public struct SignalingClient: Sendable {
         timeoutMs: UInt64?,
         attempt: OpenAttemptController
     ) async -> PairingClientResult {
+        #if DEBUG
+        let debugTracker = clock as? any DebugActivityTrackingClock
+        let ownsWorkToken: Bool
+        if let debugTracker, !DebugVirtualClockTaskLocal.isTrackedByCaller {
+            debugTracker.debugBeginWork()
+            ownsWorkToken = true
+        } else {
+            ownsWorkToken = false
+        }
+        defer {
+            if ownsWorkToken { debugTracker?.debugEndWork() }
+        }
+        #endif
+
         guard !attempt.isClosed, !Task.isCancelled else {
             attempt.close()
             return .failed(.cancelled)
@@ -1034,7 +1135,7 @@ public struct SignalingClient: Sendable {
             await codec.handleWaitTimeout(waitToken: initOutbound.wait.token, deadlineMs: initOutbound.wait.deadlineMs)
             return .failed(.timeout)
         }
-        if case .failure(let err) = await connection.writeFrame(initOutbound.frame, isFinal: false, timeoutMs: t1) {
+        if case .failure(let err) = await writeFrameTracked(connection, initOutbound.frame, isFinal: false, timeoutMs: t1) {
             if err == .timeout {
                 await codec.handleWaitTimeout(waitToken: initOutbound.wait.token, deadlineMs: initOutbound.wait.deadlineMs)
             }
@@ -1047,7 +1148,7 @@ public struct SignalingClient: Sendable {
             return .failed(.timeout)
         }
         let respFrame: WireFrame
-        switch await connection.readFrame(timeoutMs: t2) {
+        switch await readFrameTracked(connection, timeoutMs: t2) {
         case .success(let frame):
             guard !attempt.isClosed, !Task.isCancelled else { return .failed(.cancelled) }
             guard clock.nowMs() < respStepDeadlineMs else {
@@ -1097,7 +1198,7 @@ public struct SignalingClient: Sendable {
             await codec.handleWaitTimeout(waitToken: confirmRWait.token, deadlineMs: confirmRWait.deadlineMs)
             return .failed(.timeout)
         }
-        if case .failure(let err) = await connection.writeFrame(confirmIFrame, isFinal: false, timeoutMs: t3) {
+        if case .failure(let err) = await writeFrameTracked(connection, confirmIFrame, isFinal: false, timeoutMs: t3) {
             if err == .timeout {
                 await codec.handleWaitTimeout(waitToken: confirmRWait.token, deadlineMs: confirmRWait.deadlineMs)
             }
@@ -1110,7 +1211,7 @@ public struct SignalingClient: Sendable {
             return .failed(.timeout)
         }
         let confirmRFrame: WireFrame
-        switch await connection.readFrame(timeoutMs: t4) {
+        switch await readFrameTracked(connection, timeoutMs: t4) {
         case .success(let frame):
             guard !attempt.isClosed, !Task.isCancelled else { return .failed(.cancelled) }
             guard clock.nowMs() < confirmRStepDeadlineMs else {
@@ -1170,7 +1271,7 @@ public struct SignalingClient: Sendable {
                 deliveryFailure: .timeout
             )
         }
-        if case .failure(let err) = await connection.writeFrame(doneFrame, isFinal: true, timeoutMs: t5) {
+        if case .failure(let err) = await writeFrameTracked(connection, doneFrame, isFinal: true, timeoutMs: t5) {
             return .completedUnconfirmedPairDone(
                 revision: committedRevision,
                 boundary: boundary,
@@ -1226,6 +1327,10 @@ public struct SignalingClient: Sendable {
 
         let factory = connectionFactory
         let ifaceProvider = interfaceProvider
+        #if DEBUG
+        let debugTracker = clk as? any DebugActivityTrackingClock
+        attempt.setDebugTracker(debugTracker)
+        #endif
 
         let launchAttempt: @Sendable (Int) async -> Void = { index in
             guard !Task.isCancelled, !attempt.isConnectResolvedOrClosed else { return }
@@ -1253,7 +1358,15 @@ public struct SignalingClient: Sendable {
             guard proceed else { return }
             for item in evicted {
                 item.task?.cancel()
+                #if DEBUG
+                if debugTracker != nil, let tracked = item.connection as? any DebugActivityTrackingConnection {
+                    await tracked.debugCloseAndWaitReacquiringWork()
+                } else {
+                    await item.connection.closeAndWaitForDescriptorClosed()
+                }
+                #else
                 await item.connection.closeAndWaitForDescriptorClosed()
+                #endif
             }
 
             // Recheck cancellation, resolution, remaining deadline/tail window, and local Tailscale
@@ -1299,11 +1412,30 @@ public struct SignalingClient: Sendable {
                 return
             }
 
+            #if DEBUG
+            debugTracker?.debugBeginWork()
+            #endif
             let task = Task<Void, Never> {
+                #if DEBUG
+                defer { debugTracker?.debugEndWork() }
+                let rawResult: SignalingConnectResult
+                if debugTracker != nil, let tracked = connection as? any DebugActivityTrackingConnection {
+                    rawResult = await tracked.debugConnectAndResolveReacquiringWork(
+                        timeoutMs: remAfterEvict,
+                        interfaceProvider: ifaceProvider
+                    )
+                } else {
+                    rawResult = await connection.connectAndResolveBoundary(
+                        timeoutMs: remAfterEvict,
+                        interfaceProvider: ifaceProvider
+                    )
+                }
+                #else
                 let rawResult = await connection.connectAndResolveBoundary(
                     timeoutMs: remAfterEvict,
                     interfaceProvider: ifaceProvider
                 )
+                #endif
                 let verifiedResult: SignalingConnectResult
                 switch rawResult {
                 case .connected(let boundary):
@@ -1333,9 +1465,23 @@ public struct SignalingClient: Sendable {
                 return
             }
 
+            #if DEBUG
+            debugTracker?.debugBeginWork()
+            #endif
             let deadlineTask = Task<Void, Never> {
+                #if DEBUG
+                defer { debugTracker?.debugEndWork() }
+                #endif
                 do {
+                    #if DEBUG
+                    if let debugTracker {
+                        try await debugTracker.debugSleepReacquiringWork(untilMs: connectDeadlineMs)
+                    } else {
+                        try await clk.sleep(untilMs: connectDeadlineMs)
+                    }
+                    #else
                     try await clk.sleep(untilMs: connectDeadlineMs)
+                    #endif
                 } catch {
                     if Task.isCancelled {
                         return
@@ -1349,7 +1495,13 @@ public struct SignalingClient: Sendable {
             // Run attempt 0 immediately and stagger subsequent attempts inside one sequential task
             // so eviction-and-launch pairs can never overlap or exceed 3 sockets, rearming from
             // each launch without catch-up so consecutive spacing stays >= staggerMs.
+            #if DEBUG
+            debugTracker?.debugBeginWork()
+            #endif
             let staggerTask = Task<Void, Never> {
+                #if DEBUG
+                defer { debugTracker?.debugEndWork() }
+                #endif
                 await launchAttempt(0)
                 var lastLaunchMs = clk.nowMs()
                 var nextIndex = 1
@@ -1361,7 +1513,15 @@ public struct SignalingClient: Sendable {
                         return
                     }
                     do {
+                        #if DEBUG
+                        if let debugTracker {
+                            try await debugTracker.debugSleepReacquiringWork(untilMs: targetStartMs)
+                        } else {
+                            try await clk.sleep(untilMs: targetStartMs)
+                        }
+                        #else
                         try await clk.sleep(untilMs: targetStartMs)
+                        #endif
                     } catch {
                         return
                     }

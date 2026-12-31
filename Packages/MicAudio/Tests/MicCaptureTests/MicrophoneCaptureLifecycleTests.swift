@@ -130,6 +130,7 @@ private final class FakeAudioSessionController: AudioSessionControlling {
 
     var configureError: Error?
     var configureDelaySeconds: Double = 0
+    var configureGate: (entered: DispatchSemaphore, release: DispatchSemaphore)?
     var configureCount = 0
     var activateCount = 0
     var deactivateCount = 0
@@ -167,7 +168,10 @@ private final class FakeAudioSessionController: AudioSessionControlling {
         if activate {
             activateCount += 1
         }
-        if configureDelaySeconds > 0 {
+        if let gate = configureGate {
+            gate.entered.signal()
+            _ = gate.release.wait(timeout: .now() + 30.0)
+        } else if configureDelaySeconds > 0 {
             Thread.sleep(forTimeInterval: configureDelaySeconds)
         }
         if let configureError {
@@ -419,6 +423,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             initialAppActive: true,
             installSystemObservers: false
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
         // Advance 25 ms before first callback (startup latency).
@@ -478,6 +483,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             runnerFactory: { runner },
             nowNsProvider: { clock.nowNs }
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings())
         clock.advance(seconds: 10.0)
@@ -536,6 +542,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
 
     // Background refusal followed by interruption-ended and route-change notifications.
     func testBackgroundRefusalLatchesThroughInterruptionEndedAndRouteChanges() throws {
+        let clock = TestMonotonicClock(startNs: 20_000_000_000)
         let session = FakeAudioSessionController()
         let runner = FakeAudioUnitRunner()
         let bgTasks = FakeBackgroundTaskController()
@@ -544,11 +551,13 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             sessionFactory: { MockSessionAdapter(session) },
             runnerFactory: { runner },
             backgroundTaskController: bgTasks,
+            nowNsProvider: { clock.nowNs },
             restartPolicy: RestartPolicy(silentStartTimeoutSeconds: 0.5),
             initialAppActive: true,
             installSystemObservers: false,
             missingInputDebounceSeconds: 0
         )
+        capture.setDebugManualTimersForTesting(true)
 
         let notifyExp = expectation(description: "onNeedsForeground delivered")
         final class Collector: @unchecked Sendable {
@@ -586,7 +595,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         capture.handleInterruptionEvent(type: .ended, reason: nil, shouldResume: true)
         capture.flushQueueForTesting()
 
-        wait(for: [notifyExp], timeout: 2.0)
+        wait(for: [notifyExp], timeout: 15.0)
         XCTAssertEqual(capture.state, .needsForeground)
         XCTAssertTrue(capture.isBackgroundRefusalLatched)
         XCTAssertEqual(capture.restartCount, 0)
@@ -613,7 +622,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         // Diagnostics were still recorded while latched.
         let diagExp = expectation(description: "MainActor diagnostic callbacks drained")
         DispatchQueue.main.async { diagExp.fulfill() }
-        wait(for: [diagExp], timeout: 1.0)
+        wait(for: [diagExp], timeout: 15.0)
         XCTAssertTrue(collector.snapshots.contains(where: { $0.trigger.contains("Route change") }))
         XCTAssertGreaterThanOrEqual(collector.interruptions.count, 3)
 
@@ -632,18 +641,21 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
 
     // Temporary input loss followed by a non-topology route notification.
     func testTemporaryInputLossDebouncedAndRecoversOnNonTopologyRouteChangeAndForeground() throws {
+        let clock = TestMonotonicClock(startNs: 30_000_000_000)
         let session = FakeAudioSessionController()
         let runner = FakeAudioUnitRunner()
         let capture = MicrophoneCapture(
             sessionFactory: { MockSessionAdapter(session) },
             runnerFactory: { runner },
+            nowNsProvider: { clock.nowNs },
             missingInputDebounceSeconds: 0.08,
             missingInputRetryDelays: [0.5, 1.0]
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings())
         var live = [Int16](repeating: 300, count: 512)
-        capture.injectCallbackForTesting(samples: &live)
+        capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .running)
 
@@ -652,12 +664,14 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         capture.handleRouteChangeEvent(reason: .routeConfigurationChange)
         capture.flushQueueForTesting()
         XCTAssertEqual(capture.state, .running, "Transient input loss must be debounced before stopping")
+        XCTAssertTrue(capture.hasPendingMissingInputDebounceForTesting)
         XCTAssertTrue(runner.isActive)
 
         session.isInputAvailable = true
         capture.handleRouteChangeEvent(reason: .override)
-        Thread.sleep(forTimeInterval: 0.12)
         capture.flushQueueForTesting()
+        XCTAssertFalse(capture.hasPendingMissingInputDebounceForTesting, "Restoring input must cancel debounce timer")
+        XCTAssertFalse(capture.fireMissingInputDebounceForTesting())
         XCTAssertEqual(capture.state, .running)
         XCTAssertEqual(runner.startCount, 1)
 
@@ -665,8 +679,8 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         // then recovers on a NON-TOPOLOGY route notification (`.routeConfigurationChange`)!
         session.isInputAvailable = false
         capture.handleRouteChangeEvent(reason: .categoryChange)
-        Thread.sleep(forTimeInterval: 0.12)
         capture.flushQueueForTesting()
+        XCTAssertTrue(capture.fireMissingInputDebounceForTesting())
         XCTAssertEqual(capture.state, .noInputAvailable)
         XCTAssertFalse(runner.isActive)
 
@@ -676,15 +690,16 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         XCTAssertEqual(capture.state, .recovering)
         XCTAssertEqual(runner.startCount, 2)
 
-        capture.injectCallbackForTesting(samples: &live)
+        clock.advance(seconds: 0.01)
+        capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .running)
 
         // Part C: `.noInputAvailable` also recovers on foreground activation even with no route notification!
         session.isInputAvailable = false
         capture.handleRouteChangeEvent(reason: .override)
-        Thread.sleep(forTimeInterval: 0.12)
         capture.flushQueueForTesting()
+        XCTAssertTrue(capture.fireMissingInputDebounceForTesting())
         XCTAssertEqual(capture.state, .noInputAvailable)
 
         session.isInputAvailable = true
@@ -706,6 +721,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             runnerFactory: { runner },
             nowNsProvider: { clock.nowNs }
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings())
         var live = [Int16](repeating: 300, count: 480)
@@ -752,6 +768,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             runnerFactory: { runner },
             nowNsProvider: { clock.nowNs }
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings())
         var live = [Int16](repeating: 400, count: 512)
@@ -801,6 +818,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             runnerFactory: { runner },
             nowNsProvider: { clock.nowNs }
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings())
         var live = [Int16](repeating: 400, count: 512)
@@ -856,6 +874,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             nowNsProvider: { clock.nowNs },
             restartPolicy: RestartPolicy(initialDelaySeconds: 0.5, silentStartTimeoutSeconds: 0.5)
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings())
         var loud = [Int16](repeating: 10_000, count: 512)
@@ -909,17 +928,20 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             }
         }
 
-        wait(for: [exp], timeout: 2.0)
+        wait(for: [exp], timeout: 15.0)
     }
 
     // Category guard distinguishes repaired, failed, and suppressed outcomes.
     func testCategoryGuardTracksDriftRepairsFailuresAndSuppressionsSeparately() throws {
+        let clock = TestMonotonicClock(startNs: 45_000_000_000)
         let session = FakeAudioSessionController()
         let runner = FakeAudioUnitRunner()
         let capture = MicrophoneCapture(
             sessionFactory: { MockSessionAdapter(session) },
-            runnerFactory: { runner }
+            runnerFactory: { runner },
+            nowNsProvider: { clock.nowNs }
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings())
         var live = [Int16](repeating: 300, count: 512)
@@ -950,6 +972,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
 
     // Media services reset discards & rebuilds all audio objects and waits in `.needsUserStart`.
     func testMediaServicesResetRebuildsObjectsAndWaitsForExplicitStart() throws {
+        let clock = TestMonotonicClock(startNs: 46_000_000_000)
         var sessions: [FakeAudioSessionController] = []
         var runners: [FakeAudioUnitRunner] = []
 
@@ -964,10 +987,12 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
                 runners.append(r)
                 return r
             },
+            nowNsProvider: { clock.nowNs },
             restartPolicy: RestartPolicy(silentStartTimeoutSeconds: 0.3),
             initialAppActive: true,
             installSystemObservers: false
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
         XCTAssertEqual(sessions.count, 1)
@@ -1015,12 +1040,14 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
 
     // Treat `shouldResume` as a hint and judge resume by whether real audio callbacks arrive.
     func testShouldResumeIsHintAndResumeRequiresRealCallbacks() throws {
+        let clock = TestMonotonicClock(startNs: 47_000_000_000)
         let session = FakeAudioSessionController()
         let runner = FakeAudioUnitRunner()
 
         let capture = MicrophoneCapture(
             sessionFactory: { MockSessionAdapter(session) },
             runnerFactory: { runner },
+            nowNsProvider: { clock.nowNs },
             restartPolicy: RestartPolicy(
                 initialDelaySeconds: 0.05,
                 silentStartTimeoutSeconds: 0.15,
@@ -1029,10 +1056,11 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             initialAppActive: true,
             installSystemObservers: false
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
         var live = [Int16](repeating: 500, count: 512)
-        capture.injectCallbackForTesting(samples: &live)
+        capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .running)
 
@@ -1046,14 +1074,18 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         XCTAssertEqual(capture.state, .recovering)
         XCTAssertEqual(runner.startCount, 2)
 
-        // Wait past 1 silent-start timeout with NO callbacks -> must retry rather than claim `.running`.
-        Thread.sleep(forTimeInterval: 0.30)
-        capture.flushQueueForTesting()
+        // Fire 1 silent-start timeout with NO callbacks -> must schedule retry rather than claim `.running`.
+        clock.advance(seconds: 0.20)
+        XCTAssertTrue(capture.fireSilentStartForTesting())
         XCTAssertGreaterThanOrEqual(capture.scheduledRetryCount, 1)
         XCTAssertNotEqual(capture.state, .running)
 
-        // Now deliver a real callback -> transitions to `.running`!
-        capture.injectCallbackForTesting(samples: &live)
+        // Fire the scheduled retry so the replacement unit starts, then deliver a real callback -> `.running`!
+        clock.advance(seconds: 0.05)
+        XCTAssertTrue(capture.firePendingRestartForTesting())
+        XCTAssertEqual(capture.state, .recovering)
+        clock.advance(seconds: 0.01)
+        capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .running)
 
@@ -1063,12 +1095,14 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
     // Stop cancels every pending retry, timer, and in-flight activation,
     // and cancelled retries are NOT counted as actual restarts.
     func testStopCancelsPendingRetryTimerAndInFlightActivationWithoutCountingCancelledRestart() throws {
+        let clock = TestMonotonicClock(startNs: 48_000_000_000)
         let session = FakeAudioSessionController()
         let runner = FakeAudioUnitRunner()
 
         let capture = MicrophoneCapture(
             sessionFactory: { MockSessionAdapter(session) },
             runnerFactory: { runner },
+            nowNsProvider: { clock.nowNs },
             restartPolicy: RestartPolicy(
                 initialDelaySeconds: 0.25,
                 silentStartTimeoutSeconds: 0.5
@@ -1076,10 +1110,11 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             initialAppActive: true,
             installSystemObservers: false
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
         var live = [Int16](repeating: 250, count: 512)
-        capture.injectCallbackForTesting(samples: &live)
+        capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .running)
 
@@ -1090,6 +1125,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         capture.handleInterruptionEvent(type: .ended, reason: nil, shouldResume: true)
         capture.flushQueueForTesting()
         XCTAssertEqual(capture.scheduledRetryCount, 1)
+        XCTAssertTrue(capture.hasPendingRestartForTesting)
         XCTAssertEqual(capture.restartCount, 0, "Scheduled retry that has not started a unit must not count as actual restart")
 
         // Stop before the retry fires -> retry is cancelled and never runs.
@@ -1100,27 +1136,53 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         XCTAssertFalse(capture.isSessionWanted)
         XCTAssertEqual(capture.cancelledRetryCount, 1)
         XCTAssertEqual(capture.restartCount, 0)
-
-        Thread.sleep(forTimeInterval: 0.40)
-        capture.flushQueueForTesting()
+        XCTAssertFalse(capture.hasPendingRestartForTesting)
+        XCTAssertFalse(capture.firePendingRestartForTesting(), "Cancelled retry work item must not execute after stop()")
         XCTAssertEqual(capture.state, .off)
         XCTAssertEqual(runner.startCount, startsBeforeStop)
         XCTAssertEqual(session.activateCount, activatesBeforeStop)
 
-        // Verify Stop cancels an in-flight activation that takes time to return.
+        // Verify Stop cancels an in-flight activation deterministically via a semaphore gate.
         session.configureError = nil
         try capture.start(CaptureSettings(voiceProcessing: .off))
-        capture.injectCallbackForTesting(samples: &live)
+        clock.advance(seconds: 0.01)
+        capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
 
         capture.handleInterruptionEvent(type: .began, reason: .default)
         capture.flushQueueForTesting()
 
-        session.configureDelaySeconds = 0.25
+        let configureEntered = DispatchSemaphore(value: 0)
+        let configureRelease = DispatchSemaphore(value: 0)
+        session.configureGate = (entered: configureEntered, release: configureRelease)
+        defer {
+            session.configureGate = nil
+            configureRelease.signal()
+        }
+
         let startsBeforeInFlight = runner.startCount
+        let cancelEpochBeforeStop = capture.debugCancelEpoch
         capture.handleInterruptionEvent(type: .ended, reason: nil, shouldResume: true)
-        Thread.sleep(forTimeInterval: 0.05)
-        capture.stop()
+        XCTAssertEqual(
+            configureEntered.wait(timeout: .now() + 15.0),
+            .success,
+            "In-flight activation must enter session.configure before stop() races it"
+        )
+
+        let stopDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            capture.stop()
+            stopDone.signal()
+        }
+
+        let epochDeadline = Date().addingTimeInterval(15.0)
+        while capture.debugCancelEpoch == cancelEpochBeforeStop && Date() < epochDeadline {
+            usleep(1_000)
+        }
+        XCTAssertGreaterThan(capture.debugCancelEpoch, cancelEpochBeforeStop, "stop() must bump cancel epoch immediately while configure is in flight")
+
+        configureRelease.signal()
+        XCTAssertEqual(stopDone.wait(timeout: .now() + 15.0), .success)
 
         XCTAssertEqual(capture.state, .off)
         XCTAssertEqual(runner.startCount, startsBeforeInFlight, "In-flight activation cancelled by Stop must not start the AudioUnit")
@@ -1169,13 +1231,16 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
 
         // 4. Built-in mic covered / muted vs ordinary interruption vs system input mute vs no input on route change
         do {
+            let clock = TestMonotonicClock(startNs: 49_000_000_000)
             let session = FakeAudioSessionController()
             let runner = FakeAudioUnitRunner()
             let capture = MicrophoneCapture(
                 sessionFactory: { MockSessionAdapter(session) },
                 runnerFactory: { runner },
+                nowNsProvider: { clock.nowNs },
                 missingInputDebounceSeconds: 0
             )
+            capture.setDebugManualTimersForTesting(true)
             try capture.start(CaptureSettings())
             var live = [Int16](repeating: 400, count: 512)
             capture.injectCallbackForTesting(samples: &live)
@@ -1249,9 +1314,15 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
 
     // Logs actual session & route values on activation and every route change.
     func testLogsSessionSnapshotAfterActivationAndRouteChange() throws {
+        let clock = TestMonotonicClock(startNs: 50_000_000_000)
         let session = FakeAudioSessionController()
         let runner = FakeAudioUnitRunner()
-        let capture = MicrophoneCapture(sessionFactory: { MockSessionAdapter(session) }, runnerFactory: { runner })
+        let capture = MicrophoneCapture(
+            sessionFactory: { MockSessionAdapter(session) },
+            runnerFactory: { runner },
+            nowNsProvider: { clock.nowNs }
+        )
+        capture.setDebugManualTimersForTesting(true)
 
         let exp = expectation(description: "Receives activation and route change snapshots")
         exp.expectedFulfillmentCount = 2
@@ -1272,7 +1343,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         session.currentIOBufferDurationSeconds = 512.0 / 48_000.0
         capture.handleRouteChangeEvent(reason: .newDeviceAvailable)
 
-        wait(for: [exp], timeout: 2.0)
+        wait(for: [exp], timeout: 15.0)
         let received = box.items
         XCTAssertEqual(received.count, 2)
         XCTAssertEqual(received[0].trigger, "Activation")
@@ -1289,20 +1360,23 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
     // Interruption polling reaching unit startup must not strand capture
     // when startup throws a busy-session error or a transient start error.
     func testInterruptionPollStartFailureRecoversWithoutFurtherNotification() throws {
+        let clock = TestMonotonicClock(startNs: 55_000_000_000)
         let session = FakeAudioSessionController()
         let runner = FakeAudioUnitRunner()
         let capture = MicrophoneCapture(
             sessionFactory: { MockSessionAdapter(session) },
             runnerFactory: { runner },
+            nowNsProvider: { clock.nowNs },
             restartPolicy: RestartPolicy(initialDelaySeconds: 0.05, silentStartTimeoutSeconds: 0.5),
             initialAppActive: true,
             installSystemObservers: false,
             interruptionRetryIntervalSeconds: 0.05
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
         var live = [Int16](repeating: 400, count: 512)
-        capture.injectCallbackForTesting(samples: &live)
+        capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .running)
         XCTAssertEqual(runner.startCount, 1)
@@ -1332,20 +1406,28 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         let initialOnsetGen = genLock.withLock { lastOnsetGen }
         XCTAssertGreaterThan(initialOnsetGen, 0)
 
-        let deadline = Date().addingTimeInterval(2.0)
-        while Date() < deadline {
-            capture.flushQueueForTesting()
-            if runner.isActive && runner.startCount >= 4 {
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.02)
-        }
+        // Poll 1: hits busy-session error -> restores `.interrupted` and keeps interruption retry armed.
+        clock.advance(seconds: 0.05)
+        XCTAssertTrue(capture.fireInterruptionRetryForTesting())
+        XCTAssertEqual(runner.startCount, 2)
+        XCTAssertEqual(capture.state, .interrupted("Another app or call"))
+
+        // Poll 2: hits transient AudioUnit start error -> routes through backoff recovery.
+        clock.advance(seconds: 0.05)
+        XCTAssertTrue(capture.fireInterruptionRetryForTesting())
+        XCTAssertEqual(runner.startCount, 3)
+        XCTAssertGreaterThanOrEqual(capture.scheduledRetryCount, 1)
+
+        // Backoff retry succeeds with no further system notification.
+        clock.advance(seconds: 0.05)
+        XCTAssertTrue(capture.firePendingRestartForTesting())
 
         XCTAssertTrue(runner.isActive, "Recovery retry must succeed without any further notification")
         XCTAssertEqual(runner.startCount, 4)
         XCTAssertGreaterThanOrEqual(capture.scheduledRetryCount, 1)
 
-        capture.injectCallbackForTesting(samples: &live)
+        clock.advance(seconds: 0.01)
+        capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .running)
         let latestOnsetGen = genLock.withLock { lastOnsetGen }
@@ -1377,6 +1459,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             installSystemObservers: false,
             missingInputDebounceSeconds: 0
         )
+        capture.setDebugManualTimersForTesting(true)
 
         var live = [Int16](repeating: 500, count: 512)
         func bringToRunning() throws {
@@ -1466,6 +1549,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             runnerFactory: { runner },
             nowNsProvider: { clock.nowNs }
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
         capture.markDidEnterBackground(at: clock.nowNs)
@@ -1517,12 +1601,15 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
     // Silent-output callbacks must be counted per audio unit
     // while preserving the cumulative session total across unit replacements.
     func testVPIOSilentOutputCallbacksCountedPerUnitWithSessionTotal() throws {
+        let clock = TestMonotonicClock(startNs: 90_000_000_000)
         let session = FakeAudioSessionController()
         let runner = FakeAudioUnitRunner()
         let capture = MicrophoneCapture(
             sessionFactory: { MockSessionAdapter(session) },
-            runnerFactory: { runner }
+            runnerFactory: { runner },
+            nowNsProvider: { clock.nowNs }
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .on))
         var live = [Int16](repeating: 400, count: 512)
@@ -1591,25 +1678,26 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             recorder.recordResult(granted)
             invalidExp.fulfill()
         }
-        wait(for: [invalidExp], timeout: 2.0)
+        wait(for: [invalidExp], timeout: 15.0)
 
         let validExp = expectation(description: "UIKit valid ID reported as true")
         realController.begin(name: "ValidCheck", expirationHandler: {}) { granted in
             recorder.recordResult(granted)
             validExp.fulfill()
         }
-        wait(for: [validExp], timeout: 2.0)
+        wait(for: [validExp], timeout: 15.0)
 
         realController.end()
         let endExp = expectation(description: "UIKit end drained")
         DispatchQueue.main.async { endExp.fulfill() }
-        wait(for: [endExp], timeout: 2.0)
+        wait(for: [endExp], timeout: 15.0)
 
         XCTAssertEqual(recorder.results, [false, true])
         XCTAssertEqual(recorder.endedIDs, [UIBackgroundTaskIdentifier(rawValue: 7)])
 
         // 2. Interruption ends while background-task acquisition is still pending:
         //    replace the pending action with resume and run it only after valid acquisition completes.
+        let clock = TestMonotonicClock(startNs: 95_000_000_000)
         let session = FakeAudioSessionController()
         let runner = FakeAudioUnitRunner()
         let bgTasks = FakeBackgroundTaskController()
@@ -1619,10 +1707,12 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             sessionFactory: { MockSessionAdapter(session) },
             runnerFactory: { runner },
             backgroundTaskController: bgTasks,
+            nowNsProvider: { clock.nowNs },
             restartPolicy: RestartPolicy(initialDelaySeconds: 0.05, silentStartTimeoutSeconds: 0.5),
             initialAppActive: true,
             installSystemObservers: false
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
         var live = [Int16](repeating: 450, count: 512)
@@ -1703,18 +1793,13 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
         XCTAssertEqual(capture.state, .recovering)
         XCTAssertGreaterThanOrEqual(capture.scheduledRetryCount, 1)
 
-        let deadline = Date().addingTimeInterval(2.0)
-        while Date() < deadline {
-            capture.flushQueueForTesting()
-            if runner.isActive && runner.startCount >= startsBeforeDeadRecovery + 2 {
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.02)
-        }
+        clock.advance(seconds: 0.05)
+        XCTAssertTrue(capture.firePendingRestartForTesting())
         XCTAssertTrue(runner.isActive, "Already-dead unit must recover even when UIKit returns .invalid")
         XCTAssertGreaterThanOrEqual(runner.startCount, startsBeforeDeadRecovery + 2)
 
-        capture.injectCallbackForTesting(samples: &live)
+        clock.advance(seconds: 0.01)
+        capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .running)
         capture.stop()
@@ -1737,6 +1822,7 @@ final class MicrophoneCaptureLifecycleTests: XCTestCase {
             initialAppActive: true,
             installSystemObservers: false
         )
+        capture.setDebugManualTimersForTesting(true)
         try capture.start(CaptureSettings(voiceProcessing: .off))
         var live = [Int16](repeating: 450, count: 512)
         capture.injectCallbackForTesting(samples: &live)

@@ -249,6 +249,10 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
     private var interruptionRetryTimer: DispatchSourceTimer?
     private var watchdogTimer: DispatchSourceTimer?
     private var watchdogTick: UInt64 = 0
+    #if DEBUG
+    private var debugManualTimers: Bool = false
+    private var debugInterruptionRetryAction: (() -> Void)?
+    #endif
 
     private let sinkLock = NSLock()
     private var currentSinkBox: Unmanaged<SinkBox>?
@@ -1314,7 +1318,13 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
                 }
             }
             self.pendingRestartWork = work
+            #if DEBUG
+            if !self.debugManualTimers {
+                self.queue.asyncAfter(deadline: .now() + waitSeconds, execute: work)
+            }
+            #else
             self.queue.asyncAfter(deadline: .now() + waitSeconds, execute: work)
+            #endif
         }
     }
 
@@ -1606,14 +1616,24 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
             }
         }
         missingInputRetryWork = work
+        #if DEBUG
+        if !debugManualTimers {
+            queue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+        #else
         queue.asyncAfter(deadline: .now() + delay, execute: work)
+        #endif
     }
 
     // MARK: - Watchdog, silent-start check, and interruption timer
 
     private func startWatchdogLocked() {
         watchdogTimer?.cancel()
+        watchdogTimer = nil
         watchdogTick = 0
+        #if DEBUG
+        if debugManualTimers { return }
+        #endif
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + 0.1, repeating: 0.1, leeway: .milliseconds(25))
         timer.setEventHandler { [weak self] in
@@ -1757,16 +1777,18 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
             }
         }
         silentStartWork = work
+        #if DEBUG
+        if !debugManualTimers {
+            queue.asyncAfter(deadline: .now() + restartPolicy.silentStartTimeoutSeconds, execute: work)
+        }
+        #else
         queue.asyncAfter(deadline: .now() + restartPolicy.silentStartTimeoutSeconds, execute: work)
+        #endif
     }
 
     private func startInterruptionRetryTimerLocked(expectedCancel: UInt64) {
         stopInterruptionRetryTimerLocked()
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        let interval = interruptionRetryIntervalSeconds
-        let leewayMs = interval >= 1.0 ? 250 : 10
-        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(leewayMs))
-        timer.setEventHandler { [weak self] in
+        let handler: () -> Void = { [weak self] in
             guard let self, self._wanted, self.isCancelEpochCurrent(expectedCancel) else { return }
             guard !(self._backgroundRefusalLatched && !self._isAppActive) else {
                 self.stopInterruptionRetryTimerLocked()
@@ -1783,6 +1805,17 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
                 self.stopInterruptionRetryTimerLocked()
             }
         }
+        #if DEBUG
+        if debugManualTimers {
+            debugInterruptionRetryAction = handler
+            return
+        }
+        #endif
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        let interval = interruptionRetryIntervalSeconds
+        let leewayMs = interval >= 1.0 ? 250 : 10
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(leewayMs))
+        timer.setEventHandler(handler: handler)
         timer.resume()
         interruptionRetryTimer = timer
     }
@@ -1790,6 +1823,9 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
     private func stopInterruptionRetryTimerLocked() {
         interruptionRetryTimer?.cancel()
         interruptionRetryTimer = nil
+        #if DEBUG
+        debugInterruptionRetryAction = nil
+        #endif
     }
 
     private func cancelPendingRestartLocked(countAsCancelled: Bool) {
@@ -2232,7 +2268,13 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
                             }
                         }
                         self.missingInputDebounceWork = work
+                        #if DEBUG
+                        if !self.debugManualTimers {
+                            self.queue.asyncAfter(deadline: .now() + self.missingInputDebounceSeconds, execute: work)
+                        }
+                        #else
                         self.queue.asyncAfter(deadline: .now() + self.missingInputDebounceSeconds, execute: work)
+                        #endif
                     }
                     return
                 }
@@ -2446,6 +2488,86 @@ public final class MicrophoneCapture: AudioCaptureStream, @unchecked Sendable {
     func enqueueOnCaptureQueueForTesting(_ work: @escaping () -> Void) {
         queue.async(execute: work)
     }
+
+    #if DEBUG
+    func setDebugManualTimersForTesting(_ enabled: Bool) {
+        performOnQueueSync {
+            debugManualTimers = enabled
+            if enabled {
+                watchdogTimer?.cancel()
+                watchdogTimer = nil
+                interruptionRetryTimer?.cancel()
+                interruptionRetryTimer = nil
+            }
+        }
+    }
+
+    var debugCancelEpoch: UInt64 {
+        currentCancelEpoch()
+    }
+
+    var hasPendingRestartForTesting: Bool {
+        performOnQueueSync { pendingRestartWork != nil && pendingRestartWork?.isCancelled == false }
+    }
+
+    var hasPendingSilentStartForTesting: Bool {
+        performOnQueueSync { silentStartWork != nil && silentStartWork?.isCancelled == false }
+    }
+
+    var hasPendingMissingInputDebounceForTesting: Bool {
+        performOnQueueSync { missingInputDebounceWork != nil && missingInputDebounceWork?.isCancelled == false }
+    }
+
+    var hasInterruptionRetryArmedForTesting: Bool {
+        performOnQueueSync { debugInterruptionRetryAction != nil || interruptionRetryTimer != nil }
+    }
+
+    @discardableResult
+    func firePendingRestartForTesting() -> Bool {
+        performOnQueueSync {
+            guard let work = pendingRestartWork, !work.isCancelled else { return false }
+            work.perform()
+            return true
+        }
+    }
+
+    @discardableResult
+    func fireSilentStartForTesting() -> Bool {
+        performOnQueueSync {
+            guard let work = silentStartWork, !work.isCancelled else { return false }
+            silentStartWork = nil
+            work.perform()
+            return true
+        }
+    }
+
+    @discardableResult
+    func fireMissingInputDebounceForTesting() -> Bool {
+        performOnQueueSync {
+            guard let work = missingInputDebounceWork, !work.isCancelled else { return false }
+            work.perform()
+            return true
+        }
+    }
+
+    @discardableResult
+    func fireMissingInputRetryForTesting() -> Bool {
+        performOnQueueSync {
+            guard let work = missingInputRetryWork, !work.isCancelled else { return false }
+            work.perform()
+            return true
+        }
+    }
+
+    @discardableResult
+    func fireInterruptionRetryForTesting() -> Bool {
+        performOnQueueSync {
+            guard let action = debugInterruptionRetryAction else { return false }
+            action()
+            return true
+        }
+    }
+    #endif
 
     /// Collects one immutable diagnostics reading asynchronously on the capture queue so callers
     /// (especially the MainActor UI) never synchronously block behind audio-session or route work.

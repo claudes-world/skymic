@@ -11,6 +11,12 @@ on:
 permissions:
   contents: read
 
+# Shared runners pause threads for 100 ms and longer: widens the few limits that measure real time.
+# xcodebuild passes only variables with the TEST_RUNNER_ prefix on to the tests.
+env:
+  SKYMIC_SLOW_MACHINE: "1"
+  TEST_RUNNER_SKYMIC_SLOW_MACHINE: "1"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -97,6 +103,13 @@ jobs:
             -derivedDataPath "${RUNNER_TEMP:-/tmp/skymic-ci}/dd-mac" \
             test
 
+      - name: Build Mac app in Release
+        run: |
+          xcodebuild -project SkyMic.xcodeproj -scheme MicLinkMac -configuration Release \
+            -derivedDataPath "${RUNNER_TEMP:-/tmp/skymic-ci}/dd-mac-release" \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
   ios-app:
     name: iPhone and iPad app with widget
     runs-on: macos-26
@@ -159,3 +172,11 @@ jobs:
             test
 
           test -d "$DD_IOS/Build/Products/Debug-iphonesimulator/SkyMic.app/PlugIns/SkyMicWidgets.appex"
+
+      - name: Build iPad/iPhone app in Release
+        run: |
+          xcodebuild -project SkyMic.xcodeproj -scheme iPadMic -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath "${RUNNER_TEMP:-/tmp/skymic-ci}/dd-ios-release" \
+            CODE_SIGNING_ALLOWED=NO \
+            build

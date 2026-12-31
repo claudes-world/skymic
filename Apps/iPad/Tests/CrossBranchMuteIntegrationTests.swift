@@ -493,7 +493,7 @@ private final class CrossBranchWireBridge {
         )
     }
 
-    func waitUntil(timeoutSeconds: Double = 5.0, _ predicate: @escaping @MainActor () -> Bool) async -> Bool {
+    func waitUntil(timeoutSeconds: Double = 15.0, _ predicate: @escaping @MainActor () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if predicate() { return true }
@@ -1086,7 +1086,7 @@ final class CrossBranchMuteIntegrationTests: XCTestCase {
                     accepted = ok
                     exp.fulfill()
                 }
-                await fulfillment(of: [exp], timeout: 3.0)
+                await fulfillment(of: [exp], timeout: 15.0)
                 runnerAccepted = accepted
             } else if !req.wasRunning {
                 let exp = expectation(description: "unmute-stopped-\(name)")
@@ -1098,7 +1098,7 @@ final class CrossBranchMuteIntegrationTests: XCTestCase {
                     accepted = ok
                     exp.fulfill()
                 }
-                await fulfillment(of: [exp], timeout: 3.0)
+                await fulfillment(of: [exp], timeout: 15.0)
                 runnerAccepted = accepted
             } else {
                 runnerAccepted = bridge.composer.runner.setMuteIfCurrentSessionSync(
@@ -1179,7 +1179,7 @@ final class CrossBranchMuteIntegrationTests: XCTestCase {
                     ok = accepted
                     exp.fulfill()
                 }
-                await fulfillment(of: [exp], timeout: 3.0)
+                await fulfillment(of: [exp], timeout: 15.0)
                 runnerAccepted = ok
             } else {
                 runnerAccepted = runner.setMuteIfCurrentSessionSync(

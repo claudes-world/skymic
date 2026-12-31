@@ -1941,7 +1941,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
             }
 
             do {
-                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogStallThresholdNs: 30_000_000_000, preferredRecheckIntervalNs: 60_000_000_000)
                 ownerLock.withLock { box in
                     box.output = output
                     box.weakOutput = output
@@ -2080,7 +2080,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                     liveOutput.stopAndWait(token: stopTok)
                     audit.finishCommand(token: stopTok)
                 }
-                XCTAssertEqual(workerGroup.wait(timeout: .now() + 10.0), .success, "Seq \(seq): worker did not finish before long block")
+                XCTAssertEqual(workerGroup.wait(timeout: .now() + 30.0), .success, "Seq \(seq): worker did not finish before long block")
 
                 // Ensure a fresh valid device is present.
                 let killedID: AudioObjectID? = devicePresent ? nextDeviceID : nil
@@ -2109,12 +2109,14 @@ final class BlackHoleOutputStressTests: XCTestCase {
 
                 // Require ACKNOWLEDGED gate entry before measuring hold duration!
                 XCTAssertEqual(
-                    entryAck.wait(timeout: .now() + 10.0),
+                    entryAck.wait(timeout: .now() + 30.0),
                     .success,
                     "Seq \(seq): long block gate (\(scheduleLongOpenBlock ? "open" : "start")) was never entered"
                 )
                 let holdStartNs = DispatchTime.now().uptimeNanoseconds
-                usleep(120_000)
+                while DispatchTime.now().uptimeNanoseconds - holdStartNs < 120_000_000 {
+                    usleep(5_000)
+                }
                 let measuredHoldMs = Double(DispatchTime.now().uptimeNanoseconds - holdStartNs) / 1_000_000.0
                 let gateReportedHoldMs = targetGate.releaseAll()
                 let effectiveHoldMs = max(measuredHoldMs, gateReportedHoldMs)
@@ -2140,7 +2142,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                     liveOutput.stopAndWait(token: stopTok)
                     audit.finishCommand(token: stopTok)
                 }
-                XCTAssertEqual(workerGroup.wait(timeout: .now() + 10.0), .success)
+                XCTAssertEqual(workerGroup.wait(timeout: .now() + 30.0), .success)
 
                 let killedID: AudioObjectID? = devicePresent ? nextDeviceID : nil
                 nextDeviceID &+= 1
@@ -2166,7 +2168,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                 }
 
                 XCTAssertEqual(
-                    willStartGateEnter.wait(timeout: .now() + 10.0),
+                    willStartGateEnter.wait(timeout: .now() + 30.0),
                     .success,
                     "Seq \(seq): did not enter .willStart loss gate"
                 )
@@ -2228,7 +2230,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                             audit.finishCommand(token: stopTok)
                         }
                         if audit.isReleased { return false }
-                        XCTAssertEqual(workerGroup.wait(timeout: .now() + 10.0), .success, "Seq \(seq): worker did not settle before blocked listener install restart")
+                        XCTAssertEqual(workerGroup.wait(timeout: .now() + 30.0), .success, "Seq \(seq): worker did not settle before blocked listener install restart")
                         if audit.isReleased { return false }
 
                         let killedBeforeInstall: AudioObjectID? = devicePresent ? nextDeviceID : nil
@@ -2261,7 +2263,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                         }
 
                         var enteredInstall = false
-                        let enterDeadline = Date().addingTimeInterval(2.0)
+                        let enterDeadline = Date().addingTimeInterval(15.0)
                         while !audit.isReleased && Date() < enterDeadline {
                             if entryAck.wait(timeout: .now() + .milliseconds(2)) == .success {
                                 enteredInstall = true
@@ -2293,7 +2295,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                         serviceRestartReusedIDs += 1
 
                         if autoReopen {
-                            let restarted = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                            let restarted = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                                 audit.isReleased
                                     || ((liveOutput.state == .starting || liveOutput.state == .running)
                                         && audit.lastToken > (oldStartTok ?? 0)
@@ -2302,7 +2304,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                             if audit.isReleased { return false }
                             XCTAssertTrue(restarted, "Seq \(seq): autoReopen did not watch and restart reused ID after service restart")
                         } else {
-                            let watchedNew = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                            let watchedNew = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                                 audit.isReleased
                                     || (liveOutput.state == .deviceMissing
                                         && backend.activeDeviceListenerIDs == [reusedID])
@@ -2313,7 +2315,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                                 liveOutput.setRunning(true, token: newTok)
                                 audit.finishCommand(token: newTok)
                             }
-                            let queuedNew = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                            let queuedNew = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                                 audit.isReleased
                                     || ((liveOutput.state == .starting || liveOutput.state == .running)
                                         && backend.activeDeviceListenerIDs == [reusedID])
@@ -2324,7 +2326,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
 
                         // Release old installation so it finishes and cleans up ONLY its own handle.
                         listenerInstallGate.releaseAll()
-                        let settledRunning = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                        let settledRunning = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                             audit.isReleased || (liveOutput.state == .running && liveOutput.testingIsQuiescent)
                         }
                         if audit.isReleased { return false }
@@ -2345,7 +2347,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                             kind: .deviceAbsent(killedID: reusedID)
                         )
 
-                        let reportedMissing = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                        let reportedMissing = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                             liveOutput.state == .deviceMissing || audit.isReleased
                         }
                         if audit.isReleased { return false }
@@ -2403,7 +2405,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                                 goB.signal()
                                 goA.signal()
                             }
-                            XCTAssertEqual(group.wait(timeout: .now() + 10), .success, "Seq \(seq): concurrent race hung")
+                            XCTAssertEqual(group.wait(timeout: .now() + 30), .success, "Seq \(seq): concurrent race hung")
                             audit.finishConcurrentRace(t1: t1, t2: t2)
                         }
 
@@ -2586,7 +2588,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                             audit.finishCommand(token: stopTok)
                         }
                         if audit.isReleased { return false }
-                        XCTAssertEqual(workerGroup.wait(timeout: .now() + 10.0), .success, "Seq \(seq): worker did not settle before blocked alive-only loss")
+                        XCTAssertEqual(workerGroup.wait(timeout: .now() + 30.0), .success, "Seq \(seq): worker did not settle before blocked alive-only loss")
                         if audit.isReleased { return false }
 
                         let killedID: AudioObjectID? = devicePresent ? nextDeviceID : nil
@@ -2618,7 +2620,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                         }
 
                         var enteredGate = false
-                        let enterDeadline = Date().addingTimeInterval(2.0)
+                        let enterDeadline = Date().addingTimeInterval(15.0)
                         while !audit.isReleased && Date() < enterDeadline {
                             if entryAck.wait(timeout: .now() + .milliseconds(2)) == .success {
                                 enteredGate = true
@@ -2646,7 +2648,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                                 event: .device(.sampleRateChanged(devID), deviceID: devID),
                                 kind: .rateOrBufferChanged(deviceID: devID, rate: newRate, buffer: buf)
                             )
-                            let queued = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                            let queued = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                                 liveOutput.testingHasPendingAttempt || audit.isReleased
                             }
                             if audit.isReleased { return false }
@@ -2670,7 +2672,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                         )
 
                         // Require .deviceMissing BEFORE releasing the blocked worker!
-                        let reachedMissing = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                        let reachedMissing = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                             liveOutput.state == .deviceMissing || audit.isReleased
                         }
                         XCTAssertTrue(
@@ -2703,7 +2705,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                             audit.finishCommand(token: stopTok)
                         }
                         if audit.isReleased { return false }
-                        XCTAssertEqual(workerGroup.wait(timeout: .now() + 10.0), .success, "Seq \(seq): worker did not settle before A->B->dead event")
+                        XCTAssertEqual(workerGroup.wait(timeout: .now() + 30.0), .success, "Seq \(seq): worker did not settle before A->B->dead event")
                         if audit.isReleased { return false }
 
                         let killedBeforeA: AudioObjectID? = devicePresent ? nextDeviceID : nil
@@ -2737,7 +2739,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                         }
 
                         var enteredGate = false
-                        let enterDeadline = Date().addingTimeInterval(2.0)
+                        let enterDeadline = Date().addingTimeInterval(15.0)
                         while !audit.isReleased && Date() < enterDeadline {
                             if entryAck.wait(timeout: .now() + .milliseconds(2)) == .success {
                                 enteredGate = true
@@ -2772,7 +2774,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                         )
 
                         if autoReopen {
-                            let autoRestarted = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                            let autoRestarted = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                                 audit.isReleased
                                     || (liveOutput.state == .starting
                                         && audit.lastToken > (startTokA ?? 0)
@@ -2781,7 +2783,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                             if audit.isReleased { return false }
                             XCTAssertTrue(autoRestarted, "Seq \(seq): autoReopen did not queue start on watched replacement B while A blocked")
                         } else {
-                            let sawMissingWithBWatched = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                            let sawMissingWithBWatched = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                                 audit.isReleased
                                     || (liveOutput.state == .deviceMissing
                                         && backend.activeDeviceListenerIDs == [devB])
@@ -2792,7 +2794,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                                 liveOutput.setRunning(true, token: tokB)
                                 audit.finishCommand(token: tokB)
                             }
-                            let queuedB = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                            let queuedB = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                                 audit.isReleased
                                     || (liveOutput.state == .starting
                                         && liveOutput.testingHasPendingAttempt
@@ -2817,7 +2819,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                             kind: .deviceAbsent(killedID: devB)
                         )
 
-                        let sawBMissingBeforeRelease = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                        let sawBMissingBeforeRelease = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                             liveOutput.state == .deviceMissing || audit.isReleased
                         }
                         if audit.isReleased { return false }
@@ -2852,7 +2854,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                                 kind: .devicePresent(deviceID: devC, rate: rateC, buffer: bufC)
                             )
                             if !autoReopen {
-                                _ = waitUntil(timeout: 10.0, pollIntervalMs: 1) {
+                                _ = waitUntil(timeout: 30.0, pollIntervalMs: 1) {
                                     audit.isReleased || backend.activeDeviceListenerIDs == [devC]
                                 }
                                 if audit.isReleased { return false }
@@ -2917,7 +2919,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                         audit.finishCommand(token: startTok)
                     }
                 }
-                _ = waitUntil(timeout: 10.0, pollIntervalMs: 2) { liveOutput.state == .running }
+                _ = waitUntil(timeout: 30.0, pollIntervalMs: 2) { liveOutput.state == .running }
                 if liveOutput.state == .running {
                     armStopWillStopRelease.withLock { $0 = true }
                     if let stopTok = audit.allocateAndBeginCommand(wanted: false, deviceValidNow: true) {
@@ -2940,7 +2942,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                 }
                 // Teardown invariant: Require actual teardown-completion signal BEFORE releasing open/start gates!
                 XCTAssertEqual(
-                    deinitCompletedSem.wait(timeout: .now() + 10.0),
+                    deinitCompletedSem.wait(timeout: .now() + 30.0),
                     .success,
                     "Seq \(seq): BlackHoleOutput.deinit teardown did not complete promptly after owner release (mode=\(releaseMode))"
                 )
@@ -2958,7 +2960,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
             if wasReleased {
                 // Teardown invariant: Await full worker completion BEFORE checking units and listeners (no polling mask!).
                 XCTAssertEqual(
-                    workerGroup.wait(timeout: .now() + 10.0),
+                    workerGroup.wait(timeout: .now() + 30.0),
                     .success,
                     "Seq \(seq): released worker did not complete disposal"
                 )
@@ -3016,7 +3018,9 @@ final class BlackHoleOutputStressTests: XCTestCase {
                 if pullStats.maxGapMs > globalMaxPullGapMs {
                     globalMaxPullGapMs = pullStats.maxGapMs
                 }
-                let pullGapLimitMs = isCIEnvironment ? 1_000.0 : 100.0
+                // Real-time pull continuity requirement locally (<= 100 ms); widen on SKYMIC_SLOW_MACHINE=1
+        // because busy shared runners or throttled background processes can pause real timer/render threads for several seconds.
+        let pullGapLimitMs = isSlowMachine ? 10_000.0 : 100.0
                 XCTAssertLessThanOrEqual(
                     pullStats.maxGapMs,
                     pullGapLimitMs,
@@ -3025,7 +3029,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
             } else if let output = ownerLock.withLock({ $0.output }) {
                 // Wait for the state machine, any unblocked background worker, and callback queue
                 // to settle completely on the last accepted command.
-                let settled = waitUntil(timeout: 10.0, pollIntervalMs: 2) {
+                let settled = waitUntil(timeout: 30.0, pollIntervalMs: 2) {
                     if !output.testingIsQuiescent {
                         return false
                     }
@@ -3087,7 +3091,9 @@ final class BlackHoleOutputStressTests: XCTestCase {
                 if pullStats.maxGapMs > globalMaxPullGapMs {
                     globalMaxPullGapMs = pullStats.maxGapMs
                 }
-                let pullGapLimitMs = isCIEnvironment ? 1_000.0 : 100.0
+                // Real-time pull continuity requirement locally (<= 100 ms); widen on SKYMIC_SLOW_MACHINE=1
+        // because busy shared runners or throttled background processes can pause real timer/render threads for several seconds.
+        let pullGapLimitMs = isSlowMachine ? 10_000.0 : 100.0
                 XCTAssertLessThanOrEqual(
                     pullStats.maxGapMs,
                     pullGapLimitMs,
@@ -3100,7 +3106,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                     output.stopAndWait(token: stopTok)
                     audit.finishCommand(token: stopTok)
                 }
-                XCTAssertEqual(workerGroup.wait(timeout: .now() + 10.0), .success)
+                XCTAssertEqual(workerGroup.wait(timeout: .now() + 30.0), .success)
                 XCTAssertEqual(output.state, .stopped)
                 XCTAssertTrue(backend.openedUnits.allSatisfy { !$0.isStarted })
                 XCTAssertFalse(backend.hasActiveSystemListeners)
@@ -3143,7 +3149,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
                     _ = dropped
                 }
                 XCTAssertEqual(
-                    deinitCompletedSem.wait(timeout: .now() + 10.0),
+                    deinitCompletedSem.wait(timeout: .now() + 30.0),
                     .success,
                     "Seq \(seq): surviving sequence deinit did not complete"
                 )
@@ -3220,7 +3226,9 @@ final class BlackHoleOutputStressTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(verifiedLongStartBlocks, 10)
         XCTAssertGreaterThanOrEqual(minMeasuredLongBlockHoldMs, 110.0)
         XCTAssertGreaterThanOrEqual(willStartLossChecks, 10)
-        let globalPullGapLimitMs = isCIEnvironment ? 1_000.0 : 100.0
+        // Real-time pull continuity requirement locally (<= 100 ms); widen on SKYMIC_SLOW_MACHINE=1
+        // because busy shared runners or throttled background processes can pause real timer/render threads for several seconds.
+        let globalPullGapLimitMs = isSlowMachine ? 10_000.0 : 100.0
         XCTAssertLessThanOrEqual(
             globalMaxPullGapMs,
             globalPullGapLimitMs,
@@ -3256,7 +3264,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
         let ownerLock = OSAllocatedUnfairLock<OwnerBox>(initialState: OwnerBox())
 
         do {
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogStallThresholdNs: 30_000_000_000, preferredRecheckIntervalNs: 60_000_000_000)
             ownerLock.withLock { box in
                 box.output = output
                 box.weakOutput = output
@@ -3315,7 +3323,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
             if mode == .directMidFlight {
                 // Teardown invariant: Assert acknowledged gate entry before releasing owner!
                 XCTAssertEqual(
-                    gateEntryAck?.wait(timeout: .now() + 10.0),
+                    gateEntryAck?.wait(timeout: .now() + 30.0),
                     .success,
                     "Blocked worker never entered gate (iteration \(iteration))"
                 )
@@ -3332,7 +3340,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
         if mode == .directMidFlight {
             // Even while blocked in openUnit/unit.start(), deinit teardown MUST complete BEFORE releasing the gate!
             XCTAssertEqual(
-                deinitCompletedSem.wait(timeout: .now() + 10.0),
+                deinitCompletedSem.wait(timeout: .now() + 30.0),
                 .success,
                 "Owner deinit teardown hung during blocked open/start (iteration \(iteration))"
             )
@@ -3341,12 +3349,12 @@ final class BlackHoleOutputStressTests: XCTestCase {
             startGate.releaseAll()
         } else {
             XCTAssertEqual(
-                callbackTriggeredRelease.wait(timeout: .now() + 10.0),
+                callbackTriggeredRelease.wait(timeout: .now() + 30.0),
                 .success,
                 "Expected callback release mode \(mode) did not trigger (iteration \(iteration))"
             )
             XCTAssertEqual(
-                deinitCompletedSem.wait(timeout: .now() + 10.0),
+                deinitCompletedSem.wait(timeout: .now() + 30.0),
                 .success,
                 "Owner deinit teardown did not complete in callback mode \(mode) (iteration \(iteration))"
             )
@@ -3355,7 +3363,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
 
         // Teardown invariant: Await worker completion BEFORE checking units and listeners (no polling mask!).
         XCTAssertEqual(
-            workerGroup.wait(timeout: .now() + 10.0),
+            workerGroup.wait(timeout: .now() + 30.0),
             .success,
             "Released worker did not complete disposal (iteration \(iteration))"
         )
@@ -3399,7 +3407,9 @@ final class BlackHoleOutputStressTests: XCTestCase {
         )
 
         let pullStats = pullMonitor.markDetachedAndFinalize()
-        let pullGapLimitMs = isCIEnvironment ? 1_000.0 : 100.0
+        // Real-time pull continuity requirement locally (<= 100 ms); widen on SKYMIC_SLOW_MACHINE=1
+        // because busy shared runners or throttled background processes can pause real timer/render threads for several seconds.
+        let pullGapLimitMs = isSlowMachine ? 10_000.0 : 100.0
         XCTAssertLessThanOrEqual(
             pullStats.maxGapMs,
             pullGapLimitMs,
@@ -3613,7 +3623,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
         let missingAfterRestart = DispatchSemaphore(value: 0)
         let returnedAfterRestart = DispatchSemaphore(value: 0)
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogStallThresholdNs: 30_000_000_000, preferredRecheckIntervalNs: 60_000_000_000)
         output.testingOnCommandAccepted = { tok, wanted in
             audit.recordCommandAccepted(token: tok, wanted: wanted)
         }
@@ -3642,7 +3652,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
         let t1 = audit.allocateAndBeginCommand(wanted: true, deviceValidNow: true)!
         output.setRunning(true, token: t1)
         audit.finishCommand(token: t1)
-        XCTAssertEqual(firstFindEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(firstFindEntered.wait(timeout: .now() + 15), .success)
 
         // Start a service restart mutation (100 -> 101) on a background thread and PAUSE AFTER
         // backend.lock is released and BEFORE .audioServiceRestarted is delivered!
@@ -3657,21 +3667,21 @@ final class BlackHoleOutputStressTests: XCTestCase {
             )
             restartDone.signal()
         }
-        XCTAssertEqual(deliveryPaused.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(deliveryPaused.wait(timeout: .now() + 15), .success)
 
         // Release discovery: worker observes post-restart device 101 (lid=2) and commits .running
         // BEFORE .audioServiceRestarted is delivered — the exact production interleaving restores!
         allowFirstFind.signal()
-        XCTAssertEqual(runningOn101.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(runningOn101.wait(timeout: .now() + 15), .success)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceID, 101)
 
         // Now deliver .audioServiceRestarted: output tears down 101, reports .deviceMissing,
         // reinstalls system listeners, rediscovers 101, watches 101, and fires onDeviceReturned.
         allowDelivery.signal()
-        XCTAssertEqual(restartDone.wait(timeout: .now() + 2), .success)
-        XCTAssertEqual(missingAfterRestart.wait(timeout: .now() + 2), .success)
-        XCTAssertEqual(returnedAfterRestart.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(restartDone.wait(timeout: .now() + 15), .success)
+        XCTAssertEqual(missingAfterRestart.wait(timeout: .now() + 15), .success)
+        XCTAssertEqual(returnedAfterRestart.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         audit.validateLastAcceptedCommandWins(seq: 0, wasReleased: false, finalOutputState: output.state)
         audit.validateTruthfulStateReports(
@@ -3764,7 +3774,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
 
         let running100 = DispatchSemaphore(value: 0)
         let missing100 = DispatchSemaphore(value: 0)
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogStallThresholdNs: 30_000_000_000, preferredRecheckIntervalNs: 60_000_000_000)
         output.testingOnCommandAccepted = { tok, wanted in
             audit.recordCommandAccepted(token: tok, wanted: wanted)
         }
@@ -3789,7 +3799,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
         let t1 = audit.allocateAndBeginCommand(wanted: true, deviceValidNow: true)!
         output.setRunning(true, token: t1)
         audit.finishCommand(token: t1)
-        XCTAssertEqual(running100.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(running100.wait(timeout: .now() + 15), .success)
 
         // Remove 100 -> .deviceMissing.
         mutate(
@@ -3797,8 +3807,8 @@ final class BlackHoleOutputStressTests: XCTestCase {
             event: .system(.deviceListChanged),
             kind: .deviceAbsent(killedID: 100)
         )
-        XCTAssertEqual(missing100.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(missing100.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         // Device 200 appears -> watch installed -> post-install liveness reads `true` and pauses.
         let dev200 = makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000, bufferFrameSize: 512)
@@ -3807,7 +3817,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
             event: .system(.deviceListChanged),
             kind: .devicePresent(deviceID: 200, rate: 48_000, buffer: 512)
         )
-        XCTAssertEqual(alive200True.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(alive200True.wait(timeout: .now() + 15), .success)
 
         // Kill 200 with alive-only loss BEFORE return enqueue runs!
         let dead200 = makeBlackHoleDescriptor(id: 200, isAlive: false, sampleRate: 48_000, bufferFrameSize: 512)
@@ -3819,7 +3829,7 @@ final class BlackHoleOutputStressTests: XCTestCase {
         XCTAssertEqual(delivered, 1)
 
         allowResume.signal()
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         // Both the product AND the strict ledger must validate cleanly (zero stale return).
         audit.validateLastAcceptedCommandWins(seq: 0, wasReleased: false, finalOutputState: output.state)

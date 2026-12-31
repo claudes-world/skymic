@@ -46,7 +46,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
             makeDescriptor(id: 60, uid: KnownOutputDevices.skyMic.uid),
         ])
 
-        let output = BlackHoleOutput(backend: backend)
+        let output = BlackHoleOutput(backend: backend, watchdogNowNs: { 10_000_000_000 })
         let runningExp = expectation(description: "running on SkyMic")
         output.onState = { _, state in
             if case .running = state {
@@ -54,7 +54,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
             }
         }
         output.setRunning(true, token: 1)
-        wait(for: [runningExp], timeout: 2.0)
+        wait(for: [runningExp], timeout: 15.0)
 
         let snap = output.metricsSnapshot()
         XCTAssertEqual(snap.boundDeviceUID, KnownOutputDevices.skyMic.uid)
@@ -70,7 +70,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
             makeDescriptor(id: 50, uid: KnownOutputDevices.blackHole2ch.uid),
         ])
 
-        let output = BlackHoleOutput(backend: backend)
+        let output = BlackHoleOutput(backend: backend, watchdogNowNs: { 10_000_000_000 })
         let runningExp = expectation(description: "running on BlackHole 2ch fallback")
         output.onState = { _, state in
             if case .running = state {
@@ -78,7 +78,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
             }
         }
         output.setRunning(true, token: 1)
-        wait(for: [runningExp], timeout: 2.0)
+        wait(for: [runningExp], timeout: 15.0)
 
         let snap = output.metricsSnapshot()
         XCTAssertEqual(snap.boundDeviceUID, KnownOutputDevices.blackHole2ch.uid)
@@ -93,7 +93,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         let skyMic = makeDescriptor(id: 60, uid: KnownOutputDevices.skyMic.uid)
         backend.setDevices([blackHole])
 
-        let output = BlackHoleOutput(backend: backend)
+        let output = BlackHoleOutput(backend: backend, watchdogNowNs: { 10_000_000_000 })
         let initialExp = expectation(description: "initial running on BlackHole")
         let upgradedExp = expectation(description: "rebuilt onto SkyMic")
         let fallbackExp = expectation(description: "rebuilt back to BlackHole")
@@ -112,13 +112,13 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        wait(for: [initialExp], timeout: 2.0)
+        wait(for: [initialExp], timeout: 15.0)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceUID, KnownOutputDevices.blackHole2ch.uid)
 
         // Install SkyMic alongside BlackHole -> output rebuilds onto higher-priority SkyMic.
         backend.setDevices([blackHole, skyMic])
         backend.emitSystemEvent(.deviceListChanged)
-        wait(for: [upgradedExp], timeout: 2.0)
+        wait(for: [upgradedExp], timeout: 15.0)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceUID, KnownOutputDevices.skyMic.uid)
 
         // Uninstall SkyMic while BlackHole stays -> rebuilds back to BlackHole fallback.
@@ -129,7 +129,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         }
         backend.setDevices([blackHole])
         backend.emitSystemEvent(.deviceListChanged)
-        wait(for: [fallbackExp], timeout: 2.0)
+        wait(for: [fallbackExp], timeout: 15.0)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceUID, KnownOutputDevices.blackHole2ch.uid)
 
         output.stopAndWait(token: 2)
@@ -142,7 +142,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
             makeDescriptor(id: 11, uid: "com.example.othervirtual"),
         ])
 
-        let output = BlackHoleOutput(backend: backend)
+        let output = BlackHoleOutput(backend: backend, watchdogNowNs: { 10_000_000_000 })
         let missingExp = expectation(description: "deviceMissing")
         output.onState = { _, state in
             if case .deviceMissing = state {
@@ -150,7 +150,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
             }
         }
         output.setRunning(true, token: 1)
-        wait(for: [missingExp], timeout: 2.0)
+        wait(for: [missingExp], timeout: 15.0)
         XCTAssertNil(output.metricsSnapshot().boundDeviceUID)
 
         output.stopAndWait(token: 2)
@@ -200,6 +200,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         let output = BlackHoleOutput(
             backend: backend,
             drainIntervalMs: 10,
+            watchdogNowNs: { 10_000_000_000 },
             preferredRecheckIntervalNs: 25_000_000
         )
 
@@ -215,7 +216,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        wait(for: [fallbackExp], timeout: 2.0)
+        wait(for: [fallbackExp], timeout: 15.0)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceUID, KnownOutputDevices.blackHole2ch.uid)
         XCTAssertTrue(output.testingIsPreferredRecheckArmed, "Recheck must be armed while on fallback")
 
@@ -223,7 +224,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         let healthySkyMic = makeDescriptor(id: 60, uid: KnownOutputDevices.skyMic.uid)
         backend.setDevices([healthySkyMic, healthyBlackHole])
 
-        wait(for: [recoveredExp], timeout: 2.0)
+        wait(for: [recoveredExp], timeout: 15.0)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceUID, KnownOutputDevices.skyMic.uid)
         XCTAssertFalse(output.testingIsPreferredRecheckArmed, "Recheck must disarm once primary SkyMic is active")
 
@@ -250,6 +251,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         let output = BlackHoleOutput(
             backend: backend,
             drainIntervalMs: 10,
+            watchdogNowNs: { 10_000_000_000 },
             preferredRecheckIntervalNs: 25_000_000
         )
 
@@ -269,15 +271,15 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        wait(for: [failedExp], timeout: 2.0)
+        wait(for: [failedExp], timeout: 15.0)
         XCTAssertTrue(output.testingIsPreferredRecheckArmed, "Recheck must be armed while unavailable")
 
         // Recover SkyMic capabilities on the SAME deviceID without emitting .deviceListChanged!
         backend.setDevices([makeDescriptor(id: 60, uid: KnownOutputDevices.skyMic.uid)])
-        wait(for: [returnedExp], timeout: 2.0)
+        wait(for: [returnedExp], timeout: 15.0)
 
         output.setRunning(true, token: 2)
-        wait(for: [runningExp], timeout: 2.0)
+        wait(for: [runningExp], timeout: 15.0)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceUID, KnownOutputDevices.skyMic.uid)
         XCTAssertFalse(output.testingIsPreferredRecheckArmed)
 
@@ -291,6 +293,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         let output = BlackHoleOutput(
             backend: backend,
             drainIntervalMs: 10,
+            watchdogNowNs: { 10_000_000_000 },
             preferredRecheckIntervalNs: 25_000_000
         )
 
@@ -310,14 +313,14 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        wait(for: [missingExp], timeout: 2.0)
+        wait(for: [missingExp], timeout: 15.0)
         XCTAssertTrue(output.testingIsPreferredRecheckArmed)
 
         backend.setDevices([makeDescriptor(id: 60, uid: KnownOutputDevices.skyMic.uid)])
-        wait(for: [returnedExp], timeout: 2.0)
+        wait(for: [returnedExp], timeout: 15.0)
 
         output.setRunning(true, token: 2)
-        wait(for: [runningExp], timeout: 2.0)
+        wait(for: [runningExp], timeout: 15.0)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceUID, KnownOutputDevices.skyMic.uid)
         XCTAssertFalse(output.testingIsPreferredRecheckArmed)
 
@@ -331,6 +334,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         let output = BlackHoleOutput(
             backend: backend,
             drainIntervalMs: 10,
+            watchdogNowNs: { 10_000_000_000 },
             preferredRecheckIntervalNs: 20_000_000
         )
         let runningExp = expectation(description: "running on primary SkyMic")
@@ -339,7 +343,7 @@ final class KnownOutputDeviceSelectionTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        wait(for: [runningExp], timeout: 2.0)
+        wait(for: [runningExp], timeout: 15.0)
         XCTAssertFalse(output.testingIsPreferredRecheckArmed)
 
         let countAtRunning = backend.findDeviceMainThreadChecks.count

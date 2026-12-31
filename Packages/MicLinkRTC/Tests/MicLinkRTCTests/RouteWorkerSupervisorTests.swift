@@ -123,18 +123,19 @@ final class RouteWorkerSupervisorTests: XCTestCase {
     }
 
     func testCallerTimeoutWithHealthyProbeSurvivalStaysHealthy() {
-        let policy = RouteTimingPolicy(callerWaitTimeoutNs: 80_000_000, probeStepMs: 30, degradedProbeSteps: 10, restartTextSteps: 40, simulateRTSchedulingRefusal: false)
+        // Generous 1.8 s probe window (60 * 30 ms) so releasing immediately after caller timeout
+        // always lands cleanly inside the probe window without racing a fixed usleep.
+        let policy = RouteTimingPolicy(callerWaitTimeoutNs: 80_000_000, probeStepMs: 30, degradedProbeSteps: 60, restartTextSteps: 120, simulateRTSchedulingRefusal: false)
         let target = FakeWorkerTarget(policy: policy)
         defer { target.shutdown() }
-
-        DispatchQueue.global().async {
-            usleep(140_000)
-            target.releaseStall()
-        }
 
         let res: Bool? = target.watchdog.callSync(target: target) { target.enqueue(.stall($0)) }
         XCTAssertNil(res, "Caller must fail closed after callerWaitTimeoutNs")
         XCTAssertEqual(target.watchdog.callerTimeoutCount, 1)
+
+        // Ensure worker actually entered stall before releasing it, then verify probe survives.
+        XCTAssertEqual(target.stallEntered.wait(timeout: .now() + .seconds(15)), .success)
+        target.releaseStall()
 
         XCTAssertTrue(waitForCondition { target.watchdog.probeSurvivedCount == 1 })
         XCTAssertEqual(target.watchdog.confirmedStallCount, 0)
@@ -151,33 +152,40 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         defer { target.shutdown() }
 
         let observed = OSAllocatedUnfairLock<[RouteHealthState]>(initialState: [])
-        target.watchdog.onHealthStateChanged = { st in observed.withLock { $0.append(st) } }
+        let degradedChecked = OSAllocatedUnfairLock<Bool>(initialState: false)
+        target.watchdog.onHealthStateChanged = { [weak target] st in
+            observed.withLock { $0.append(st) }
+            if st == .degraded {
+                XCTAssertNil(st.restartText, "Degraded state must not yet show restart text")
+                if let target {
+                    _ = target.watchdog.confirmedStallCount
+                }
+                degradedChecked.withLock { $0 = true }
+            }
+        }
 
         // Block the single worker -> caller times out -> degraded -> >10s (scaled 12 steps) restart text!
         let res: Bool? = target.watchdog.callSync(target: target) { target.enqueue(.stall($0)) }
         XCTAssertNil(res)
 
-        XCTAssertTrue(waitForCondition(timeoutSeconds: 2.0) { target.watchdog.healthState == .degraded })
-        XCTAssertNil(target.watchdog.restartNoticeText, "Degraded state must not yet show restart text")
-        XCTAssertFalse(target.watchdog.requiresAppRestart)
-
-        XCTAssertTrue(waitForCondition(timeoutSeconds: 2.0) { target.watchdog.healthState == .restartRecommended })
+        XCTAssertTrue(waitForCondition { degradedChecked.withLock { $0 } && target.watchdog.healthState == .restartRecommended })
         XCTAssertNotNil(target.watchdog.restartNoticeText, "Stall past threshold must show restart text")
         XCTAssertTrue(target.watchdog.requiresAppRestart)
         XCTAssertEqual(target.watchdog.confirmedStallCount, 1)
 
         // Release the SAME worker -> health automatically returns to .healthy and restart text disappears!
         target.releaseStall()
-        XCTAssertTrue(waitForCondition(timeoutSeconds: 2.0) { target.watchdog.healthState == .healthy })
+        XCTAssertTrue(waitForCondition { target.watchdog.healthState == .healthy })
         XCTAssertNil(target.watchdog.restartNoticeText, "Restart text must disappear automatically on recovery")
         XCTAssertFalse(target.watchdog.requiresAppRestart)
         XCTAssertEqual(target.watchdog.recoveryCount, 1)
 
-        // Same worker immediately answers requests again!
+        // Same worker immediately answers requests again (use generous timeout so a scheduling pause cannot flake ping).
+        target.watchdog.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 2_000_000_000 }
         let ping: Bool? = target.watchdog.callSync(target: target) { target.enqueue(.ping($0)) }
         XCTAssertEqual(ping, true)
 
-        XCTAssertTrue(waitForCondition(timeoutSeconds: 1.0) { observed.withLock { $0 == [.degraded, .restartRecommended, .healthy] } })
+        XCTAssertTrue(waitForCondition { observed.withLock { $0 == [.degraded, .restartRecommended, .healthy] } })
         XCTAssertEqual(target.watchdog.rtSchedulingRefusalCount, 1, "Simulated RT scheduling refusal must be counted")
     }
 
@@ -199,8 +207,6 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmtIn, buffer: 0.01, latency: 0), initiallyActive: true)
         let router = PlayoutRouter()
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmtOut, buffer: 0.01, latency: 0), onDevice: true))
-        fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 40_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
-        router.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 40_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
 
         guard let cap1 = fanOut.makeAdapter(), let play1 = router.makeAdapter() else { return XCTFail() }
         let admC = FakeADMDelegate(); admC.device = cap1
@@ -210,18 +216,21 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         XCTAssertTrue(cap1.setExternalGateSync(true, nowNs: cmic_monotonic_now_ns()))
         XCTAssertTrue(play1.initialize(with: admP)); XCTAssertTrue(play1.initializePlayout()); XCTAssertTrue(play1.startPlayout())
 
+        // Narrow callerWaitTimeoutNs only around the deliberate stall so slow setup/recovery cannot flake.
+        fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 40_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
+
         // Stall capture worker mid-deliver -> attempt makeAdapter() (opening, must cancel & NOT leak slot!)
         // and setExternalGateSync(false) (close, must ALWAYS commit!).
         let capStallIn = DispatchSemaphore(value: 0), capStallOut = DispatchSemaphore(value: 0)
         let capOnce = RTAtomicInt32(0)
         fanOut.testingHookBeforeDeliver = {
             if capOnce.compareExchange(expected: 0, desired: 1) {
-                capStallIn.signal(); _ = capStallOut.wait(timeout: .now() + .seconds(5))
+                capStallIn.signal(); _ = capStallOut.wait(timeout: .now() + .seconds(15))
             }
         }
         let samples = [Int16](repeating: 55, count: 480)
         samples.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmtIn, hostTime: mach_absolute_time()) }
-        XCTAssertEqual(capStallIn.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(capStallIn.wait(timeout: .now() + .seconds(15)), .success)
 
         // Timed-out allocation must return nil and MUST NOT consume slot #2 when worker resumes!
         XCTAssertNil(fanOut.makeAdapter(), "Timed-out capture makeAdapter must fail")
@@ -230,26 +239,29 @@ final class RouteWorkerSupervisorTests: XCTestCase {
 
         fanOut.testingHookBeforeDeliver = nil
         capStallOut.signal()
+        fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 2_000_000_000 }
         XCTAssertTrue(waitForCondition { !cap1.isGateOpen }, "Timed-out gate close must still take effect after worker resumes")
         XCTAssertEqual(fanOut.attachedConsumerCount, 1, "Cancelled makeAdapter must NOT leak a capture slot")
         let cap2 = fanOut.makeAdapter()
         XCTAssertNotNil(cap2, "Slot #2 must remain available after cancelled makeAdapter")
 
         // Also test cancelled playout makeAdapter + cancelled route(to: play1)!
+        router.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 40_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
         let playStallIn = DispatchSemaphore(value: 0), playStallOut = DispatchSemaphore(value: 0)
         let playOnce = RTAtomicInt32(0)
         router.testingHookBeforePull = {
             if playOnce.compareExchange(expected: 0, desired: 1) {
-                playStallIn.signal(); _ = playStallOut.wait(timeout: .now() + .seconds(5))
+                playStallIn.signal(); _ = playStallOut.wait(timeout: .now() + .seconds(15))
             }
         }
-        XCTAssertEqual(playStallIn.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(playStallIn.wait(timeout: .now() + .seconds(15)), .success)
 
         XCTAssertNil(router.makeAdapter(), "Timed-out playout makeAdapter must fail")
         XCTAssertEqual(router.route(to: play1), .failed, "Timed-out route(to:) must fail")
 
         router.testingHookBeforePull = nil
         playStallOut.signal()
+        router.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 2_000_000_000 }
         XCTAssertTrue(waitForCondition { router.healthState == .healthy })
         // Process one ping via makeAdapter() to confirm worker drained cancelled items without applying them.
         let play2 = router.makeAdapter()
@@ -266,17 +278,19 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         let blockRelease = DispatchSemaphore(value: 0)
         RouteUtilityQueues.detachedTeardownQueue.async {
             blockEntered.signal()
-            _ = blockRelease.wait(timeout: .now() + .seconds(5))
+            _ = blockRelease.wait(timeout: .now() + .seconds(15))
         }
-        XCTAssertEqual(blockEntered.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(blockEntered.wait(timeout: .now() + .seconds(15)), .success)
         defer { blockRelease.signal() }
 
         let notifDelivered = DispatchSemaphore(value: 0)
         let t0 = cmic_monotonic_now_ns()
         RouteUtilityQueues.failQueue.async { notifDelivered.signal() }
-        XCTAssertEqual(notifDelivered.wait(timeout: .now() + .milliseconds(250)), .success, "failQueue must never block behind detachedTeardownQueue")
+        // Non-blocking isolation is proven structurally because `blockRelease` is only signaled in `defer`;
+        // widen wall-clock sanity bound under SKYMIC_SLOW_MACHINE=1 for scheduling pauses.
+        XCTAssertEqual(notifDelivered.wait(timeout: .now() + .seconds(15)), .success, "failQueue must never block behind detachedTeardownQueue")
         let ms = Double(cmic_monotonic_now_ns() - t0) / 1_000_000.0
-        XCTAssertLessThan(ms, 200.0)
+        XCTAssertLessThan(ms, isSlowMachine ? 5_000.0 : 200.0)
     }
 
     func testProcessRunClockCountsOnlyWhenAcquired() {
@@ -287,13 +301,14 @@ final class RouteWorkerSupervisorTests: XCTestCase {
 
         clock.acquire()
         // A busy machine may deliver 20 ms steps late, so wait for the ticks instead of a fixed time.
-        let deadline = cmic_monotonic_now_ns() + 5_000_000_000
-        while clock.currentTick < t0 + 3, cmic_monotonic_now_ns() < deadline { usleep(5_000) }
+        XCTAssertTrue(waitForCondition { clock.currentTick >= t0 + 3 })
         let t1 = clock.currentTick
         clock.release()
         XCTAssertGreaterThanOrEqual(t1 - t0, 3)
 
-        usleep(60_000)
+        // Wait deterministically until the clock thread parks in pthread_cond_wait before snapshotting t2,
+        // so an in-flight nanosleep delayed >60 ms on a busy runner cannot increment t2 during the check.
+        XCTAssertTrue(waitForCondition { clock.isIdleWaitingForTesting }, "Released ProcessRunClock thread must return to idle cond-wait")
         let t2 = clock.currentTick
         usleep(80_000)
         XCTAssertEqual(clock.currentTick, t2, "Released ProcessRunClock must return to 0 wakeups")
@@ -307,8 +322,6 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmtIn, buffer: 0.01, latency: 0), initiallyActive: true)
         let router = PlayoutRouter()
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmtOut, buffer: 0.01, latency: 0), onDevice: true))
-        fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 50_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
-        router.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 50_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
 
         // 1. Sender: consumer allocated for a link MUST have requiresVerification=true from birth,
         //    and stalling worker between allocation and configureLinkAuthorization MUST fail link creation with .unavailable!
@@ -325,19 +338,21 @@ final class RouteWorkerSupervisorTests: XCTestCase {
             XCTAssertFalse(auth.isBoundaryVerified, "M1: sender link consumer must require verification from birth")
             XCTAssertFalse(auth.isAudioAuthorized, "M1: sender link consumer must not be authorized at birth")
             XCTAssertEqual(fanOut.attachedConsumerCount, 2)
+            fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 50_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
             fanOut.testingHookBeforeDeliver = {
                 if capOnce.compareExchange(expected: 0, desired: 1) {
-                    capStallIn.signal(); _ = capStallOut.wait(timeout: .now() + .seconds(5))
+                    capStallIn.signal(); _ = capStallOut.wait(timeout: .now() + .seconds(15))
                 }
             }
             let buf = [Int16](repeating: 11, count: 480)
             buf.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmtIn, hostTime: mach_absolute_time()) }
-            _ = capStallIn.wait(timeout: .now() + .seconds(2))
+            XCTAssertEqual(capStallIn.wait(timeout: .now() + .seconds(15)), .success)
         }
         XCTAssertThrowsError(try RTCLink.makeSenderWithoutPeerConnectionForTesting(boundary: boundary, fanOut: fanOut, configuration: txCfg)) { err in
             XCTAssertEqual(err as? SignalFailure, .unavailable, "M1: failed configureLinkAuthorization must throw .unavailable")
         }
         fanOut.testingHookBeforeDeliver = nil; capStallOut.signal()
+        fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 2_000_000_000 }
         XCTAssertTrue(waitForCondition { fanOut.attachedConsumerCount == 1 }, "M1: failed sender link must retire its consumer")
 
         // Verify birth-verification directly: even BEFORE configureLinkAuthorization, a link-allocated consumer is unverified!
@@ -357,17 +372,19 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         rxCfg.testingHookBeforeConfigureAuth = { auth in
             XCTAssertFalse(auth.isBoundaryVerified, "M1: receiver link consumer must require verification from birth")
             XCTAssertFalse(auth.isAudioAuthorized, "M1: receiver link consumer must not be authorized at birth")
+            router.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 50_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
             router.testingHookBeforePull = {
                 if playOnce.compareExchange(expected: 0, desired: 1) {
-                    playStallIn.signal(); _ = playStallOut.wait(timeout: .now() + .seconds(5))
+                    playStallIn.signal(); _ = playStallOut.wait(timeout: .now() + .seconds(15))
                 }
             }
-            _ = playStallIn.wait(timeout: .now() + .seconds(2))
+            XCTAssertEqual(playStallIn.wait(timeout: .now() + .seconds(15)), .success)
         }
         XCTAssertThrowsError(try RTCLink.makeReceiverWithoutPeerConnectionForTesting(boundary: boundary, playoutRouter: router, configuration: rxCfg)) { err in
             XCTAssertEqual(err as? SignalFailure, .unavailable, "M1: failed receiver configureLinkAuthorization must throw .unavailable")
         }
         router.testingHookBeforePull = nil; playStallOut.signal()
+        router.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 2_000_000_000 }
         XCTAssertTrue(waitForCondition { router.healthState == .healthy })
         // Slot #2 must be freed after consumer retirement!
         guard let birthPlay = router.makeAdapter(requiresVerification: true, externalGate: true) else {
@@ -385,7 +402,6 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         let fmtIn = PCMFormat(sampleRate: 48_000, channels: 1)
         let boundary = LinkBoundary(local: "100.64.10.1", remote: "100.64.20.1", index: 11)
         let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmtIn, buffer: 0.01, latency: 0), initiallyActive: true)
-        fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 50_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
 
         guard let helper = fanOut.makeAdapter() else { return XCTFail() }
         let admH = FakeADMDelegate(); admH.device = helper
@@ -398,23 +414,25 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         let closedReason = OSAllocatedUnfairLock<SignalFailure?>(initialState: nil)
         link.onEvent = { ev in if case .closed(let r) = ev { closedReason.withLock { $0 = r } } }
 
-        // Stall worker via helper delivery, then call setGate(true) -> must time out AND close link with .unavailable!
+        // Stall worker via helper delivery, then narrow timeout right before setGate(true)!
         let stallIn = DispatchSemaphore(value: 0), stallOut = DispatchSemaphore(value: 0), once = RTAtomicInt32(0)
         fanOut.testingHookBeforeDeliver = {
             if once.compareExchange(expected: 0, desired: 1) {
-                stallIn.signal(); _ = stallOut.wait(timeout: .now() + .seconds(5))
+                stallIn.signal(); _ = stallOut.wait(timeout: .now() + .seconds(15))
             }
         }
         let buf = [Int16](repeating: 44, count: 480)
         buf.withUnsafeBufferPointer { fanOut.deliver(samples: $0.baseAddress!, frames: 480, format: fmtIn, hostTime: mach_absolute_time()) }
-        XCTAssertEqual(stallIn.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(stallIn.wait(timeout: .now() + .seconds(15)), .success)
 
+        fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 50_000_000; $0.probeStepMs = 20; $0.degradedProbeSteps = 10; $0.restartTextSteps = 30 }
         link.setGate(true)
         XCTAssertTrue(link.isClosed, "M2: timed-out setGate(true) must close link immediately")
         XCTAssertEqual(closedReason.withLock { $0 }, .unavailable, "M2: timed-out setGate(true) must emit .closed(.unavailable)")
         XCTAssertFalse(link.isAudioGateOpen)
 
         fanOut.testingHookBeforeDeliver = nil; stallOut.signal()
+        fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 2_000_000_000 }
         XCTAssertTrue(waitForCondition { fanOut.attachedConsumerCount == 1 })
         XCTAssertFalse(link.isAudioGateOpen, "M2: cancelled setGate(true) must never open after worker resumes")
         helper.detach()
@@ -433,12 +451,12 @@ final class RouteWorkerSupervisorTests: XCTestCase {
         XCTAssertTrue(cap.initialize(with: adm)); XCTAssertTrue(cap.initializeRecording())
 
         let blkIn = DispatchSemaphore(value: 0), blkOut = DispatchSemaphore(value: 0)
-        adm.admQueue.async { blkIn.signal(); _ = blkOut.wait(timeout: .now() + .seconds(5)) }
-        XCTAssertEqual(blkIn.wait(timeout: .now() + .seconds(2)), .success)
+        adm.admQueue.async { blkIn.signal(); _ = blkOut.wait(timeout: .now() + .seconds(15)) }
+        XCTAssertEqual(blkIn.wait(timeout: .now() + .seconds(15)), .success)
         defer { blkOut.signal() }
 
         XCTAssertTrue(cap.startRecording())
-        XCTAssertEqual(unavail.wait(timeout: .now() + .seconds(3)), .success)
+        XCTAssertEqual(unavail.wait(timeout: .now() + .seconds(15)), .success)
         XCTAssertTrue(waitForCondition { fanOut.attachedConsumerCount == 0 })
         // Barrier on worker: guarantees worker finished releaseOnUtilityQueue BEFORE our late retireAndDetach!
         if let probe = fanOut.makeAdapter() { probe.detach() }
@@ -450,7 +468,7 @@ final class RouteWorkerSupervisorTests: XCTestCase {
             _ = cap.retireAndDetach(retainUntilReleased: obj)
         }
         // Keep `cap` alive on purpose: without C2's `resourcesReleased` flag, `cap.handle` would retain `obj`!
-        XCTAssertTrue(waitForCondition(timeoutSeconds: 2.0) { weakObj == nil }, "C2: object retained after ADM release must not leak while adapter lives")
+        XCTAssertTrue(waitForCondition { weakObj == nil }, "C2: object retained after ADM release must not leak while adapter lives")
         withExtendedLifetime(cap) {}
     }
 

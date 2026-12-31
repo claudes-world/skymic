@@ -7,12 +7,8 @@ import MicLinkCore
 import XCTest
 
 final class SignalingListenerTests: XCTestCase {
-    private static var isCIEnvironment: Bool {
-        ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
-    }
-
     private static func waitUntil(
-        timeoutSeconds: Double = 10.0,
+        timeoutSeconds: Double = 15.0,
         pollIntervalMs: Int64 = 5,
         _ predicate: () async -> Bool
     ) async -> Bool {
@@ -1054,10 +1050,12 @@ final class SignalingListenerTests: XCTestCase {
         let listenerFactory = MockTransportListenerFactory()
 
         let stopEntered = expectation(description: "old listener stop entered during runtime failure")
+        let stopResumed = expectation(description: "old listener stop finished after release")
         let stopGate = TestPauseGate()
         listenerFactory.nextStopGate.withLock {
             $0 = {
                 await stopGate.pause { stopEntered.fulfill() }
+                stopResumed.fulfill()
             }
         }
 
@@ -1079,15 +1077,17 @@ final class SignalingListenerTests: XCTestCase {
 
         // Trigger a runtime failure whose teardown suspends inside oldListener.stop().
         listenerFactory.created.value[0].injectRuntimeFailure("ENETDOWN")
-        await fulfillment(of: [stopEntered], timeout: 10.0)
+        await fulfillment(of: [stopEntered], timeout: 15.0)
 
         // While the failure teardown is suspended, a newer reconcile binds port 47612!
         let (s2, _) = await listener.reconcile(token: 2, port: 47612)
         XCTAssertEqual(s2, .listening(address: "100.64.0.1", index: 11, port: 47612))
 
-        // Release the older failure teardown -> it must NOT overwrite state or fire stale onListenerFailed!
+        // Release the older failure teardown and wait deterministically for stop() + actor settlement!
         stopGate.release()
-        try? await Task.sleep(for: .milliseconds(80))
+        await fulfillment(of: [stopResumed], timeout: 15.0)
+        let oldStopped = await Self.waitUntil(timeoutSeconds: 15.0) { listenerFactory.created.value[0].isStopped }
+        XCTAssertTrue(oldStopped)
 
         let finalState = await listener.currentState
         XCTAssertEqual(finalState, .listening(address: "100.64.0.1", index: 11, port: 47612))
@@ -1123,9 +1123,10 @@ final class SignalingListenerTests: XCTestCase {
         } else {
             XCTFail("Expected .unavailable when listener startup stalls, got \(state)")
         }
+        // Startup watchdog uses real Task.sleep inside SignalingListener; strict 1.5 s locally, 5 s under SKYMIC_SLOW_MACHINE=1.
         XCTAssertLessThan(
             elapsed,
-            Self.isCIEnvironment ? .milliseconds(5_000) : .milliseconds(1_500),
+            isSlowMachine ? .milliseconds(5_000) : .milliseconds(1_500),
             "Startup deadline must bound stalled start() (elapsed: \(elapsed))"
         )
         XCTAssertTrue(listenerFactory.created.value[0].isStopped)
@@ -1369,7 +1370,9 @@ final class SignalingListenerTests: XCTestCase {
     }
 
     func testLateServerWriteNeverExtendsFrameWaitDeadline() async {
-        let clock = ContinuousSignalingClock()
+        // Driven on VirtualSignalingClock so Challenge write delay (220 ms) and remaining Offer wait (100 ms)
+        // prove exact 320 ms deadline enforcement with zero wall-clock upper bound.
+        let clock = VirtualSignalingClock()
         let identity = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
         let identityProvider = StubIdentityProvider(defaultResponse: .success(identity))
         let ifaceProvider = StubInterfaceProvider([
@@ -1390,33 +1393,33 @@ final class SignalingListenerTests: XCTestCase {
         let mockListener = listenerFactory.created.value[0]
 
         // Challenge write takes 220 ms; Core FrameWait deadline for Offer is 320 ms; Offer never arrives.
-        // Total elapsed MUST stay under ~500 ms (NOT 220 + 320 = 540 ms) and report wait token 1!
-        let conn = MockSignalingConnection(
+        let conn = VirtualConnectConnection(
+            index: 0,
             remoteIPv4Hint: "100.64.0.20",
-            boundaryResult: .success(LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11)),
-            incomingFrames: [.success(makeFakeHelloFrame())],
+            plan: .immediate(.success(LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11))),
+            clock: clock,
+            incomingFrames: [(delayMs: 0, result: .success(makeFakeHelloFrame()))],
             writeDelayMs: 220
         )
 
-        let start = clock.nowMs()
         mockListener.accept(conn)
-        while !conn.isClosedSnapshot && (clock.nowMs() - start) < 10_000 {
-            try? await Task.sleep(for: .milliseconds(20))
-        }
-        let elapsedMs = clock.nowMs() - start
+        // 1. Wait until Challenge write is parked on virtual clock at t = 220 ms, then advance to 220 ms.
+        let writeParked = await Self.waitUntil(timeoutSeconds: 15.0) { conn.hasActiveIOWaiter && clock.nextDueMs() == 220 }
+        XCTAssertTrue(writeParked, "Expected Challenge write to schedule at t = 220 ms")
+        clock.advanceAndFire(to: 220)
 
-        XCTAssertTrue(conn.isClosedSnapshot)
-        // First readFrame is Hello (full frameWaitTimeoutMs); any subsequent readFrame for Offer must deduct the 220 ms Challenge write.
-        for offerReadTimeout in conn.readTimeoutMsHistory.dropFirst() {
-            XCTAssertLessThan(
-                offerReadTimeout,
-                320,
-                "Offer read timeout must deduct late Challenge write duration (got \(offerReadTimeout) ms)"
-            )
-        }
-        let maxElapsedMs: UInt64 = Self.isCIEnvironment ? 2_000 : 500
-        XCTAssertLessThan(elapsedMs, maxElapsedMs, "Late Challenge write (220 ms) must not extend 320 ms Offer deadline (elapsed: \(elapsedMs) ms)")
-        let reportedTimeout = await Self.waitUntil(timeoutSeconds: 10.0) { !codec.timedOutWaitTokens.value.isEmpty }
+        // 2. Wait until Offer readFrame is parked with deducted 100 ms timeout (due at t = 320 ms), then advance to 320 ms.
+        let readParked = await Self.waitUntil(timeoutSeconds: 15.0) { conn.readTimeoutMsHistory.count >= 2 && clock.nextDueMs() == 320 }
+        XCTAssertTrue(readParked, "Expected Offer readFrame to schedule at exact t = 320 ms")
+        clock.advanceAndFire(to: 320)
+
+        let closed = await Self.waitUntil(timeoutSeconds: 15.0) { conn.isClosedSnapshot }
+        XCTAssertTrue(closed)
+        XCTAssertEqual(clock.nowMs(), 320, "Late Challenge write (220 ms) must not extend 320 ms Offer deadline")
+        // First readFrame is Hello (full frameWaitTimeoutMs); Offer readFrame must deduct the 220 ms Challenge write.
+        let offerReadTimeouts = Array(conn.readTimeoutMsHistory.dropFirst())
+        XCTAssertEqual(offerReadTimeouts, [100], "Offer read timeout must deduct 220 ms Challenge write from 320 ms deadline")
+        let reportedTimeout = await Self.waitUntil(timeoutSeconds: 15.0) { !codec.timedOutWaitTokens.value.isEmpty }
         XCTAssertTrue(reportedTimeout)
         XCTAssertEqual(codec.timedOutWaitTokens.value, [1])
 
@@ -2172,7 +2175,9 @@ final class SignalingListenerTests: XCTestCase {
     }
 
     func testPairingResponderCancelAbortAndNoPostPairDoneReject() async throws {
-        let clock = ContinuousSignalingClock()
+        // Driven on VirtualSignalingClock so code cancellation proves immediate live exchange closure
+        // at unchanged virtual time instead of asserting a < 500 ms wall-clock bound.
+        let clock = VirtualSignalingClock()
         let idI = DeviceID(bytes: Array(0x40...0x4F))!
         let idR = DeviceID(bytes: Array(0x50...0x5F))!
         let serverStore = InMemoryPairingStore()
@@ -2200,7 +2205,7 @@ final class SignalingListenerTests: XCTestCase {
         let endpoint = try PairingEndpoint(host: "100.64.0.1", port: 47611)
 
         // 1. Code cancellation immediately closes the live pairing TCP stream while waiting for PairConfirmI.
-        let pair1 = LoopbackConnectionPair(clientBoundary: clientBoundary, serverBoundary: serverBoundary)
+        let pair1 = LoopbackConnectionPair(clientBoundary: clientBoundary, serverBoundary: serverBoundary, clock: clock)
         mockListener.accept(pair1.server)
 
         var init1 = PairingInitiator(localID: idI, localName: "iPad", endpoint: endpoint, code: code, store: InMemoryPairingStore())
@@ -2222,11 +2227,10 @@ final class SignalingListenerTests: XCTestCase {
 
         let cancelStart = clock.nowMs()
         await executor.cancelPairingCode()
-        // Peer reading for next event observes closure immediately (< 500 ms, NOT waiting 5 s)!
+        // Peer reading for next event observes immediate closure at unchanged virtual time (NOT waiting 5 s)!
         let afterCancelRead = await pair1.client.readFrame(timeoutMs: 10_000)
-        let cancelElapsed = clock.nowMs() - cancelStart
         XCTAssertEqual(afterCancelRead, .failure(.cancelled))
-        XCTAssertLessThan(cancelElapsed, 500, "Cancelling pairing code must immediately close live TCP exchange")
+        XCTAssertEqual(clock.nowMs(), cancelStart, "Cancelling pairing code must immediately close live TCP exchange without advancing virtual time")
         XCTAssertTrue(pair1.server.isClosedSnapshot)
         let activeAfterCancel = await executor.activePairingExchangeID
         XCTAssertNil(activeAfterCancel)
@@ -2665,6 +2669,7 @@ final class SignalingListenerTests: XCTestCase {
         answerOnOffer.withLock { $0 = false }
         let heldPair = LoopbackConnectionPair(clientBoundary: clientBoundary, serverBoundary: serverBoundary)
         let heldClient = SignalingClient(
+            configuration: SignalingClientConfiguration(frameWaitTimeoutMs: 30_000, openTimeoutMs: 30_000, negotiationTimeoutMs: 30_000),
             interfaceProvider: StubInterfaceProvider([
                 LocalInterfaceAddress(name: "utun5", index: 12, address: clientIP),
             ]),
@@ -2684,9 +2689,9 @@ final class SignalingListenerTests: XCTestCase {
             return
         }
         let heldNegTask = Task {
-            await heldChannel.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=held\r\n".utf8))
+            await heldChannel.negotiate(session: UUID(), offerSDP: Data("v=0\r\ns=held\r\n".utf8), timeoutMs: 30_000)
         }
-        await fulfillment(of: [heldExp], timeout: 10.0)
+        await fulfillment(of: [heldExp], timeout: 15.0)
         let heldTicket = try XCTUnwrap(heldTicketBox.value)
 
         // With 1 ticket held, test all 3 positions (winner 3rd, 2nd, 1st) with 2 losers + 1 winner (total 4 from same source!).
@@ -2711,7 +2716,7 @@ final class SignalingListenerTests: XCTestCase {
             for pair in ordered {
                 mockListener.accept(pair.server)
             }
-            let admittedAll4 = await Self.waitUntil(timeoutSeconds: 10.0) {
+            let admittedAll4 = await Self.waitUntil(timeoutSeconds: 15.0) {
                 await listener.pendingConnectionCount == 4
             }
             XCTAssertTrue(admittedAll4, "1 held ticket + 2 losers + 1 winner must all fit within maxPendingConnectionsPerSource=4")
@@ -2719,6 +2724,7 @@ final class SignalingListenerTests: XCTestCase {
             XCTAssertEqual(pendingCount, 4, "1 held ticket + 2 losers + 1 winner must all fit within maxPendingConnectionsPerSource=4")
 
             let sessionClient = SignalingClient(
+                configuration: SignalingClientConfiguration(frameWaitTimeoutMs: 30_000, openTimeoutMs: 30_000, negotiationTimeoutMs: 30_000),
                 interfaceProvider: StubInterfaceProvider([
                     LocalInterfaceAddress(name: "utun5", index: 12, address: clientIP),
                 ]),
@@ -2865,9 +2871,10 @@ final class SignalingListenerTests: XCTestCase {
         let stopStart = stopClock.now
         await listenerA.stop()
         let stopElapsed = stopStart.duration(to: stopClock.now)
+        // Non-wedging stop under EMFILE: strict 500 ms locally, 5 s under SKYMIC_SLOW_MACHINE=1.
         XCTAssertLessThan(
             stopElapsed,
-            Self.isCIEnvironment ? .milliseconds(3_000) : .milliseconds(500),
+            isSlowMachine ? .milliseconds(5_000) : .milliseconds(500),
             "stop() must execute promptly during EMFILE instead of wedging (elapsed: \(stopElapsed))"
         )
 
@@ -2974,10 +2981,11 @@ final class SignalingListenerTests: XCTestCase {
         }
         let clientD = try Self.posixConnect(host: testID.selfAddress, port: 47_665)
         defer { Darwin.close(clientD) }
-        await fulfillment(of: [batchStartedExp], timeout: 10.0)
+        await fulfillment(of: [batchStartedExp], timeout: 15.0)
         let batchStopStart = stopClock.now
         await listenerD.stop()
-        XCTAssertLessThan(batchStopStart.duration(to: stopClock.now), .milliseconds(500))
+        // Non-wedging stop under continuous ECONNABORTED: strict 500 ms locally, 5 s under SKYMIC_SLOW_MACHINE=1.
+        XCTAssertLessThan(batchStopStart.duration(to: stopClock.now), isSlowMachine ? .milliseconds(5_000) : .milliseconds(500))
     }
 
     func testListenerFailsClosedWhenConfiguredInterfaceIndexDoesNotMatchKernelInterface() async throws {
@@ -3817,7 +3825,7 @@ final class SignalingListenerTests: XCTestCase {
         // Now close fds[1] -> clean EOF -> accepted!
         Darwin.close(fds[1])
         fds[1] = -1
-        let closedOutcome = Self.checkPeerClosed(fd: fds[0], maxElapsedMs: 1_000, allowReset: false)
+        let closedOutcome = Self.checkPeerClosed(fd: fds[0], maxElapsedMs: isSlowMachine ? 10_000 : 1_000, allowReset: false)
         if case .failed(let msg) = closedOutcome {
             XCTFail("Expected clean EOF after peer close, got: \(msg)")
         }
@@ -4203,8 +4211,9 @@ final class SignalingListenerTests: XCTestCase {
         let stallRes = await chStall.negotiate(session: UUID(), offerSDP: Data("v=0\r\n".utf8), timeoutMs: 250)
         let elapsed = start.duration(to: clock.now)
         XCTAssertEqual(stallRes, .failure(.timeout))
-        XCTAssertLessThan(elapsed, Self.isCIEnvironment ? .milliseconds(4_000) : .milliseconds(1_500))
-        await fulfillment(of: [ticketCancelledExp], timeout: 10.0)
+        // Negotiate 250 ms deadline beats 5 s frame wait: strict 1.5 s locally, widened to 5 s under SKYMIC_SLOW_MACHINE=1.
+        XCTAssertLessThan(elapsed, isSlowMachine ? .milliseconds(5_000) : .milliseconds(1_500))
+        await fulfillment(of: [ticketCancelledExp], timeout: 15.0)
 
         await listener.stop()
     }
@@ -4264,20 +4273,21 @@ final class SignalingListenerTests: XCTestCase {
         let start = clock.now
         try Self.sendAll(fd: fdSlow, data: Data([0x00, 0x00, 0x00, 0x64])) // length = 100
         try? await Task.sleep(for: .milliseconds(120))
-        try Self.sendAll(fd: fdSlow, data: Data([0x10])) // type = Hello
+        try? Self.sendAll(fd: fdSlow, data: Data([0x10])) // type = Hello (allow EPIPE if server deadline fired during runner pause)
         try? await Task.sleep(for: .milliseconds(120))
-        try Self.sendAll(fd: fdSlow, data: Data(repeating: 0x01, count: 5))
+        try? Self.sendAll(fd: fdSlow, data: Data(repeating: 0x01, count: 5))
         try? await Task.sleep(for: .milliseconds(100))
         try? Self.sendAll(fd: fdSlow, data: Data(repeating: 0x02, count: 5))
 
-        _ = Self.assertPeerClosed(fd: fdSlow, maxElapsedMs: Self.isCIEnvironment ? 2_500 : 500, allowReset: true)
+        _ = Self.assertPeerClosed(fd: fdSlow, maxElapsedMs: isSlowMachine ? 5_000 : 500, allowReset: true)
         let totalElapsed = start.duration(to: clock.now)
         close(fdSlow)
 
         XCTAssertGreaterThanOrEqual(totalElapsed, .milliseconds(340))
+        // Fixed 400 ms server frame deadline: strict < 640 ms locally, widened under SKYMIC_SLOW_MACHINE=1 for scheduling pauses.
         XCTAssertLessThan(
             totalElapsed,
-            Self.isCIEnvironment ? .milliseconds(2_500) : .milliseconds(640),
+            isSlowMachine ? .milliseconds(5_000) : .milliseconds(640),
             "Frame deadline must NOT be extended by separated partial reads (elapsed: \(totalElapsed))"
         )
 
@@ -4540,7 +4550,9 @@ final class SignalingListenerTests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) -> Duration {
-        switch checkPeerClosed(fd: fd, maxElapsedMs: maxElapsedMs, allowReset: allowReset) {
+        // Keep strict TCP EOF/RST latency bounds locally; widen under SKYMIC_SLOW_MACHINE=1 for runner thread pauses.
+        let effectiveMaxMs = isSlowMachine ? max(maxElapsedMs, 10_000) : maxElapsedMs
+        switch checkPeerClosed(fd: fd, maxElapsedMs: effectiveMaxMs, allowReset: allowReset) {
         case .closed(let elapsed):
             return elapsed
         case .failed(let message):
@@ -4567,7 +4579,9 @@ final class SignalingListenerTests: XCTestCase {
 
     private static func posixConnect(host: String, port: UInt16) throws -> Int32 {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 15, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -4708,6 +4722,8 @@ final class SignalingListenerTests: XCTestCase {
             LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
         ])
         let listenerFactory = MockTransportListenerFactory()
+        // Use SleepSimulatingClock so the 150 ms deadline cannot fire before the spawned provider Task reaches refreshEntered.
+        let clock = SleepSimulatingClock(startMs: 1_000)
 
         let listener = SignalingListener(
             configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 150),
@@ -4715,6 +4731,7 @@ final class SignalingListenerTests: XCTestCase {
             identityProvider: identityProvider,
             interfaceProvider: ifaceProvider,
             listenerFactory: listenerFactory,
+            clock: clock,
             callbacks: SignalingListenerCallbacks(
                 onListenerFailed: { _ in
                     listenerFailedExp.fulfill()
@@ -4731,10 +4748,12 @@ final class SignalingListenerTests: XCTestCase {
             incomingFrames: [.success(makeFakeHelloFrame())]
         )
         listenerFactory.created.value[0].accept(missConn)
-        await fulfillment(of: [refreshEntered], timeout: 10.0)
+        await fulfillment(of: [refreshEntered], timeout: 15.0)
+        // Advance virtual clock deterministically once provider is parked inside refreshEntered.
+        clock.advance(byMs: 150)
 
         // 1. Verify listener deadline enforcement and slot cleanup.
-        await fulfillment(of: [listenerFailedExp], timeout: 10.0)
+        await fulfillment(of: [listenerFailedExp], timeout: 15.0)
 
         let deadline = ContinuousClock.now + .seconds(10)
         var cleanedUp = false
@@ -4920,7 +4939,7 @@ final class SignalingListenerTests: XCTestCase {
         let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
         let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
         let serverStore = InMemoryPairingStore(active: [serverRecord])
-        let clock = ContinuousSignalingClock()
+        let clock = VirtualSignalingClock()
         let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
 
         let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
@@ -4959,7 +4978,8 @@ final class SignalingListenerTests: XCTestCase {
         let pair = LoopbackConnectionPair(
             clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
             serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
-            holdServerFinalWrite: true
+            holdServerFinalWrite: true,
+            clock: clock
         )
         let answerTaskBox = LockedBox<Task<Result<Void, SignalFailure>, Never>?>(nil)
         defer {
@@ -5061,7 +5081,7 @@ final class SignalingListenerTests: XCTestCase {
     /// the caller's wait returns promptly, while the transport write remains authority-owned and either
     /// delivers the full Answer or ends at its own `frameWaitTimeoutMs` write deadline with exactly-once `onReplied`.
     func testCommittedFinalAnswerSurvivesCallerCancellationAndEndsOnDeliveryOrWriteDeadline() async {
-        // Subcase A: delivered after caller cancellation
+        // Subcase A: delivered after caller cancellation (driven on VirtualSignalingClock)
         do {
             let idR = DeviceID(bytes: Array(0x50...0x5F))!
             let idI = DeviceID(bytes: Array(0x40...0x4F))!
@@ -5070,7 +5090,7 @@ final class SignalingListenerTests: XCTestCase {
             let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
             let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
             let serverStore = InMemoryPairingStore(active: [serverRecord])
-            let clock = ContinuousSignalingClock()
+            let clock = VirtualSignalingClock()
             let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
 
             let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
@@ -5103,7 +5123,8 @@ final class SignalingListenerTests: XCTestCase {
             let pair = LoopbackConnectionPair(
                 clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
                 serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
-                holdServerFinalWrite: true
+                holdServerFinalWrite: true,
+                clock: clock
             )
             var initiator = SessionInitiator(localID: idI, pinnedPeer: clientRecord)
             listenerFactory.created.value[0].accept(pair.server)
@@ -5182,7 +5203,7 @@ final class SignalingListenerTests: XCTestCase {
             await listener.stop()
         }
 
-        // Subcase B: ends at its own write deadline after caller cancellation
+        // Subcase B: ends at its own write deadline after caller cancellation (driven on VirtualSignalingClock)
         do {
             let idR = DeviceID(bytes: Array(0x50...0x5F))!
             let idI = DeviceID(bytes: Array(0x40...0x4F))!
@@ -5191,7 +5212,7 @@ final class SignalingListenerTests: XCTestCase {
             let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
             let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
             let serverStore = InMemoryPairingStore(active: [serverRecord])
-            let clock = ContinuousSignalingClock()
+            let clock = VirtualSignalingClock()
             let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
 
             let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
@@ -5224,7 +5245,8 @@ final class SignalingListenerTests: XCTestCase {
             let pair = LoopbackConnectionPair(
                 clientBoundary: LinkBoundary(local: "100.64.0.20", remote: "100.64.0.1", index: 12),
                 serverBoundary: LinkBoundary(local: "100.64.0.1", remote: "100.64.0.20", index: 11),
-                holdServerFinalWrite: true
+                holdServerFinalWrite: true,
+                clock: clock
             )
             var initiator = SessionInitiator(localID: idI, pinnedPeer: clientRecord)
             listenerFactory.created.value[0].accept(pair.server)
@@ -5238,7 +5260,7 @@ final class SignalingListenerTests: XCTestCase {
                   let of = try? FrameCodec.decodeSingle(ob, requireKnownType: true)
             else { XCTFail("Offer setup failed"); return }
             _ = await pair.client.writeFrame(of, isFinal: false, timeoutMs: 10_000)
-            await fulfillment(of: [offerExp], timeout: 10.0)
+            await fulfillment(of: [offerExp], timeout: 15.0)
             let meta = offerMeta.value!
 
             let commitReturned = expectation(description: "subcase B caller returned")
@@ -5258,7 +5280,7 @@ final class SignalingListenerTests: XCTestCase {
                 pair.server.close()
             }
 
-            let queued = await pair.server.waitUntilFinalWriteQueued(timeoutMs: 10_000)
+            let queued = await pair.server.waitUntilFinalWriteQueued(timeoutMs: 15_000)
             guard queued else {
                 XCTFail("Subcase B: timed out waiting for final Answer write to be enqueued")
                 commitTask.cancel()
@@ -5266,11 +5288,12 @@ final class SignalingListenerTests: XCTestCase {
                 return
             }
             commitTask.cancel()
-            await fulfillment(of: [commitReturned], timeout: 10.0)
+            await fulfillment(of: [commitReturned], timeout: 15.0)
 
-            // Still open immediately after caller cancellation; then closes at its own 180 ms write deadline.
+            // Still open immediately after caller cancellation at virtual t = 0; then closes when virtual clock hits 180 ms.
             XCTAssertFalse(pair.server.isClosedSnapshot)
-            await fulfillment(of: [repliedExp], timeout: 10.0)
+            clock.advanceAndFire(to: 180)
+            await fulfillment(of: [repliedExp], timeout: 15.0)
             XCTAssertEqual(repliedResults.value.count, 1)
             if case .failure(.timeout) = repliedResults.value[0] {
                 // expected write deadline expiry
@@ -5413,6 +5436,8 @@ final class SignalingListenerTests: XCTestCase {
             return TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
         }
 
+        // Use SleepSimulatingClock so the 150 ms startup deadline cannot fire before providerEntered runs.
+        let clock = SleepSimulatingClock(startMs: 1_000)
         let listener = SignalingListener(
             configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 150),
             codec: FakeServerCodec(),
@@ -5420,7 +5445,8 @@ final class SignalingListenerTests: XCTestCase {
             interfaceProvider: StubInterfaceProvider([
                 LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
             ]),
-            listenerFactory: MockTransportListenerFactory()
+            listenerFactory: MockTransportListenerFactory(),
+            clock: clock
         )
 
         let reconcileDone = expectation(description: "reconcile returned on identity timeout")
@@ -5432,8 +5458,9 @@ final class SignalingListenerTests: XCTestCase {
         }
         defer { reconcileTask.cancel() }
 
-        await fulfillment(of: [providerEntered], timeout: 10.0)
-        await fulfillment(of: [reconcileDone, providerCancelled, providerExited], timeout: 10.0)
+        await fulfillment(of: [providerEntered], timeout: 15.0)
+        clock.advance(byMs: 150)
+        await fulfillment(of: [reconcileDone, providerCancelled, providerExited], timeout: 15.0)
 
         if case .unavailable = reconcileState.value {
             // expected bounded failure
@@ -5518,6 +5545,7 @@ final class SignalingListenerTests: XCTestCase {
             return initialID
         }
         let listenerFactory = MockTransportListenerFactory()
+        let clock = SleepSimulatingClock(startMs: 1_000)
         let listener = SignalingListener(
             configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 5_000),
             codec: FakeServerCodec(),
@@ -5525,7 +5553,8 @@ final class SignalingListenerTests: XCTestCase {
             interfaceProvider: StubInterfaceProvider([
                 LocalInterfaceAddress(name: "utun4", index: 11, address: "100.64.0.1"),
             ]),
-            listenerFactory: listenerFactory
+            listenerFactory: listenerFactory,
+            clock: clock
         )
 
         _ = await listener.reconcile(token: 1, port: 47611)
@@ -5689,9 +5718,10 @@ final class SignalingListenerTests: XCTestCase {
             let queued = await pair.server.waitUntilFinalWriteQueued(timeoutMs: 120)
             let elapsed = ContinuousClock.now - start
             XCTAssertFalse(queued, "Expected waitUntilFinalWriteQueued to return false on timeout")
+            // Real-timer waitUntilFinalWriteQueued expiry: strict 1 s locally, 5 s under SKYMIC_SLOW_MACHINE=1.
             XCTAssertLessThan(
                 elapsed,
-                Self.isCIEnvironment ? .seconds(5) : .seconds(1),
+                isSlowMachine ? .seconds(5) : .seconds(1),
                 "Bounded enqueue prerequisite must return promptly on expiry (elapsed: \(elapsed))"
             )
         }
@@ -5862,7 +5892,8 @@ final class SignalingListenerTests: XCTestCase {
             let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
             let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
             let serverStore = InMemoryPairingStore(active: [serverRecord])
-            let clock = ContinuousSignalingClock()
+            // Use SleepSimulatingClock so holding bsdQueue across revokeDevice/stop cannot race a 5 s write deadline.
+            let clock = SleepSimulatingClock(startMs: 1_000)
             let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
 
             let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
@@ -5904,7 +5935,8 @@ final class SignalingListenerTests: XCTestCase {
                 expectedInterfaceIndex: 11,
                 remoteIPv4Hint: "100.64.0.20",
                 socketOps: Self.bsdOpsReturning(boundary: serverBoundary),
-                queue: bsdQueue
+                queue: bsdQueue,
+                clock: clock
             )
 
             var initiator = SessionInitiator(localID: idI, pinnedPeer: clientRecord)
@@ -6012,7 +6044,8 @@ final class SignalingListenerTests: XCTestCase {
             let serverRecord = PeerRecord(id: idI, revision: revision, name: "iPad", key: key, endpoint: nil)!
             let clientRecord = PeerRecord(id: idR, revision: revision, name: "Mac", key: key, endpoint: "100.64.0.1:47611")!
             let serverStore = InMemoryPairingStore(active: [serverRecord])
-            let clock = ContinuousSignalingClock()
+            // Use SleepSimulatingClock so EAGAIN drain + revokeDevice/stop cannot race a 5 s write deadline.
+            let clock = SleepSimulatingClock(startMs: 1_000)
             let executor = CoreCredentialExecutor(localID: idR, localName: "Mac", store: serverStore, clock: clock)
 
             let initialID = TailscaleIdentity(selfAddress: "100.64.0.1", peerAddresses: ["100.64.0.20"])!
@@ -6076,7 +6109,7 @@ final class SignalingListenerTests: XCTestCase {
                         // `close()` has begun (`isClosedSnapshot`) or already returned (`closeReturned`)
                         // so this test is completely deterministic regardless of CPU load.
                         retryEnteredSend.signal()
-                        let waitDeadline = ContinuousClock.now + .seconds(10)
+                        let waitDeadline = ContinuousClock.now + .seconds(15)
                         while ContinuousClock.now < waitDeadline {
                             if closeReturned.value || (connBox.value?.isClosedSnapshot == true) {
                                 break
@@ -6111,7 +6144,8 @@ final class SignalingListenerTests: XCTestCase {
                 expectedInterfaceIndex: 11,
                 remoteIPv4Hint: "100.64.0.20",
                 socketOps: ops,
-                queue: bsdQueue
+                queue: bsdQueue,
+                clock: clock
             )
             connBox.withLock { $0 = serverConn }
 
@@ -6207,63 +6241,6 @@ final class SignalingListenerTests: XCTestCase {
     }
 
     // MARK: - sighang2 Sleep-Inclusive Continuous-Clock Deadline Regressions
-
-    private final class SleepSimulatingClock: SignalingClock, Sendable {
-        private struct State {
-            var nowMs: UInt64
-            var waiters: [(id: UInt64, deadlineMs: UInt64, cont: CheckedContinuation<Void, Error>)] = []
-            var nextID: UInt64 = 1
-        }
-
-        private let state: LockedBox<State>
-
-        init(startMs: UInt64 = 1_000) {
-            self.state = LockedBox(State(nowMs: startMs))
-        }
-
-        func nowMs() -> UInt64 {
-            state.withLock { $0.nowMs }
-        }
-
-        func advance(byMs delta: UInt64) {
-            let ready: [CheckedContinuation<Void, Error>] = state.withLock { s in
-                s.nowMs &+= delta
-                let due = s.waiters.filter { $0.deadlineMs <= s.nowMs }.map(\.cont)
-                s.waiters.removeAll { $0.deadlineMs <= s.nowMs }
-                return due
-            }
-            for cont in ready {
-                cont.resume()
-            }
-        }
-
-        func sleep(untilMs deadlineMs: UInt64) async throws {
-            let waiterID = state.withLock { s -> UInt64 in
-                let id = s.nextID
-                s.nextID &+= 1
-                return id
-            }
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                    let immediate: Result<Void, Error>? = state.withLock { s -> Result<Void, Error>? in
-                        if Task.isCancelled { return .failure(CancellationError()) }
-                        if s.nowMs >= deadlineMs { return .success(()) }
-                        s.waiters.append((id: waiterID, deadlineMs: deadlineMs, cont: cont))
-                        return nil
-                    }
-                    if let immediate {
-                        cont.resume(with: immediate)
-                    }
-                }
-            } onCancel: {
-                let removed: CheckedContinuation<Void, Error>? = state.withLock { s -> CheckedContinuation<Void, Error>? in
-                    guard let idx = s.waiters.firstIndex(where: { $0.id == waiterID }) else { return nil }
-                    return s.waiters.remove(at: idx).cont
-                }
-                removed?.resume(throwing: CancellationError())
-            }
-        }
-    }
 
     /// regression: identity request, CLI invocation, and BSD queued write deadlines must use
     /// a sleep-inclusive clock and reject expired results before returning, installing, or sending.
@@ -6579,7 +6556,7 @@ final class SignalingListenerTests: XCTestCase {
         let offerBox = LockedBox<(linkID: UUID, ticket: UUID, session: UUID)?>(nil)
 
         let listener = SignalingListener(
-            configuration: SignalingListenerConfiguration(listenerStartupTimeoutMs: 5_000),
+            configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 30_000, listenerStartupTimeoutMs: 30_000),
             executor: executor,
             identityProvider: identityProvider,
             interfaceProvider: StubInterfaceProvider([

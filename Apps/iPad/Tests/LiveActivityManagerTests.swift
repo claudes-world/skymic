@@ -2703,8 +2703,21 @@ final class LiveActivityManagerTests: XCTestCase {
         }
     }
 
+    private final class ComposerTestClock: MonotonicClock, @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock<UInt64>(initialState: 50_000_000_000)
+        func nowNs() -> UInt64 { lock.withLock { $0 } }
+        func nowMs() -> UInt64 { lock.withLock { $0 / 1_000_000 } }
+    }
+
+    private final class ComposerTestAlarmScheduler: AlarmScheduling, @unchecked Sendable {
+        func arm(epoch: UInt64, alarm: Alarm, onWake: @escaping @Sendable () -> Void) {}
+        func cancel(epoch: UInt64, alarm: Alarm) {}
+        func drainDueAlarms(nowMs: UInt64) -> [ScheduledAlarm] { [] }
+        func cancelAll() {}
+    }
+
     private func waitUntilMain(
-        timeoutSeconds: TimeInterval = 2.0,
+        timeoutSeconds: TimeInterval = 15.0,
         _ predicate: @MainActor () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -2734,6 +2747,7 @@ final class LiveActivityManagerTests: XCTestCase {
 
         // 1. Device does NOT support PiP -> button stays hidden even when option is turned ON!
         do {
+            let clock = ComposerTestClock()
             let driver = FakeLiveActivityDriver()
             let composer = iPadAppComposer(
                 localID: localID,
@@ -2742,10 +2756,13 @@ final class LiveActivityManagerTests: XCTestCase {
                 capture: MinimalComposerCaptureFake(),
                 signaling: MinimalComposerSignalingFake(),
                 rtcFactory: MinimalComposerRTCFactoryFake(),
+                clock: clock,
+                alarmScheduler: ComposerTestAlarmScheduler(),
                 muteStateStore: InMemoryTestMuteStore(),
                 userDefaults: defaults,
-                floatingControlFactory: { FloatingControlController(isSupported: false) },
+                floatingControlFactory: { FloatingControlController(isSupported: false, nowNs: { clock.nowNs() }) },
                 isApplicationActive: { true },
+                startRefreshTimer: false,
                 liveActivityDriver: driver,
                 initialPeerForTesting: peer
             )
@@ -2773,6 +2790,7 @@ final class LiveActivityManagerTests: XCTestCase {
 
         // 2. Device supports PiP -> hidden while OFF, shown when ON, hidden again when OFF!
         do {
+            let clock = ComposerTestClock()
             let driver = FakeLiveActivityDriver()
             let composer = iPadAppComposer(
                 localID: localID,
@@ -2781,10 +2799,13 @@ final class LiveActivityManagerTests: XCTestCase {
                 capture: MinimalComposerCaptureFake(),
                 signaling: MinimalComposerSignalingFake(),
                 rtcFactory: MinimalComposerRTCFactoryFake(),
+                clock: clock,
+                alarmScheduler: ComposerTestAlarmScheduler(),
                 muteStateStore: InMemoryTestMuteStore(),
                 userDefaults: defaults,
-                floatingControlFactory: { FloatingControlController(isSupported: true) },
+                floatingControlFactory: { FloatingControlController(isSupported: true, nowNs: { clock.nowNs() }) },
                 isApplicationActive: { true },
+                startRefreshTimer: false,
                 liveActivityDriver: driver,
                 initialPeerForTesting: peer
             )
@@ -2837,6 +2858,7 @@ final class LiveActivityManagerTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
 
         var isAppActive = true
+        let clock = ComposerTestClock()
         let driver = FakeLiveActivityDriver()
         let composer = iPadAppComposer(
             localID: localID,
@@ -2845,13 +2867,19 @@ final class LiveActivityManagerTests: XCTestCase {
             capture: MinimalComposerCaptureFake(),
             signaling: MinimalComposerSignalingFake(),
             rtcFactory: MinimalComposerRTCFactoryFake(),
+            clock: clock,
+            alarmScheduler: ComposerTestAlarmScheduler(),
             muteStateStore: InMemoryTestMuteStore(),
             userDefaults: defaults,
             floatingControlFactory: {
-                FloatingControlController(isSupported: AVPictureInPictureController.isPictureInPictureSupported())
+                FloatingControlController(
+                    isSupported: AVPictureInPictureController.isPictureInPictureSupported(),
+                    nowNs: { clock.nowNs() }
+                )
             },
             isApplicationActive: { isAppActive },
             installSystemMonitors: true,
+            startRefreshTimer: false,
             liveActivityDriver: driver,
             initialPeerForTesting: peer
         )
@@ -2883,19 +2911,19 @@ final class LiveActivityManagerTests: XCTestCase {
             window.isHidden = true
         }
 
-        let pipCreated = await waitUntilMain(timeoutSeconds: 2.0) {
+        let pipCreated = await waitUntilMain(timeoutSeconds: 15.0) {
             realController.pipControllerForTesting != nil
         }
         XCTAssertTrue(pipCreated, "Real AVPictureInPictureController must be created when hostView is laid out")
 
         // Require real PiP readiness (`isPictureInPicturePossible == true`), or skip
         // explicitly with a recorded environmental reason — never silently pass unready!
-        let becamePossible = await waitUntilMain(timeoutSeconds: 5.0) {
+        let becamePossible = await waitUntilMain(timeoutSeconds: 15.0) {
             realController.isPictureInPicturePossible
         }
         guard becamePossible else {
             throw XCTSkip(
-                "Real AVPictureInPictureController did not report isPictureInPicturePossible == true within 5 s in this environment (windowStatus=\(realController.windowStatus), callbacks=\(composer.floatingCallbackLog.map(\.kind)))"
+                "Real AVPictureInPictureController did not report isPictureInPicturePossible == true within 15 s in this environment (windowStatus=\(realController.windowStatus), callbacks=\(composer.floatingCallbackLog.map(\.kind)))"
             )
         }
 
@@ -2906,7 +2934,7 @@ final class LiveActivityManagerTests: XCTestCase {
         // replacement on foreground return (system `.ended` while backgrounded).
         isAppActive = false
         NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
-        let enteredBackground = await waitUntilMain(timeoutSeconds: 1.0) {
+        let enteredBackground = await waitUntilMain(timeoutSeconds: 15.0) {
             !composer.liveActivityManager.isAppForeground
         }
         XCTAssertTrue(enteredBackground)
@@ -2929,7 +2957,7 @@ final class LiveActivityManagerTests: XCTestCase {
         NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
 
         // Wait for BOTH activity replacement AND real AVKit startup (`didStart` + `.open` or failure).
-        let replaced = await waitUntilMain(timeoutSeconds: 2.0) {
+        let replaced = await waitUntilMain(timeoutSeconds: 15.0) {
             composer.liveActivityManager.currentActivityID != nil
         }
         XCTAssertTrue(replaced, "Genuine foreground return must recreate the ended Live Activity")
@@ -2942,7 +2970,7 @@ final class LiveActivityManagerTests: XCTestCase {
         XCTAssertEqual(driver.requestHistory.last?.attributes.sessionID, epochSessionID)
         XCTAssertEqual(composer.liveActivityManager.metrics.renewCount, 1)
 
-        let startSettled = await waitUntilMain(timeoutSeconds: 5.0) {
+        let startSettled = await waitUntilMain(timeoutSeconds: 15.0) {
             (realController.windowStatus == .open && composer.floatingCallbackLog.contains(where: { $0.kind.hasPrefix("didStart") }))
                 || composer.floatingCallbackLog.contains(where: { $0.kind.hasPrefix("failedToStart") })
         }
@@ -2993,6 +3021,7 @@ final class LiveActivityManagerTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
+        let clock = ComposerTestClock()
         let asserter = FakeBackgroundExecutionAsserter()
         let driver = FakeLiveActivityDriver()
         let composer = iPadAppComposer(
@@ -3002,9 +3031,12 @@ final class LiveActivityManagerTests: XCTestCase {
             capture: MinimalComposerCaptureFake(),
             signaling: MinimalComposerSignalingFake(),
             rtcFactory: MinimalComposerRTCFactoryFake(),
+            clock: clock,
+            alarmScheduler: ComposerTestAlarmScheduler(),
             muteStateStore: InMemoryTestMuteStore(),
             userDefaults: defaults,
             isApplicationActive: { true },
+            startRefreshTimer: false,
             backgroundExecutionAsserter: asserter,
             liveActivityDriver: driver,
             initialPeerForTesting: peer

@@ -345,8 +345,9 @@ final class DiagnosticsStoreTests: XCTestCase {
             installLifecycleObservers: false
         )
 
+        vm.debugDisableTimers = true
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
         XCTAssertTrue(vm.isSessionActive)
 
         // 20 minutes of good callbacks in the background.
@@ -417,8 +418,9 @@ final class DiagnosticsStoreTests: XCTestCase {
             installLifecycleObservers: false
         )
 
+        vm.debugDisableTimers = true
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
 
         // Must NOT be stuck in `.needsForeground` with `_wanted == false`; must hold cancellable pending Start
         // and preserve previous completed results!
@@ -438,7 +440,7 @@ final class DiagnosticsStoreTests: XCTestCase {
         isActive = true
         stub.appActive = true
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
         XCTAssertTrue(vm.hasPendingForegroundStart)
 
         isActive = true
@@ -471,8 +473,9 @@ final class DiagnosticsStoreTests: XCTestCase {
             installLifecycleObservers: false
         )
 
+        vm.debugDisableTimers = true
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
         stub.simulateGoodCallbacks(durationSeconds: 1.0)
         stub.simulateRenderError(status: -10863)
         stub.simulateGoodCallbacks(durationSeconds: 1.0)
@@ -515,8 +518,9 @@ final class DiagnosticsStoreTests: XCTestCase {
             installLifecycleObservers: false
         )
 
+        vm.debugDisableTimers = true
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
 
         // 25 minutes in the foreground (good callbacks).
         stub.simulateGoodCallbacks(durationSeconds: 1500.0)
@@ -567,9 +571,10 @@ final class DiagnosticsStoreTests: XCTestCase {
             installLifecycleObservers: false
         )
 
+        vm.debugDisableTimers = true
         vm.voiceProcessing = .off
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
         stub.simulateGoodCallbacks(durationSeconds: 2.0)
         vm.stop()
 
@@ -785,8 +790,9 @@ final class DiagnosticsStoreTests: XCTestCase {
             installLifecycleObservers: false
         )
 
+        vm.debugDisableTimers = true
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
         stub.simulateGoodCallbacks(durationSeconds: 1.0)
         wallDate = wallDate.addingTimeInterval(1.0)
         vm.runSessionTimerTickForTesting()
@@ -928,8 +934,9 @@ final class DiagnosticsStoreTests: XCTestCase {
         XCTAssertEqual(vm.snapshot.verdict().kind, .passed)
         XCTAssertEqual(vm.snapshot.callbackCount, 171_562)
 
+        vm.debugDisableTimers = true
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
         XCTAssertTrue(vm.isSessionActive)
         XCTAssertEqual(vm.captureState, .recovering)
         XCTAssertNotNil(vm.pendingSessionSnapshot)
@@ -954,7 +961,7 @@ final class DiagnosticsStoreTests: XCTestCase {
         // Starting again and delivering a real audio callback finally promotes the new session.
         stub.startResultState = .starting
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
         XCTAssertEqual(vm.snapshot.callbackCount, 171_562)
 
         stub.simulateGoodCallbacks(durationSeconds: 1.0)
@@ -994,8 +1001,9 @@ final class DiagnosticsStoreTests: XCTestCase {
             installLifecycleObservers: false
         )
 
+        vm.debugDisableTimers = true
         vm.start()
-        try await Task.sleep(for: .milliseconds(30))
+        await vm.waitForStartTaskForTesting()
         stub.simulateGoodCallbacks(durationSeconds: 1.0)
         wallDate = wallDate.addingTimeInterval(1.0)
         vm.runSessionTimerTickForTesting()
@@ -1112,6 +1120,7 @@ final class DiagnosticsStoreTests: XCTestCase {
         XCTAssertEqual(vm.verdict.kind, .passed)
         XCTAssertEqual(vm.formattedElapsedTime, "30:30")
 
+        vm.debugDisableTimers = true
         // Immediately upon tapping Start (before permission even completes), the new run's own
         // numbers and verdict must be shown, never the previous Passed result.
         vm.start()
@@ -1123,10 +1132,14 @@ final class DiagnosticsStoreTests: XCTestCase {
         XCTAssertEqual(store.loadSnapshot()?.verdict().kind, .passed)
 
         // Grant permission and let capture start with ZERO callbacks.
-        try await Task.sleep(for: .milliseconds(20))
-        releasePermission?.resume(returning: true)
+        let permDeadline = Date().addingTimeInterval(15.0)
+        while releasePermission == nil && Date() < permDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let permissionCont = try XCTUnwrap(releasePermission, "startTask must reach requestRecordPermission")
         releasePermission = nil
-        try await Task.sleep(for: .milliseconds(30))
+        permissionCont.resume(returning: true)
+        await vm.waitForStartTaskForTesting()
         XCTAssertTrue(vm.isSessionActive)
 
         // Advance 5 seconds with zero audio callbacks.

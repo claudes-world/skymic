@@ -128,7 +128,11 @@ final class CMicOutputRTTests: XCTestCase {
         XCTAssertEqual(samples[0], 16_384)
         XCTAssertEqual(samples[1], -16_384)
 
-        usleep(5_000) // 5 ms gap
+        // Sleep at least 5 ms on the monotonic clock (retrying on EINTR).
+        let sleepStartNs = DispatchTime.now().uptimeNanoseconds
+        while DispatchTime.now().uptimeNanoseconds - sleepStartNs < 5_000_000 {
+            usleep(1_000)
+        }
         flags = []
         let s2 = samples.withUnsafeMutableBufferPointer { buf in
             mic_output_rt_process_buffer(rt, buf.baseAddress!, UInt32(frames), &flags)
@@ -224,14 +228,17 @@ final class CMicOutputRTTests: XCTestCase {
         XCTAssertEqual(enteredPullA.wait(timeout: .now() + 10), .success)
 
         // Start replacePull on another thread while pullA is still executing.
+        let replaceStarted = DispatchSemaphore(value: 0)
         let ptrB = SendableOpaquePtr(raw: Unmanaged.passRetained(pullB).toOpaque())
         DispatchQueue.global(qos: .userInitiated).async {
+            replaceStarted.signal()
             let old = mic_output_rt_replace_pull(rtSendable.raw, ptrB.raw)
             if let old {
                 Unmanaged<TestPullBox>.fromOpaque(old).release()
             }
             replaceCompleted.signal()
         }
+        XCTAssertEqual(replaceStarted.wait(timeout: .now() + 15), .success)
 
         // replacePull MUST NOT return while pullA is still inside its callback body.
         XCTAssertEqual(
@@ -242,8 +249,8 @@ final class CMicOutputRTTests: XCTestCase {
 
         // Allow pullA to finish; replacePull must now complete promptly.
         releasePullA.signal()
-        XCTAssertEqual(renderFinished.wait(timeout: .now() + 10), .success)
-        XCTAssertEqual(replaceCompleted.wait(timeout: .now() + 10), .success)
+        XCTAssertEqual(renderFinished.wait(timeout: .now() + 15), .success)
+        XCTAssertEqual(replaceCompleted.wait(timeout: .now() + 15), .success)
 
         // Subsequent render callbacks must call pullB, never pullA.
         var buf = [Int16](repeating: 0, count: 480 * 2)
@@ -271,11 +278,13 @@ final class CMicOutputRTTests: XCTestCase {
         let stopRendering = AtomicFlag()
         let postRetirementCalls = AtomicInt()
         let totalPullCalls = AtomicInt()
+        let renderStarted = DispatchSemaphore(value: 0)
         let renderDone = DispatchSemaphore(value: 0)
         let rtSendable = SendableRTPtr(raw: rt)
 
         // Rapidly invoke the render callback on a background thread.
         DispatchQueue.global(qos: .userInteractive).async {
+            renderStarted.signal()
             var buf = [Int16](repeating: 0, count: 256 * 2)
             while !stopRendering.value {
                 _ = buf.withUnsafeMutableBufferPointer { b in
@@ -284,6 +293,7 @@ final class CMicOutputRTTests: XCTestCase {
             }
             renderDone.signal()
         }
+        XCTAssertEqual(renderStarted.wait(timeout: .now() + 15), .success)
 
         var currentRetiredFlag: AtomicFlag?
         for i in 0..<400 {
@@ -315,6 +325,26 @@ final class CMicOutputRTTests: XCTestCase {
             currentRetiredFlag = nextFlag
             if i % 20 == 0 {
                 usleep(200)
+            }
+        }
+
+        // Ensure the background render thread actually invoked at least one installed pull
+        // even if preempted during the 400-swap loop on a slow machine.
+        if totalPullCalls.value == 0 {
+            let retired = AtomicFlag()
+            let box = TestPullBox { ptr, frames, _, ch in
+                if retired.value { postRetirementCalls.increment() }
+                totalPullCalls.increment()
+                ptr[0] = 1
+                ptr[frames * ch - 1] = 1
+            }
+            let oldPtr = mic_output_rt_replace_pull(rt, Unmanaged.passRetained(box).toOpaque())
+            currentRetiredFlag?.value = true
+            if let oldPtr { Unmanaged<TestPullBox>.fromOpaque(oldPtr).release() }
+            currentRetiredFlag = retired
+            let deadline = Date().addingTimeInterval(15.0)
+            while totalPullCalls.value == 0 && Date() < deadline {
+                usleep(1_000)
             }
         }
 

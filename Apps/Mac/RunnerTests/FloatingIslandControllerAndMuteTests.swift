@@ -233,7 +233,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
     private static let boundary = LinkBoundary(local: "100.64.10.1", remote: "100.64.10.19", index: 11)
     private static let sampleSDP = Data("v=0\r\no=- 1 1 IN IP4 100.64.10.1\r\ns=-\r\n".utf8)
 
-    private static func waitUntil(timeoutSeconds: TimeInterval = 2.0, _ pred: @Sendable () -> Bool) async -> Bool {
+    private static func waitUntil(timeoutSeconds: TimeInterval = 15.0, _ pred: @Sendable () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if pred() { return true }
@@ -242,7 +242,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         return pred()
     }
 
-    private func waitUntil(timeoutSeconds: TimeInterval = 2.0, _ pred: @Sendable () -> Bool) async -> Bool {
+    private func waitUntil(timeoutSeconds: TimeInterval = 15.0, _ pred: @Sendable () -> Bool) async -> Bool {
         await Self.waitUntil(timeoutSeconds: timeoutSeconds, pred)
     }
 
@@ -436,7 +436,8 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
                 runner.requestMute(req)
             },
             onOpenMenuBar: {},
-            defaults: defaults
+            defaults: defaults,
+            waveScheduler: FakeIslandWaveScheduler()
         )
         defer { controller.shutdown() }
 
@@ -743,7 +744,8 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
             levelProvider: { -20.0 },
             onRequestMute: { _ in },
             onOpenMenuBar: {},
-            defaults: defaults
+            defaults: defaults,
+            waveScheduler: FakeIslandWaveScheduler()
         )
         defer { controller.shutdown() }
 
@@ -910,7 +912,8 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
             onOpenMenuBar: {
                 popover.open(model: ReceiverStateCatalog.receivingLive, actions: .noop)
             },
-            defaults: defaults
+            defaults: defaults,
+            waveScheduler: FakeIslandWaveScheduler()
         )
         defer { controller.shutdown() }
 
@@ -990,7 +993,8 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
             levelProvider: { -120.0 },
             onRequestMute: { muteRequests.append($0) },
             onOpenMenuBar: {},
-            defaults: defaults
+            defaults: defaults,
+            waveScheduler: FakeIslandWaveScheduler()
         )
         defer { controller.shutdown() }
 
@@ -1105,7 +1109,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
     }
 
     func testOffMainRunnerContradictionMonitorPublishesWithoutMainPolling() async throws {
-        let clock = ContinuousMonotonicClock()
+        let clock = IslandTestClock(startMs: 10_000)
         let analyzer = OutputSampleAnalyzer(clock: clock)
         analyzer.setOnDevice(true, sampleRate: 48_000)
         let output = IslandTestOutput()
@@ -1161,59 +1165,92 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         let confirmedMuted = await waitUntil { runner.currentSnapshot().machine.state.active?.phase == .receiving }
         XCTAssertTrue(confirmedMuted)
 
-        // Feed continuous 10 ms silent buffers for 220 ms: off-main monitor MUST publish ZERO spurious snapshots!
+        // Feed continuous 10 ms silent buffers for 220 ms of virtual clock time and verify multiple real
+        // off-main monitor ticks publish ZERO spurious snapshots!
         let format = PCMFormat(sampleRate: 48_000, channels: 2)
         let silentSamples = [Int16](repeating: 0, count: 480 * 2)
         let loudSamples = [Int16](repeating: 8_000, count: 480 * 2)
 
         let countAfterConfirm = publishedCount.withLock { $0 }
+        let ticksBeforeSilence = runner.debugMutedAudioMonitorTickCount
         for _ in 0..<22 {
             silentSamples.withUnsafeBufferPointer { buf in
                 analyzer.recordOnAudioThread(samples: buf.baseAddress!, frames: 480, format: format)
             }
-            try? await Task.sleep(for: .milliseconds(10))
+            clock.advance(by: 10)
         }
+        let silentTicksRan = await waitUntil(timeoutSeconds: 15.0) {
+            runner.debugMutedAudioMonitorTickCount >= ticksBeforeSilence + 2
+        }
+        XCTAssertTrue(silentTicksRan, "Off-main contradiction monitor timer must tick while muted")
         XCTAssertEqual(publishedCount.withLock { $0 }, countAfterConfirm, "Silent muted monitor must publish zero snapshots")
         XCTAssertNil(detectedAtMs.withLock { $0 })
 
-        // Brief loud burst (~80 ms, well below 250 ms grace) followed by continuous silence (~220 ms) MUST NOT trigger!
+        // Brief loud burst (80 ms virtual time, well below 250 ms grace) followed by silence until
+        // OutputSampleAnalyzer clears its non-silent run start MUST NOT trigger contradiction!
+        let ticksBeforeBurst = runner.debugMutedAudioMonitorTickCount
         for _ in 0..<8 {
             loudSamples.withUnsafeBufferPointer { buf in
                 analyzer.recordOnAudioThread(samples: buf.baseAddress!, frames: 480, format: format)
             }
-            try? await Task.sleep(for: .milliseconds(10))
+            clock.advance(by: 10)
         }
-        for _ in 0..<22 {
+        let burstTickRan = await waitUntil(timeoutSeconds: 15.0) {
+            runner.debugMutedAudioMonitorTickCount > ticksBeforeBurst
+        }
+        XCTAssertTrue(burstTickRan)
+        XCTAssertNil(detectedAtMs.withLock { $0 }, "80 ms brief loud burst (<250 ms grace) must not trip contradiction")
+
+        let silenceCleared = await waitUntil(timeoutSeconds: 15.0) {
             silentSamples.withUnsafeBufferPointer { buf in
                 analyzer.recordOnAudioThread(samples: buf.baseAddress!, frames: 480, format: format)
             }
-            try? await Task.sleep(for: .milliseconds(10))
+            return analyzer.nonSilentAudioRunStartMs == nil
         }
+        XCTAssertTrue(silenceCleared, "Sustained silence after brief loud burst must reset nonSilentAudioRunStartMs")
+        let ticksAfterClear = runner.debugMutedAudioMonitorTickCount
+        let postClearTickRan = await waitUntil(timeoutSeconds: 15.0) {
+            runner.debugMutedAudioMonitorTickCount > ticksAfterClear
+        }
+        XCTAssertTrue(postClearTickRan)
         XCTAssertNil(detectedAtMs.withLock { $0 }, "Brief <250 ms loud burst followed by silence must NOT trip contradiction")
 
-        // Now continuously feed 10 ms loud buffers without ANY main-thread polling and assert elapsed time!
-        let fedLoudBuffers = OSAllocatedUnfairLock<Int>(initialState: 0)
+        // Now continuously feed 10 ms loud buffers across the 250 ms grace boundary on the virtual clock
+        // without ANY main-thread polling of runner.currentSnapshot().
+        // 1) Up to 240 ms (< 250 ms grace): off-main monitor tick must NOT trigger yet.
         let audioStartMs = clock.nowMs()
-        let feedTask = Task.detached(priority: .userInitiated) {
-            while !Task.isCancelled && detectedAtMs.withLock({ $0 }) == nil {
-                loudSamples.withUnsafeBufferPointer { buf in
-                    analyzer.recordOnAudioThread(samples: buf.baseAddress!, frames: 480, format: format)
-                }
-                fedLoudBuffers.withLock { $0 += 1 }
-                try? await Task.sleep(for: .milliseconds(10))
+        var totalFed = 0
+        for _ in 0..<24 {
+            loudSamples.withUnsafeBufferPointer { buf in
+                analyzer.recordOnAudioThread(samples: buf.baseAddress!, frames: 480, format: format)
             }
+            totalFed += 1
+            clock.advance(by: 10)
         }
-        defer { feedTask.cancel() }
+        let ticksAt240 = runner.debugMutedAudioMonitorTickCount
+        let preGraceTickRan = await waitUntil(timeoutSeconds: 15.0) {
+            runner.debugMutedAudioMonitorTickCount > ticksAt240
+        }
+        XCTAssertTrue(preGraceTickRan)
+        XCTAssertNil(
+            detectedAtMs.withLock { $0 },
+            "Contradiction must not trigger before the 250 ms muted-audio grace period (at 240 ms)"
+        )
 
-        let detectedOffMain = await waitUntil(timeoutSeconds: 1.5) {
+        // 2) Cross 250 ms grace and wait purely for the off-main runnerQueue timer to publish.
+        clock.advance(by: 10)
+        loudSamples.withUnsafeBufferPointer { buf in
+            analyzer.recordOnAudioThread(samples: buf.baseAddress!, frames: 480, format: format)
+        }
+        totalFed += 1
+
+        let detectedOffMain = await waitUntil(timeoutSeconds: 15.0) {
             detectedAtMs.withLock { $0 != nil }
         }
-        feedTask.cancel()
         XCTAssertTrue(detectedOffMain, "Runner queue monitor must detect continuous >250 ms muted audio contradiction without main polling")
 
         let observedMs = try XCTUnwrap(detectedAtMs.withLock { $0 })
         let elapsedMs = observedMs >= audioStartMs ? (observedMs - audioStartMs) : 0
-        let totalFed = fedLoudBuffers.withLock { $0 }
         XCTAssertGreaterThanOrEqual(totalFed, 15, "Test must feed continuous 10 ms audio buffers across the 250 ms grace window (fed=\(totalFed))")
         XCTAssertGreaterThanOrEqual(
             elapsedMs,
@@ -1245,6 +1282,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
             router: router,
             output: output,
             clock: clock,
+            alarmScheduler: IslandTestAlarmScheduler(),
             analyzer: analyzer
         )
         defer { runner.shutdown() }
@@ -1319,7 +1357,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
             return predicate()
         }
 
-        let liveVisible = await waitUntilMain(5.0) {
+        let liveVisible = await waitUntilMain(15.0) {
             island.viewState.model.isVisible
                 && island.viewState.model.visualState == .live(impaired: false)
                 && latestMenuModel.iconState == .receiving
@@ -1331,7 +1369,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         clock.advance(by: 50)
         rtcLink.emit(.control(.state(seq: 2, ack: 1, capture: "running", muted: true, muteRev: 1)))
 
-        let mutedOnIslandAndMenu = await waitUntilMain(5.0) {
+        let mutedOnIslandAndMenu = await waitUntilMain(15.0) {
             island.viewState.model.visualState == .muted
                 && latestMenuModel.iconState == .senderMuted
         }
@@ -1424,7 +1462,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         // 1. Live & muted -> Unmute enabled on island and menu model.
         clock.advance(by: 20)
         rtcLink.emit(.control(.state(seq: 2, ack: 1, capture: "running", muted: true, muteRev: 1)))
-        let mutedLive = await waitUntilMain(5.0) {
+        let mutedLive = await waitUntilMain(15.0) {
             island.viewState.model.muteControl.isMuted
                 && island.viewState.model.muteControl.canToggle
                 && latestMenuModel.muteControl == island.viewState.model.muteControl
@@ -1436,7 +1474,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         // 2. Capture paused and muted -> Unmute disabled automatically with true general text (no call/Siri claim).
         clock.advance(by: 20)
         rtcLink.emit(.control(.state(seq: 3, ack: 1, capture: "interrupted", muted: true, muteRev: 1)))
-        let pausedMuted = await waitUntilMain(5.0) {
+        let pausedMuted = await waitUntilMain(15.0) {
             !island.viewState.model.muteControl.canToggle
                 && island.viewState.model.muteControl.isMuted
                 && island.viewState.model.muteControl.disabledReason != nil
@@ -1462,7 +1500,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         clock.advance(by: 20)
         rtcLink.emit(.control(.state(seq: 4, ack: 1, capture: "running", muted: true, muteRev: 1)))
         rtcLink.emit(.packets(25))
-        let resumed = await waitUntilMain(5.0) {
+        let resumed = await waitUntilMain(15.0) {
             island.viewState.model.muteControl.canToggle
                 && island.viewState.model.muteControl.isMuted
                 && island.viewState.model.muteControl.disabledReason == nil
@@ -1473,7 +1511,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         clock.advance(by: 20)
         let outToken = runner.currentSnapshot().machine.state.outputToken
         runner.sendSync(.output(token: outToken, .deviceMissing))
-        let outputMissingMuted = await waitUntilMain(5.0) {
+        let outputMissingMuted = await waitUntilMain(15.0) {
             !island.viewState.model.muteControl.canToggle
                 && island.viewState.model.visualState == .outputProblem
                 && island.viewState.model.muteControl.disabledReason == "SkyMic output is not available"
@@ -1492,7 +1530,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         // 5. While output is missing and device is unmuted, Mute STAYS enabled and works!
         clock.advance(by: 20)
         rtcLink.emit(.control(.state(seq: 5, ack: 1, capture: "running", muted: false, muteRev: 2)))
-        let outputMissingUnmuted = await waitUntilMain(5.0) {
+        let outputMissingUnmuted = await waitUntilMain(15.0) {
             island.viewState.model.muteControl.canToggle
                 && !island.viewState.model.muteControl.isMuted
                 && island.viewState.model.muteControl.buttonTargetMuted
@@ -1509,7 +1547,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         // Confirm mute so device is muted at rev 3 with output still missing.
         clock.advance(by: 20)
         rtcLink.emit(.control(.state(seq: 6, ack: 1, capture: "running", muted: true, muteRev: 3)))
-        let reMutedWhileMissing = await waitUntilMain(5.0) {
+        let reMutedWhileMissing = await waitUntilMain(15.0) {
             !island.viewState.model.muteControl.canToggle && island.viewState.model.muteControl.isMuted
         }
         XCTAssertTrue(reMutedWhileMissing)
@@ -1518,7 +1556,7 @@ final class FloatingIslandControllerAndMuteTests: XCTestCase {
         clock.advance(by: 20)
         let latestOutToken = runner.currentSnapshot().machine.state.outputToken
         runner.sendSync(.output(token: latestOutToken, .running))
-        let outputRestored = await waitUntilMain(5.0) {
+        let outputRestored = await waitUntilMain(15.0) {
             island.viewState.model.muteControl.canToggle
                 && island.viewState.model.muteControl.isMuted
                 && island.viewState.model.muteControl.disabledReason == nil

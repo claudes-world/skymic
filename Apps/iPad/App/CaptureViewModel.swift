@@ -146,6 +146,14 @@ final class CaptureViewModel {
     @ObservationIgnored private nonisolated(unsafe) var sessionTimer: DispatchSourceTimer?
     @ObservationIgnored private nonisolated(unsafe) var meterTimer: DispatchSourceTimer?
     @ObservationIgnored private nonisolated(unsafe) var startTask: Task<Void, Never>?
+    #if DEBUG
+    /// Opt-in test seam to prevent real 1 s / 0.1 s wall-clock timers from racing manual `runSessionTimerTickForTesting()` calls.
+    @ObservationIgnored var debugDisableTimers: Bool = false
+
+    func waitForStartTaskForTesting() async {
+        await startTask?.value
+    }
+    #endif
     @ObservationIgnored private nonisolated(unsafe) var copyFeedbackTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var lifecycleObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var startGeneration: UInt64 = 0
@@ -807,6 +815,12 @@ final class CaptureViewModel {
 
     private func startSessionTimer() {
         sessionTimer?.cancel()
+        #if DEBUG
+        if debugDisableTimers {
+            sessionTimer = nil
+            return
+        }
+        #endif
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in
@@ -820,6 +834,12 @@ final class CaptureViewModel {
 
     private func startMeterTimer() {
         meterTimer?.cancel()
+        #if DEBUG
+        if debugDisableTimers {
+            meterTimer = nil
+            return
+        }
+        #endif
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: 0.1, leeway: .milliseconds(25))
         timer.setEventHandler { [weak self] in

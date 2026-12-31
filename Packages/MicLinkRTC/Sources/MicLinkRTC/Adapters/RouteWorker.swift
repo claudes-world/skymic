@@ -247,6 +247,15 @@ internal final class ProcessRunClock: @unchecked Sendable {
     private let tickCounter = CMicAtomicUInt64(0)
     private var mutex = pthread_mutex_t(), cond = pthread_cond_t()
     private var activeUsers = 0, threadStarted = false, stopRequested = false
+    #if DEBUG
+    private var debugIsIdleWaiting = false
+    var isIdleWaitingForTesting: Bool {
+        pthread_mutex_lock(&mutex)
+        let waiting = debugIsIdleWaiting
+        pthread_mutex_unlock(&mutex)
+        return waiting
+    }
+    #endif
     private var thread: pthread_t?
 
     init(stepDurationMs: Int = 50) {
@@ -280,7 +289,15 @@ internal final class ProcessRunClock: @unchecked Sendable {
         let sec = stepDurationMs / 1000, nsec = (stepDurationMs % 1000) * 1_000_000
         while true {
             pthread_mutex_lock(&mutex)
-            while activeUsers == 0 && !stopRequested { pthread_cond_wait(&cond, &mutex) }
+            while activeUsers == 0 && !stopRequested {
+                #if DEBUG
+                debugIsIdleWaiting = true
+                #endif
+                pthread_cond_wait(&cond, &mutex)
+            }
+            #if DEBUG
+            debugIsIdleWaiting = false
+            #endif
             let done = stopRequested; pthread_mutex_unlock(&mutex)
             if done { return }
             var req = timespec(tv_sec: sec, tv_nsec: nsec), rem = timespec(tv_sec: 0, tv_nsec: 0)

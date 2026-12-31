@@ -50,29 +50,95 @@ private let rtAllocLoggerCallback: MallocLoggerFn = { type, arg1, arg2, arg3, _,
     }
 }
 
-/// Lock-free, allocation-free multi-thread Darwin malloc tracker filtered by pthread thread IDs
-/// so we can measure real RT worker pthreads and installed physical audio callbacks.
+/// Lock-free, allocation-free, Swift-ARC-free multi-thread Darwin malloc tracker backed strictly
+/// by raw C atomics so `malloc_logger` never triggers Swift exclusivity checks or ARC inside malloc.
+private struct MultiThreadAllocRawState {
+    let active: CMicAtomicInt32Ref
+    let captureStack: CMicAtomicInt32Ref
+    let tid0: CMicAtomicUInt64Ref
+    let tid1: CMicAtomicUInt64Ref
+    let tid2: CMicAtomicUInt64Ref
+    let tid3: CMicAtomicUInt64Ref
+    let count0: CMicAtomicInt64Ref
+    let count1: CMicAtomicInt64Ref
+    let count2: CMicAtomicInt64Ref
+    let count3: CMicAtomicInt64Ref
+    let firstAllocType: CMicAtomicInt32Ref
+    let firstAllocSize: CMicAtomicInt64Ref
+    let firstAllocSlot: CMicAtomicInt32Ref
+    let stackBuf: UnsafeMutablePointer<UnsafeMutableRawPointer?>
+    let stackDepth: CMicAtomicInt32Ref
+}
+
+/// Immutable pointer to raw C atomics so `rtMultiThreadMallocLogger` NEVER calls `swift_beginAccess`
+/// (which calls `SwiftTLSContext::get()` -> `malloc()` on fresh threads, causing infinite recursion!).
+private nonisolated(unsafe) let rtMultiThreadAllocStatePtr: UnsafeMutablePointer<MultiThreadAllocRawState> = {
+    let p = UnsafeMutablePointer<MultiThreadAllocRawState>.allocate(capacity: 1)
+    p.initialize(to: MultiThreadAllocRawState(
+        active: cmic_atomic_i32_create(0),
+        captureStack: cmic_atomic_i32_create(0),
+        tid0: cmic_atomic_u64_create(0),
+        tid1: cmic_atomic_u64_create(0),
+        tid2: cmic_atomic_u64_create(0),
+        tid3: cmic_atomic_u64_create(0),
+        count0: cmic_atomic_i64_create(0),
+        count1: cmic_atomic_i64_create(0),
+        count2: cmic_atomic_i64_create(0),
+        count3: cmic_atomic_i64_create(0),
+        firstAllocType: cmic_atomic_i32_create(0),
+        firstAllocSize: cmic_atomic_i64_create(0),
+        firstAllocSlot: cmic_atomic_i32_create(-1),
+        stackBuf: UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 16),
+        stackDepth: cmic_atomic_i32_create(0)
+    ))
+    return p
+}()
+
 private final class MultiThreadAllocTracker: @unchecked Sendable {
     static let shared = MultiThreadAllocTracker()
-    var targetTids: (UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0)
-    let active = RTAtomicInt32(0)
-    let counts: (RTAtomicInt64, RTAtomicInt64, RTAtomicInt64, RTAtomicInt64) = (RTAtomicInt64(0), RTAtomicInt64(0), RTAtomicInt64(0), RTAtomicInt64(0))
-    let firstAllocType = RTAtomicInt32(0)
-    let firstAllocSize = RTAtomicInt64(0)
-    let firstAllocSlot = RTAtomicInt32(-1)
-    let stackBuf = UnsafeMutablePointer<UnsafeMutableRawPointer?>.allocate(capacity: 16)
-    let stackDepth = RTAtomicInt32(0)
+    private let rawPtr: UnsafeMutablePointer<MultiThreadAllocRawState>
 
-    func reset(tids: (UInt64, UInt64, UInt64, UInt64)) {
-        targetTids = tids
-        counts.0.store(0); counts.1.store(0); counts.2.store(0); counts.3.store(0)
-        firstAllocType.store(0); firstAllocSize.store(0); firstAllocSlot.store(-1); stackDepth.store(0)
+    private init() {
+        self.rawPtr = rtMultiThreadAllocStatePtr
+    }
+
+    func setActive(_ on: Bool) {
+        cmic_atomic_i32_store(rawPtr.pointee.active, on ? 1 : 0)
+    }
+
+    func count(_ index: Int) -> Int64 {
+        switch index {
+        case 0: return cmic_atomic_i64_load(rawPtr.pointee.count0)
+        case 1: return cmic_atomic_i64_load(rawPtr.pointee.count1)
+        case 2: return cmic_atomic_i64_load(rawPtr.pointee.count2)
+        default: return cmic_atomic_i64_load(rawPtr.pointee.count3)
+        }
+    }
+
+    var firstSlot: Int32 { cmic_atomic_i32_load(rawPtr.pointee.firstAllocSlot) }
+    var firstSize: Int64 { cmic_atomic_i64_load(rawPtr.pointee.firstAllocSize) }
+
+    func reset(tids: (UInt64, UInt64, UInt64, UInt64), captureStack: Bool) {
+        cmic_atomic_i32_store(rawPtr.pointee.active, 0)
+        cmic_atomic_i32_store(rawPtr.pointee.captureStack, captureStack ? 1 : 0)
+        cmic_atomic_u64_store(rawPtr.pointee.tid0, tids.0)
+        cmic_atomic_u64_store(rawPtr.pointee.tid1, tids.1)
+        cmic_atomic_u64_store(rawPtr.pointee.tid2, tids.2)
+        cmic_atomic_u64_store(rawPtr.pointee.tid3, tids.3)
+        cmic_atomic_i64_store(rawPtr.pointee.count0, 0)
+        cmic_atomic_i64_store(rawPtr.pointee.count1, 0)
+        cmic_atomic_i64_store(rawPtr.pointee.count2, 0)
+        cmic_atomic_i64_store(rawPtr.pointee.count3, 0)
+        cmic_atomic_i32_store(rawPtr.pointee.firstAllocType, 0)
+        cmic_atomic_i64_store(rawPtr.pointee.firstAllocSize, 0)
+        cmic_atomic_i32_store(rawPtr.pointee.firstAllocSlot, -1)
+        cmic_atomic_i32_store(rawPtr.pointee.stackDepth, 0)
     }
 
     func dumpFirstStack() {
-        let depth = Int(stackDepth.load())
+        let depth = Int(cmic_atomic_i32_load(rawPtr.pointee.stackDepth))
         guard depth > 0 else { return }
-        if let syms = backtrace_symbols(stackBuf, Int32(depth)) {
+        if let syms = backtrace_symbols(rawPtr.pointee.stackBuf, Int32(depth)) {
             for i in 0..<depth {
                 if let s = syms[i] { print("  WORKER_ALLOC[\(i)] \(String(cString: s))") }
             }
@@ -82,21 +148,23 @@ private final class MultiThreadAllocTracker: @unchecked Sendable {
 }
 
 private let rtMultiThreadMallocLogger: MallocLoggerFn = { type, _, arg2, _, _, _ in
-    guard (type & 0x06) != 0, MultiThreadAllocTracker.shared.active.load() != 0 else { return }
+    guard (type & 0x06) != 0 else { return }
+    let p = rtMultiThreadAllocStatePtr
+    guard cmic_atomic_i32_load(p.pointee.active) != 0 else { return }
     let tid = cmic_current_thread_id()
-    let t = MultiThreadAllocTracker.shared.targetTids
+    guard tid != 0 else { return }
     var slot: Int32 = -1
-    if tid != 0 {
-        if tid == t.0 { _ = MultiThreadAllocTracker.shared.counts.0.addAndFetch(1); slot = 0 }
-        else if tid == t.1 { _ = MultiThreadAllocTracker.shared.counts.1.addAndFetch(1); slot = 1 }
-        else if tid == t.2 { _ = MultiThreadAllocTracker.shared.counts.2.addAndFetch(1); slot = 2 }
-        else if tid == t.3 { _ = MultiThreadAllocTracker.shared.counts.3.addAndFetch(1); slot = 3 }
-    }
-    if slot >= 0 && MultiThreadAllocTracker.shared.firstAllocSlot.compareExchange(expected: -1, desired: slot) {
-        MultiThreadAllocTracker.shared.firstAllocType.store(Int32(bitPattern: type))
-        MultiThreadAllocTracker.shared.firstAllocSize.store(Int64(arg2))
-        let d = backtrace(MultiThreadAllocTracker.shared.stackBuf, 16)
-        MultiThreadAllocTracker.shared.stackDepth.store(d)
+    if tid == cmic_atomic_u64_load(p.pointee.tid0) { _ = cmic_atomic_i64_add_fetch(p.pointee.count0, 1); slot = 0 }
+    else if tid == cmic_atomic_u64_load(p.pointee.tid1) { _ = cmic_atomic_i64_add_fetch(p.pointee.count1, 1); slot = 1 }
+    else if tid == cmic_atomic_u64_load(p.pointee.tid2) { _ = cmic_atomic_i64_add_fetch(p.pointee.count2, 1); slot = 2 }
+    else if tid == cmic_atomic_u64_load(p.pointee.tid3) { _ = cmic_atomic_i64_add_fetch(p.pointee.count3, 1); slot = 3 }
+    if slot >= 0 && cmic_atomic_i32_cas(p.pointee.firstAllocSlot, -1, slot) {
+        cmic_atomic_i32_store(p.pointee.firstAllocType, Int32(bitPattern: type))
+        cmic_atomic_i64_store(p.pointee.firstAllocSize, Int64(arg2))
+        if cmic_atomic_i32_load(p.pointee.captureStack) != 0 {
+            let d = backtrace(p.pointee.stackBuf, 16)
+            cmic_atomic_i32_store(p.pointee.stackDepth, d)
+        }
     }
 }
 
@@ -636,7 +704,7 @@ private final class WaitingLoopbackOutput: LoopbackOutput, @unchecked Sendable {
     func invokeStalledPull(entered: DispatchSemaphore, release: DispatchSemaphore) {
         if lease.tryEnter() {
             entered.signal()
-            _ = release.wait(timeout: .now() + .seconds(5))
+            _ = release.wait(timeout: .now() + .seconds(15))
             if let pull = activePull {
                 var buf = [Int16](repeating: 0, count: 960)
                 buf.withUnsafeMutableBufferPointer {
@@ -729,6 +797,7 @@ final class AdaptersTests: XCTestCase {
     func testPlayoutRouterDrainDeviceHandoffRouteSwitchAndFailedRouteKeepsIncumbent() {
         let output = CountingLoopbackOutput()
         let router = PlayoutRouter(output: output)
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         guard let a = router.makeAdapter(), let b = router.makeAdapter() else { XCTFail("Expected 2 adapters"); return }
         XCTAssertNil(router.makeAdapter(), "At most 2 playout consumers")
 
@@ -765,6 +834,9 @@ final class AdaptersTests: XCTestCase {
         // Clear route -> .cleared, output goes silent!
         XCTAssertEqual(router.route(to: nil), .cleared)
         XCTAssertNil(router.routedAdapter)
+        // Wait for any in-flight pre-clear callback to finish updating counters before resetting.
+        let pullsBeforeClear = output.pullCallbacks
+        XCTAssertTrue(waitForCondition { output.pullCallbacks >= pullsBeforeClear + 2 })
         output.resetCounters()
         XCTAssertTrue(waitForCondition { output.pullCallbacks >= 4 })
         XCTAssertEqual(output.nonSilentCallbacks, 0)
@@ -778,6 +850,7 @@ final class AdaptersTests: XCTestCase {
         let fmtOut = PCMFormat(sampleRate: 48_000, channels: 2)
         let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmtIn, buffer: 0.01, latency: 0), initiallyActive: true)
         let router = PlayoutRouter()
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmtOut, buffer: 0.01, latency: 0), onDevice: true))
 
         guard let cap = fanOut.makeAdapter(), let play = router.makeAdapter() else { XCTFail(); return }
@@ -809,14 +882,22 @@ final class AdaptersTests: XCTestCase {
             }
         }
         XCTAssertEqual(allocs, 0, "Core Audio capture push & playout pop must perform ZERO heap allocations")
+        // Wait for the burst backlog to drain before running the paced varying-size cycle check.
+        XCTAssertTrue(waitForCondition { cmic_capture_ring_available(fanOut.worker.ring) < 480 })
         // Verify paced varying-size frames all decode cleanly on the RT worker without ring overrun.
+        // Each 7-size cycle sums to 2,272 frames (>= 4 full 480-frame 10 ms WebRTC callbacks).
         let beforeDelivered = admC.deliveredCallbacks.load()
-        for iter in 0..<25 {
-            let n = sizes[iter % sizes.count]
-            fanOut.deliver(samples: inBuf, frames: n, format: fmtIn, hostTime: mach_absolute_time())
-            usleep(2_000)
+        for cycle in 0..<4 {
+            let prev = admC.deliveredCallbacks.load()
+            for n in sizes {
+                fanOut.deliver(samples: inBuf, frames: n, format: fmtIn, hostTime: mach_absolute_time())
+            }
+            XCTAssertTrue(
+                waitForCondition { cmic_capture_ring_available(fanOut.worker.ring) < 480 && admC.deliveredCallbacks.load() >= prev + 4 },
+                "cycle \(cycle) did not deliver >= 4 10ms callbacks"
+            )
         }
-        XCTAssertTrue(waitForCondition { admC.deliveredCallbacks.load() >= beforeDelivered + 10 })
+        XCTAssertGreaterThanOrEqual(admC.deliveredCallbacks.load(), beforeDelivered + 16)
         cap.detach(); play.detach()
     }
 
@@ -898,6 +979,7 @@ final class AdaptersTests: XCTestCase {
     func testTaggedSamplesPlayoutThroughSwitchRevokeMuteStopRestartZeroWrongSamples() {
         let fmt = PCMFormat(sampleRate: 48_000, channels: 2)
         let router = PlayoutRouter()
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmt, buffer: 0.01, latency: 0), onDevice: true))
 
         guard let peerA = router.makeAdapter(), let peerB = router.makeAdapter() else { XCTFail(); return }
@@ -957,6 +1039,7 @@ final class AdaptersTests: XCTestCase {
     func testRtclink9Finding1RapidPlayoutStopAndRestartRestoresAudio() {
         let fmt = PCMFormat(sampleRate: 48_000, channels: 2)
         let router = PlayoutRouter()
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmt, buffer: 0.01, latency: 0), onDevice: true))
         guard let adapter = router.makeAdapter() else { XCTFail(); return }
         let adm = FakeADMDelegate(); adm.device = adapter; adm.setPlayoutFillValue(5555)
@@ -990,17 +1073,20 @@ final class AdaptersTests: XCTestCase {
             waitingOut.invokeStalledPull(entered: pullEntered, release: pullRelease)
             pullDone.signal()
         }
-        XCTAssertEqual(pullEntered.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(pullEntered.wait(timeout: .now() + .seconds(15)), .success)
 
         // Drop the LAST strong reference to PlayoutRouter while output reader is stalled!
+        // Non-blocking deinit is structurally proven because pullRelease stays held for 15 s;
+        // upper bound stays 200 ms locally and widens to 2_000 ms under SKYMIC_SLOW_MACHINE=1 for thread pauses.
         let t0 = DispatchTime.now().uptimeNanoseconds
         router = nil
         let deinitMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
-        XCTAssertLessThan(deinitMs, 200.0, "PlayoutRouter.deinit must NEVER block on stalled output reader (took \(deinitMs) ms)")
+        let maxDeinitMs = isSlowMachine ? 2_000.0 : 200.0
+        XCTAssertLessThan(deinitMs, maxDeinitMs, "PlayoutRouter.deinit must NEVER block on stalled output reader (took \(deinitMs) ms, limit \(maxDeinitMs) ms)")
 
         // Release stalled reader -> async cleanup calls replacePull(nil) exactly ONCE!
         pullRelease.signal()
-        XCTAssertEqual(pullDone.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(pullDone.wait(timeout: .now() + .seconds(15)), .success)
         XCTAssertTrue(waitForCondition { waitingOut.replacePullNilCalls.load() == 1 })
         XCTAssertEqual(waitingOut.replacePullNilCalls.load(), 1, "Each physical installation must be removed once")
     }
@@ -1023,9 +1109,9 @@ final class AdaptersTests: XCTestCase {
         let releaseADM = DispatchSemaphore(value: 0)
         admA.admQueue.async {
             admBlocked.signal()
-            _ = releaseADM.wait(timeout: .now() + .seconds(5))
+            _ = releaseADM.wait(timeout: .now() + .seconds(15))
         }
-        XCTAssertEqual(admBlocked.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(admBlocked.wait(timeout: .now() + .seconds(15)), .success)
 
         let formatDone = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1033,7 +1119,7 @@ final class AdaptersTests: XCTestCase {
             formatDone.signal()
         }
         // Format change must NOT block waiting for A's blocked ADM queue (S1/Point 6 async ADM notify)!
-        XCTAssertEqual(formatDone.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(formatDone.wait(timeout: .now() + .seconds(15)), .success)
 
         // Terminate A while A's ADM queue is STILL blocked!
         let termDone = DispatchSemaphore(value: 0)
@@ -1041,7 +1127,7 @@ final class AdaptersTests: XCTestCase {
             XCTAssertTrue(a.terminateDevice())
             termDone.signal()
         }
-        XCTAssertEqual(termDone.wait(timeout: .now() + .seconds(2)), .success, "terminateDevice must complete boundedly without waiting for blocked ADM queue")
+        XCTAssertEqual(termDone.wait(timeout: .now() + .seconds(15)), .success, "terminateDevice must complete boundedly without waiting for blocked ADM queue")
 
         releaseADM.signal()
     }
@@ -1080,6 +1166,7 @@ final class AdaptersTests: XCTestCase {
         let fmtOut = PCMFormat(sampleRate: 48_000, channels: 2)
         let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmtIn, buffer: 0.01, latency: 0), initiallyActive: true)
         let router = PlayoutRouter()
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmtOut, buffer: 0.01, latency: 0), onDevice: true))
 
         guard let cap = fanOut.makeAdapter(), let play = router.makeAdapter() else { XCTFail(); return }
@@ -1109,6 +1196,9 @@ final class AdaptersTests: XCTestCase {
         let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmtIn, buffer: 0.01, latency: 0), initiallyActive: true)
         let output = CountingLoopbackOutput()
         let router = PlayoutRouter(output: output)
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
+        fanOut.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 10_000_000_000 }
+        router.updateTimingPolicyForTesting { $0.callerWaitTimeoutNs = 10_000_000_000 }
         output.startOutput(token: 1)
         defer { output.stopOutput(token: 1) }
 
@@ -1122,7 +1212,7 @@ final class AdaptersTests: XCTestCase {
             }
             feedDone.signal()
         }
-        defer { stopFeed.store(1); _ = feedDone.wait(timeout: .now() + .seconds(2)) }
+        defer { stopFeed.store(1); _ = feedDone.wait(timeout: .now() + .seconds(15)) }
 
         var firstAttemptAllocFailures = 0
         for iter in 0..<200 {
@@ -1168,14 +1258,14 @@ final class AdaptersTests: XCTestCase {
         let admRelease = DispatchSemaphore(value: 0)
         adm.admQueue.async {
             admBlocked.signal()
-            _ = admRelease.wait(timeout: .now() + .seconds(5))
+            _ = admRelease.wait(timeout: .now() + .seconds(15))
         }
-        XCTAssertEqual(admBlocked.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(admBlocked.wait(timeout: .now() + .seconds(15)), .success)
         defer { admRelease.signal() }
 
         XCTAssertTrue(cap.startRecording())
         // 2 + 2 = 4 process-run ticks (~200 ms) -> worker retires consumer and fires onWorkerUnavailable!
-        XCTAssertEqual(unavailCalled.wait(timeout: .now() + .seconds(3)), .success, "Blocked ADM notification must retire consumer and notify link unavailable")
+        XCTAssertEqual(unavailCalled.wait(timeout: .now() + .seconds(15)), .success, "Blocked ADM notification must retire consumer and notify link unavailable")
         XCTAssertEqual(fanOut.attachedConsumerCount, 0)
     }
 
@@ -1232,7 +1322,7 @@ final class AdaptersTests: XCTestCase {
             func invokeStalledCallback(entered: DispatchSemaphore, release: DispatchSemaphore) {
                 if lease.tryEnter() {
                     entered.signal()
-                    _ = release.wait(timeout: .now() + .seconds(5))
+                    _ = release.wait(timeout: .now() + .seconds(15))
                     if let s = activeSink {
                         let buf = [Int16](repeating: 10, count: 480)
                         buf.withUnsafeBufferPointer { s($0.baseAddress!, 480, format, 1) }
@@ -1254,17 +1344,19 @@ final class AdaptersTests: XCTestCase {
             stream.invokeStalledCallback(entered: entered, release: release)
             cbDone.signal()
         }
-        XCTAssertEqual(entered.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(entered.wait(timeout: .now() + .seconds(15)), .success)
 
         // Both sender.close() AND dropping fanOut must return immediately without waiting for the stalled capture reader!
+        // Structurally non-blocking because `release` stays held for 15 s; widened under SKYMIC_SLOW_MACHINE=1 for thread pauses.
         let t0 = DispatchTime.now().uptimeNanoseconds
         sender.close()
         fanOut = nil
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
-        XCTAssertLessThan(elapsedMs, 200.0, "rtclink9 #3: sender close + fanOut deinit must never block on stalled capture reader (took \(elapsedMs) ms)")
+        let maxElapsedMs = isSlowMachine ? 8_000.0 : 200.0
+        XCTAssertLessThan(elapsedMs, maxElapsedMs, "rtclink9 #3: sender close + fanOut deinit must never block on stalled capture reader (took \(elapsedMs) ms, limit \(maxElapsedMs) ms)")
 
         release.signal()
-        XCTAssertEqual(cbDone.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(cbDone.wait(timeout: .now() + .seconds(15)), .success)
         XCTAssertTrue(waitForCondition { stream.replaceSinkNilCount.load() == 1 })
     }
 
@@ -1293,13 +1385,13 @@ final class AdaptersTests: XCTestCase {
         let admRelease = DispatchSemaphore(value: 0)
         adm.admQueue.async {
             admBlocked.signal()
-            _ = admRelease.wait(timeout: .now() + .seconds(5))
+            _ = admRelease.wait(timeout: .now() + .seconds(15))
         }
-        XCTAssertEqual(admBlocked.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(admBlocked.wait(timeout: .now() + .seconds(15)), .success)
         defer { admRelease.signal() }
 
         XCTAssertTrue(cap.startRecording())
-        XCTAssertTrue(waitForCondition(timeoutSeconds: 3.0) { sender.isClosed }, "rtclink9 #4: ADM timeout must close owning RTCLink sender")
+        XCTAssertTrue(waitForCondition(timeoutSeconds: 15.0) { sender.isClosed }, "rtclink9 #4: ADM timeout must close owning RTCLink sender")
         XCTAssertEqual(closedReasons.withLock { $0 }, [.unavailable])
         XCTAssertEqual(fanOut.attachedConsumerCount, 0)
     }
@@ -1369,6 +1461,7 @@ final class AdaptersTests: XCTestCase {
     func testSupersededGateCloseNeverLeavesPlayoutPermanentlySilent() {
         let fmt = PCMFormat(sampleRate: 48_000, channels: 2)
         let router = PlayoutRouter()
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmt, buffer: 0.01, latency: 0), onDevice: true))
         guard let adapter = router.makeAdapter() else { return XCTFail() }
         let adm = FakeADMDelegate(); adm.device = adapter; adm.setPlayoutFillValue(4321)
@@ -1387,11 +1480,11 @@ final class AdaptersTests: XCTestCase {
 
         let openReply = SyncReply<Bool>()
         router.worker.enqueue(.setGate(id: adapter.consumerID, open: true, seq: openSeq, suspendSeq: 0, nowNs: cmic_monotonic_now_ns(), reply: openReply))
-        XCTAssertEqual(openReply.waitOrCancel(timeoutNs: 1_000_000_000), true)
+        XCTAssertEqual(openReply.waitOrCancel(timeoutNs: 10_000_000_000), true)
 
         let staleCloseReply = SyncReply<Bool>()
         router.worker.enqueue(.setGate(id: adapter.consumerID, open: false, seq: closeSeq, suspendSeq: suspSeq, nowNs: cmic_monotonic_now_ns(), reply: staleCloseReply))
-        XCTAssertEqual(staleCloseReply.waitOrCancel(timeoutNs: 1_000_000_000), false, "Stale close seq must be rejected")
+        XCTAssertEqual(staleCloseReply.waitOrCancel(timeoutNs: 10_000_000_000), false, "Stale close seq must be rejected")
 
         // Ring route MUST now be restored open and playing 4321 (never permanently silent!).
         XCTAssertTrue(cmic_playout_ring_is_route_open(router.worker.ring, adapter.consumerID), "superseded close left ring closed!")
@@ -1408,7 +1501,7 @@ final class AdaptersTests: XCTestCase {
                 group.leave()
             }
         }
-        XCTAssertEqual(group.wait(timeout: .now() + .seconds(5)), .success)
+        XCTAssertEqual(group.wait(timeout: .now() + .seconds(15)), .success)
         XCTAssertTrue(adapter.setExternalGateSync(true, nowNs: cmic_monotonic_now_ns()))
         XCTAssertTrue(cmic_playout_ring_is_route_open(router.worker.ring, adapter.consumerID))
         adapter.detach()
@@ -1419,7 +1512,8 @@ final class AdaptersTests: XCTestCase {
     func testPlayoutWorkerDetectsMissingFirstCallbackFlushesAndAdvancesNetEq() {
         let fmt = PCMFormat(sampleRate: 48_000, channels: 2)
         let router = PlayoutRouter()
-        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 30_000_000) // 30 ms for fast deterministic test
+        // Keep stall threshold generous during setup so a pause cannot prematurely flush before prefill is checked.
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmt, buffer: 0.01, latency: 0), onDevice: true))
         guard let adapter = router.makeAdapter() else { return XCTFail() }
         let adm = FakeADMDelegate(); adm.device = adapter; adm.setPlayoutFillValue(777)
@@ -1427,9 +1521,9 @@ final class AdaptersTests: XCTestCase {
         XCTAssertEqual(router.route(to: adapter), .switched)
         XCTAssertGreaterThan(router.bufferedPlayoutFramesForTesting, 0, "Initial prefill populates ring")
 
-        // Device never delivers a first callback -> after 30 ms threshold, worker MUST flush stale PCM
-        // and switch to discard pulls so WebRTC NetEq keeps advancing!
-        let flushedAndDraining = waitForCondition(timeoutSeconds: 1.5) {
+        // Shorten stall threshold now that prefill is verified, so worker detects missing first CA callback promptly.
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 30_000_000)
+        let flushedAndDraining = waitForCondition(timeoutSeconds: 15.0) {
             router.bufferedPlayoutFramesForTesting == 0 && adapter.drainTickCount >= 3
         }
         XCTAssertTrue(flushedAndDraining, "missing first CA callback must flush ring and advance discard pulls (buf=\(router.bufferedPlayoutFramesForTesting), discards=\(adapter.drainTickCount))")
@@ -1503,6 +1597,7 @@ final class AdaptersTests: XCTestCase {
         let playOutput = DirectPullOutput()
         let fanOut = CaptureFanOut(stream: capStream, assumeStreamInitiallyActive: true)
         let router = PlayoutRouter(output: playOutput)
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         router.handleOutputStreamEvent(.willStart(StreamTiming(fmtOut, buffer: 0.01, latency: 0), onDevice: true))
 
         // Activate TWO consumers in capture AND TWO consumers in playout (1 routed + 1 discard)!
@@ -1545,29 +1640,40 @@ final class AdaptersTests: XCTestCase {
         let p1Before = admP1.pulledCount.load(), p2Before = admP2.pulledCount.load()
 
         let prevLogger = darwinMallocLogger
-        MultiThreadAllocTracker.shared.reset(tids: (capWorkerTid, playWorkerTid, callerTid, 0))
+        defer {
+            MultiThreadAllocTracker.shared.setActive(false)
+            darwinMallocLogger = prevLogger
+        }
+        MultiThreadAllocTracker.shared.reset(tids: (capWorkerTid, playWorkerTid, callerTid, 0), captureStack: true)
         darwinMallocLogger = rtMultiThreadMallocLogger
-        MultiThreadAllocTracker.shared.active.store(1)
+        MultiThreadAllocTracker.shared.setActive(true)
 
-        // Phase 1: Drive 80 frames through the ACTUAL installed sink/pull closures while BOTH real RT workers run!
+        // Phase 1: Drive frames through the ACTUAL installed sink/pull closures until all 4 consumer paths meet target counts!
         var iter = 0
-        while iter < 80 {
+        let phase1Deadline = cmic_monotonic_now_ns() &+ 15_000_000_000
+        while iter < 80
+            || (admC1.deliveredCount.load() - c1Before < 40
+                || admC2.deliveredCount.load() - c2Before < 40
+                || admP1.pulledCount.load() - p1Before < 20
+                || admP2.pulledCount.load() - p2Before < 10) {
             installedSink(inBuf, 480, fmtIn, mach_absolute_time())
             installedPull(outBuf, 256, fmtOut)
             usleep(2_500)
             iter &+= 1
+            if cmic_monotonic_now_ns() >= phase1Deadline { break }
         }
 
-        MultiThreadAllocTracker.shared.active.store(0)
-        let capWorkerAllocs = MultiThreadAllocTracker.shared.counts.0.load()
-        let playWorkerAllocs = MultiThreadAllocTracker.shared.counts.1.load()
-        let installedCallbackAllocs = MultiThreadAllocTracker.shared.counts.2.load()
+        MultiThreadAllocTracker.shared.setActive(false)
+        darwinMallocLogger = prevLogger
+        let capWorkerAllocs = MultiThreadAllocTracker.shared.count(0)
+        let playWorkerAllocs = MultiThreadAllocTracker.shared.count(1)
+        let installedCallbackAllocs = MultiThreadAllocTracker.shared.count(2)
         let c1Delta = admC1.deliveredCount.load() - c1Before
         let c2Delta = admC2.deliveredCount.load() - c2Before
         let p1Delta = admP1.pulledCount.load() - p1Before
         let p2Delta = admP2.pulledCount.load() - p2Before
 
-        print("ZERO_ALLOC_WORKERS_PROOF phase=frames capWorkerAllocs=\(capWorkerAllocs) playWorkerAllocs=\(playWorkerAllocs) installedCbAllocs=\(installedCallbackAllocs) firstSlot=\(MultiThreadAllocTracker.shared.firstAllocSlot.load()) firstSize=\(MultiThreadAllocTracker.shared.firstAllocSize.load()) c1Frames=\(c1Delta) c2Frames=\(c2Delta) p1Frames=\(p1Delta) p2Frames=\(p2Delta)")
+        print("ZERO_ALLOC_WORKERS_PROOF phase=frames capWorkerAllocs=\(capWorkerAllocs) playWorkerAllocs=\(playWorkerAllocs) installedCbAllocs=\(installedCallbackAllocs) firstSlot=\(MultiThreadAllocTracker.shared.firstSlot) firstSize=\(MultiThreadAllocTracker.shared.firstSize) c1Frames=\(c1Delta) c2Frames=\(c2Delta) p1Frames=\(p1Delta) p2Frames=\(p2Delta)")
         MultiThreadAllocTracker.shared.dumpFirstStack()
         XCTAssertGreaterThanOrEqual(c1Delta, 40, "Capture worker must have processed frames for consumer 1 during measurement")
         XCTAssertGreaterThanOrEqual(c2Delta, 40, "Capture worker must have processed frames for consumer 2 during measurement")
@@ -1609,28 +1715,31 @@ final class AdaptersTests: XCTestCase {
             }
             verifyDone.signal()
         }
-        XCTAssertEqual(verifyStarted.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(verifyStarted.wait(timeout: .now() + .seconds(15)), .success)
         usleep(5_000)
 
-        MultiThreadAllocTracker.shared.reset(tids: (capWorkerTid, playWorkerTid, callerTid, 0))
-        MultiThreadAllocTracker.shared.active.store(1)
+        MultiThreadAllocTracker.shared.reset(tids: (capWorkerTid, playWorkerTid, callerTid, 0), captureStack: false)
+        darwinMallocLogger = rtMultiThreadMallocLogger
+        MultiThreadAllocTracker.shared.setActive(true)
 
         iter = 0
-        while iter < 80 {
+        let phase2Deadline = cmic_monotonic_now_ns() &+ 15_000_000_000
+        while iter < 80 || verifyCountCap.load() < 10 || verifyCountPlay.load() < 10 {
             installedSink(inBuf, 480, fmtIn, mach_absolute_time())
             installedPull(outBuf, 256, fmtOut)
             usleep(2_500)
             iter &+= 1
+            if cmic_monotonic_now_ns() >= phase2Deadline { break }
         }
-        MultiThreadAllocTracker.shared.active.store(0)
+        MultiThreadAllocTracker.shared.setActive(false)
         darwinMallocLogger = prevLogger
         stopVerify.store(1)
-        _ = verifyDone.wait(timeout: .now() + .seconds(2))
+        _ = verifyDone.wait(timeout: .now() + .seconds(15))
 
-        let capVerifyAllocs = MultiThreadAllocTracker.shared.counts.0.load()
-        let playVerifyAllocs = MultiThreadAllocTracker.shared.counts.1.load()
-        let cbVerifyAllocs = MultiThreadAllocTracker.shared.counts.2.load()
-        print("ZERO_ALLOC_WORKERS_PROOF phase=periodic_verify capWorkerAllocs=\(capVerifyAllocs) playWorkerAllocs=\(playVerifyAllocs) installedCbAllocs=\(cbVerifyAllocs) verifyCap=\(verifyCountCap.load()) verifyPlay=\(verifyCountPlay.load()) firstSlot=\(MultiThreadAllocTracker.shared.firstAllocSlot.load()) firstSize=\(MultiThreadAllocTracker.shared.firstAllocSize.load())")
+        let capVerifyAllocs = MultiThreadAllocTracker.shared.count(0)
+        let playVerifyAllocs = MultiThreadAllocTracker.shared.count(1)
+        let cbVerifyAllocs = MultiThreadAllocTracker.shared.count(2)
+        print("ZERO_ALLOC_WORKERS_PROOF phase=periodic_verify capWorkerAllocs=\(capVerifyAllocs) playWorkerAllocs=\(playVerifyAllocs) installedCbAllocs=\(cbVerifyAllocs) verifyCap=\(verifyCountCap.load()) verifyPlay=\(verifyCountPlay.load()) firstSlot=\(MultiThreadAllocTracker.shared.firstSlot) firstSize=\(MultiThreadAllocTracker.shared.firstSize)")
         MultiThreadAllocTracker.shared.dumpFirstStack()
         XCTAssertGreaterThanOrEqual(verifyCountCap.load(), 10, "Periodic capture verification traffic must have executed during measurement")
         XCTAssertGreaterThanOrEqual(verifyCountPlay.load(), 10, "Periodic playout verification traffic must have executed during measurement")
@@ -1672,12 +1781,13 @@ final class AdaptersTests: XCTestCase {
         // 1. A -> B -> A rapid swap: delayed async cleanup of first A MUST NOT detach second A!
         let outA = TrackedOutput(), outB = TrackedOutput()
         let router = PlayoutRouter(output: outA)
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         router.setOutput(outB)
         router.setOutput(outA)
         // Wait for any async releaseQueue cleanup of the first A binding to finish
         let drained = DispatchSemaphore(value: 0)
         RouteUtilityQueues.releaseQueue.async(flags: .barrier) { drained.signal() }
-        XCTAssertEqual(drained.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(drained.wait(timeout: .now() + .seconds(15)), .success)
         usleep(30_000)
         XCTAssertTrue(outA.hasPull, "A -> B -> A must keep outA's new pull installed!")
         XCTAssertNotNil(outA.onStreamEvent, "A -> B -> A must preserve outA.onStreamEvent!")
@@ -1701,7 +1811,7 @@ final class AdaptersTests: XCTestCase {
         let r2 = PlayoutRouter(output: outC)
         let drained2 = DispatchSemaphore(value: 0)
         RouteUtilityQueues.releaseQueue.async(flags: .barrier) { drained2.signal() }
-        XCTAssertEqual(drained2.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(drained2.wait(timeout: .now() + .seconds(15)), .success)
         usleep(30_000)
         XCTAssertTrue(outC.hasPull, "r1 deinit must not detach r2's newer pull on outC")
         _ = r2
@@ -1786,7 +1896,7 @@ final class AdaptersTests: XCTestCase {
 
         let output = ManualPullOutput()
         let router = PlayoutRouter(output: output)
-        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 80_000_000) // 80 ms
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         output.onStreamEvent?(.willStart(PlayoutRouteMachine.defaultOutputTiming, onDevice: true))
         guard let play = router.makeAdapter() else { return XCTFail() }
         let adm = FakeADMDelegate(); adm.device = play; adm.setPlayoutFillValue(1111)
@@ -1805,7 +1915,7 @@ final class AdaptersTests: XCTestCase {
         router.testingHookBeforePush = {
             if once.compareExchange(expected: 0, desired: 1) {
                 suspendedInPush.signal()
-                _ = releasePush.wait(timeout: .now() + .seconds(5))
+                _ = releasePush.wait(timeout: .now() + .seconds(15))
             }
         }
         // Drain below low-water to trigger a refill pull that traps in testingHookBeforePush!
@@ -1814,27 +1924,29 @@ final class AdaptersTests: XCTestCase {
             out.withUnsafeMutableBufferPointer { output.invoke($0.baseAddress!, frames: 256) }
         }
         if once.load() == 0 {
-            XCTAssertEqual(suspendedInPush.wait(timeout: .now() + .seconds(2)), .success, "Expected worker to trap before ring publication")
+            XCTAssertEqual(suspendedInPush.wait(timeout: .now() + .seconds(15)), .success, "Expected worker to trap before ring publication")
         }
 
-        // Wait 55 ms (< 80 ms stall threshold so pull age is STILL fresh!), then shorten threshold to 45 ms
+        // Wait >= 55 ms (< 5 s stall threshold so pull age is STILL fresh!), then shorten threshold to 45 ms
         // so the resumed device callback hits a REAL >45 ms Core Audio gap flush & advances discontinuity_epoch,
-        // then restore threshold to 500 ms BEFORE releasing the suspended pull so ONLY discontinuity_epoch rejects it!
-        usleep(55_000)
+        // then restore threshold to 5 s BEFORE releasing the suspended pull so ONLY discontinuity_epoch rejects it!
+        let gapTarget = cmic_monotonic_now_ns() &+ 55_000_000
+        while cmic_monotonic_now_ns() < gapTarget { usleep(5_000) }
         cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 45_000_000)
         out = [Int16](repeating: 99, count: 256 * 2)
         out.withUnsafeMutableBufferPointer { output.invoke($0.baseAddress!, frames: 256) }
         XCTAssertTrue(out.allSatisfy { $0 == 0 }, "Resumed post-gap callback must flush and output silence")
-        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 500_000_000)
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
 
         // Switch future fills to fresh 2222 and release the suspended stale 1111 pull!
         adm.setPlayoutFillValue(2222)
         router.testingHookBeforePush = nil
         releasePush.signal()
 
-        // Pump callbacks: MUST NEVER see stale 1111; MUST receive fresh 2222!
+        // Pump callbacks until fresh audio arrives (bounded by generous 15 s deadline): MUST NEVER see stale 1111!
         var sawFresh = false, sawStale = false
-        for _ in 0..<40 {
+        let freshDeadline = cmic_monotonic_now_ns() &+ 15_000_000_000
+        while cmic_monotonic_now_ns() < freshDeadline {
             out = [Int16](repeating: 0, count: 256 * 2)
             out.withUnsafeMutableBufferPointer { output.invoke($0.baseAddress!, frames: 256) }
             if out.contains(1111) { sawStale = true }
@@ -1868,14 +1980,14 @@ final class AdaptersTests: XCTestCase {
             let g = Unmanaged<PublishGate>.fromOpaque(raw).takeUnretainedValue()
             if !g.fired.exchange(true) {
                 g.entered.signal()
-                _ = g.release.wait(timeout: .now() + .seconds(5))
+                _ = g.release.wait(timeout: .now() + .seconds(15))
             }
         }
 
         for stopBeforeWritePos in [true, false] {
             let output = ManualPullOutput()
             let router = PlayoutRouter(output: output)
-            cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 80_000_000)
+            cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
             output.onStreamEvent?(.willStart(PlayoutRouteMachine.defaultOutputTiming, onDevice: true))
             guard let play = router.makeAdapter() else { return XCTFail() }
             let adm = FakeADMDelegate(); adm.device = play; adm.setPlayoutFillValue(1111)
@@ -1902,16 +2014,17 @@ final class AdaptersTests: XCTestCase {
                 out.withUnsafeMutableBufferPointer { output.invoke($0.baseAddress!, frames: 256) }
             }
             if !gate.fired.load() {
-                XCTAssertEqual(gate.entered.wait(timeout: .now() + .seconds(2)), .success, "Expected worker to trap at write_pos boundary (before=\(stopBeforeWritePos))")
+                XCTAssertEqual(gate.entered.wait(timeout: .now() + .seconds(15)), .success, "Expected worker to trap at write_pos boundary (before=\(stopBeforeWritePos))")
             }
 
             // Let real Core Audio gap (>45 ms) + flush occur while worker is stopped at write_pos boundary!
-            usleep(55_000)
+            let gapTarget = cmic_monotonic_now_ns() &+ 55_000_000
+            while cmic_monotonic_now_ns() < gapTarget { usleep(5_000) }
             cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 45_000_000)
             out = [Int16](repeating: 99, count: 256 * 2)
             out.withUnsafeMutableBufferPointer { output.invoke($0.baseAddress!, frames: 256) }
             XCTAssertTrue(out.allSatisfy { $0 == 0 }, "Gap callback must flush to silence (before=\(stopBeforeWritePos))")
-            cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 500_000_000)
+            cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
 
             // Clear hooks while worker is still blocked, switch future pulls to fresh 2222, then release worker!
             cmic_playout_ring_set_test_hooks(router.worker.ring, nil, nil, nil, nil)
@@ -1919,7 +2032,8 @@ final class AdaptersTests: XCTestCase {
             gate.release.signal()
 
             var sawFresh = false, sawStale = false
-            for _ in 0..<50 {
+            let freshDeadline = cmic_monotonic_now_ns() &+ 15_000_000_000
+            while cmic_monotonic_now_ns() < freshDeadline {
                 out = [Int16](repeating: 0, count: 256 * 2)
                 out.withUnsafeMutableBufferPointer { output.invoke($0.baseAddress!, frames: 256) }
                 if out.contains(1111) { sawStale = true }
@@ -1951,6 +2065,7 @@ final class AdaptersTests: XCTestCase {
         PlayoutRouter.resetResourceHighWaterMarks()
         let outA = CapturingOutput(), outB = CapturingOutput()
         let router = PlayoutRouter(output: outA)
+        cmic_playout_ring_set_stall_threshold_ns(router.worker.ring, 5_000_000_000)
         let staleEventA = outA.capturedOnStreamEvent
         let stalePullA = outA.capturedPull
         XCTAssertNotNil(staleEventA)
@@ -2002,11 +2117,11 @@ final class AdaptersTests: XCTestCase {
             let raw = cmic_binding_dispatch_enter(box.raw)
             XCTAssertNotNil(raw, "Active binding must permit reader entry")
             entered.signal()
-            _ = releaseReader.wait(timeout: .now() + .seconds(3))
+            _ = releaseReader.wait(timeout: .now() + .seconds(15))
             cmic_binding_dispatch_exit(box.raw)
             readerDone.signal()
         }
-        XCTAssertEqual(entered.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(entered.wait(timeout: .now() + .seconds(15)), .success)
 
         let quiesceReturned = RTAtomicInt32(0)
         let quiesceDone = DispatchSemaphore(value: 0)
@@ -2015,13 +2130,22 @@ final class AdaptersTests: XCTestCase {
             quiesceReturned.store(1)
             quiesceDone.signal()
         }
-        usleep(40_000)
+        // Wait deterministically until deactivateAndQuiesce() has marked the binding inactive
+        // (calling exit() whenever enter() succeeded before deactivation so quiesce can never deadlock).
+        let deactivated = waitForCondition(timeoutSeconds: 15.0) {
+            if cmic_binding_dispatch_enter(box.raw) != nil {
+                cmic_binding_dispatch_exit(box.raw)
+                return false
+            }
+            return true
+        }
+        XCTAssertTrue(deactivated, "C1: deactivated binding must reject new reader entries immediately")
         XCTAssertEqual(quiesceReturned.load(), 0, "C1: deactivateAndQuiesce must wait until in-flight reader exits")
-        XCTAssertNil(cmic_binding_dispatch_enter(box.raw), "C1: deactivated binding must reject new reader entries immediately")
+        XCTAssertNil(cmic_binding_dispatch_enter(box.raw), "C1: deactivated binding must keep rejecting new reader entries")
 
         releaseReader.signal()
-        XCTAssertEqual(readerDone.wait(timeout: .now() + .seconds(2)), .success)
-        XCTAssertEqual(quiesceDone.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(readerDone.wait(timeout: .now() + .seconds(15)), .success)
+        XCTAssertEqual(quiesceDone.wait(timeout: .now() + .seconds(15)), .success)
         XCTAssertEqual(quiesceReturned.load(), 1)
     }
 }

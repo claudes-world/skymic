@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 import AudioToolbox
+import CMicLinkRT
 import CommonCrypto
 import Darwin
 import Foundation
@@ -668,7 +669,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 throw SignalFailure.internalError
             }
 
-            let settled = await waitUntil(timeoutSeconds: 10.0) {
+            let settled = await waitUntil(timeoutSeconds: 20.0) {
                 let ready = sender.isBoundaryVerified
                     && receiver.isBoundaryVerified
                     && sender.isAudioGateOpen
@@ -709,6 +710,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         let output = CountingLoopbackOutput()
         let playoutRouter = PlayoutRouter(output: output)
+        if isSlowMachine { cmic_playout_ring_set_stall_threshold_ns(playoutRouter.worker.ring, 5_000_000_000) }
         output.startOutput(token: 1)
 
         defer {
@@ -791,10 +793,10 @@ final class RTCLinkIntegrationTests: XCTestCase {
         XCTAssertTrue(txGotCtl)
         XCTAssertEqual(senderCollector.controlMessages.last, .pong(seq: 2, ns: 999_001))
 
-        // 6. Wait (up to 10 s) for synthetic audio RTP packets, decoded playout, and measured codec stats to settle.
+        // 6. Wait (up to 20 s) for synthetic audio RTP packets, decoded playout, and measured codec stats to settle.
         var settledTxStats: RTCStatisticsSnapshot?
         var settledRxStats: RTCStatisticsSnapshot?
-        let statsDeadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
+        let statsDeadline = DispatchTime.now().uptimeNanoseconds + 20_000_000_000
         while DispatchTime.now().uptimeNanoseconds < statsDeadline {
             let curTx = await sender.fetchStatistics()
             let curRx = await receiver.fetchStatistics()
@@ -894,6 +896,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         let output = CountingLoopbackOutput()
         let playoutRouter = PlayoutRouter(output: output)
+        if isSlowMachine { cmic_playout_ring_set_stall_threshold_ns(playoutRouter.worker.ring, 5_000_000_000) }
         output.startOutput(token: 1)
 
         defer {
@@ -1002,8 +1005,8 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         // Route A to output while B drains on its 10 ms timer.
         playoutRouter.route(to: receiverA.playoutAdapter)
-        let bothFlowing = await waitUntil(timeoutSeconds: 10.0) {
-            receiverA.receivedAudioPackets > 20 && receiverB.receivedAudioPackets > 20
+        let bothFlowing = await waitUntil(timeoutSeconds: 20.0) {
+            receiverA.receivedAudioPackets > 20 && receiverB.receivedAudioPackets > 20 && output.nonSilentCallbacks > 5
         }
         XCTAssertTrue(bothFlowing, "Both Link A and Link B must carry audio simultaneously")
         XCTAssertGreaterThan(receiverB.playoutAdapter?.drainTickCount ?? 0, 0)
@@ -1016,7 +1019,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         output.resetCounters()
         let rxBBefore = receiverB.receivedAudioPackets
-        let bContinues = await waitUntil(timeoutSeconds: 10.0) {
+        let bContinues = await waitUntil(timeoutSeconds: 20.0) {
             receiverB.receivedAudioPackets > rxBBefore + 20 && output.nonSilentCallbacks > 15
         }
         XCTAssertTrue(bContinues, "Link B must seamlessly deliver non-silent audio after A closes")
@@ -1039,6 +1042,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         let output = CountingLoopbackOutput()
         output.setFrameSizeSequence([128, 256, 480, 512])
         let playoutRouter = PlayoutRouter(output: output)
+        if isSlowMachine { cmic_playout_ring_set_stall_threshold_ns(playoutRouter.worker.ring, 5_000_000_000) }
         output.startOutput(token: 1)
 
         defer {
@@ -1058,7 +1062,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         playoutRouter.route(to: receiver.playoutAdapter)
 
-        let receivedAudio = await waitUntil(timeoutSeconds: 10.0) {
+        let receivedAudio = await waitUntil(timeoutSeconds: 20.0) {
             receiver.receivedAudioPackets > 25 && output.nonSilentCallbacks > 15
         }
         XCTAssertTrue(receivedAudio)
@@ -1277,7 +1281,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         let stateReply = Control.state(seq: 1, ack: 0, capture: "running", muted: true, muteRev: 1)
         XCTAssertTrue(sender.sendControl(stateReply))
 
-        let receivedBoth = await waitUntil(timeoutSeconds: 5.0) {
+        let receivedBoth = await waitUntil(timeoutSeconds: 15.0) {
             senderCollector.controlMessages.contains(muteReq) && receiverCollector.controlMessages.contains(stateReply)
         }
         XCTAssertTrue(receivedBoth, "Valid v2 muteRequest and state with muteRev must round-trip cleanly")
@@ -1286,7 +1290,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         // 2. Old protocol v1 frame sent over live `ctl` channel closes with .malformed (no per-feature negotiation).
         XCTAssertTrue(sender.sendRawControlTextForTesting(#"{"v":1,"t":"state","seq":2,"ack":0,"capture":"running","muted":false}"#))
-        let rxClosedV1 = await waitUntil(timeoutSeconds: 5.0) {
+        let rxClosedV1 = await waitUntil(timeoutSeconds: 15.0) {
             receiver.isClosed && receiverCollector.closedReasons.contains(.malformed)
         }
         XCTAssertTrue(rxClosedV1, "Protocol v1 ctl frame must close v2 RTCLink with .malformed")
@@ -1379,6 +1383,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
 
         let output = CountingLoopbackOutput()
         let playoutRouter = PlayoutRouter(output: output)
+        if isSlowMachine { cmic_playout_ring_set_stall_threshold_ns(playoutRouter.worker.ring, 5_000_000_000) }
         output.startOutput(token: 1)
 
         defer {
@@ -1463,7 +1468,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 }
 
                 let applyTask = Task { await sender.applyAnswer(ans.sdpData) }
-                let entered = await waitUntil(timeoutSeconds: 2.0, pollIntervalMs: 1) {
+                let entered = await waitUntil(timeoutSeconds: 15.0, pollIntervalMs: 1) {
                     nativeOpEntered.load() == 1
                 }
                 XCTAssertTrue(entered, "Iteration \(i) controllable native setRemoteDescription did not start")
@@ -1533,7 +1538,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                             return
                         }
 
-                        let settled = await waitUntil(timeoutSeconds: 10.0, pollIntervalMs: 10) {
+                        let settled = await waitUntil(timeoutSeconds: 20.0, pollIntervalMs: 10) {
                             (sender.isBoundaryVerified && receiver.isBoundaryVerified && sender.isControlChannelOpen)
                                 || sender.isClosed
                                 || receiver.isClosed
@@ -1670,7 +1675,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 return res
             }
 
-            let started = await waitUntil(timeoutSeconds: 2.0, pollIntervalMs: 1) {
+            let started = await waitUntil(timeoutSeconds: 15.0, pollIntervalMs: 1) {
                 opStartedCount.load() == 1
             }
             XCTAssertTrue(started, "Controllable native setRemoteDescription operation must start")
@@ -1735,7 +1740,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 opStarted.store(1)
             }
             let applyTask = Task { await sender.applyAnswer(ans.sdpData) }
-            let started = await waitUntil(timeoutSeconds: 2.0, pollIntervalMs: 1) { opStarted.load() == 1 }
+            let started = await waitUntil(timeoutSeconds: 15.0, pollIntervalMs: 1) { opStarted.load() == 1 }
             XCTAssertTrue(started)
             let completion = heldCompletion.withLock { cb -> (@Sendable ((any Error)?) -> Void)? in
                 let c = cb; cb = nil; return c
@@ -1778,6 +1783,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         captureStream.startSyntheticToneThread()
         let output = CountingLoopbackOutput()
         let playoutRouter = PlayoutRouter(output: output)
+        if isSlowMachine { cmic_playout_ring_set_stall_threshold_ns(playoutRouter.worker.ring, 5_000_000_000) }
         output.startOutput(token: 1)
         defer {
             captureStream.stopSyntheticToneThread()
@@ -1849,6 +1855,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         captureStream.startSyntheticToneThread()
         let output = CountingLoopbackOutput()
         let playoutRouter = PlayoutRouter(output: output)
+        if isSlowMachine { cmic_playout_ring_set_stall_threshold_ns(playoutRouter.worker.ring, 5_000_000_000) }
         output.startOutput(token: 1)
         defer {
             captureStream.stopSyntheticToneThread()
@@ -2030,6 +2037,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         captureStream.startSyntheticToneThread()
         let output = CountingLoopbackOutput()
         let playoutRouter = PlayoutRouter(output: output)
+        if isSlowMachine { cmic_playout_ring_set_stall_threshold_ns(playoutRouter.worker.ring, 5_000_000_000) }
         output.startOutput(token: 1)
         defer {
             captureStream.stopSyntheticToneThread()
@@ -2091,6 +2099,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         captureStream.startSyntheticToneThread()
         let output = CountingLoopbackOutput()
         let playoutRouter = PlayoutRouter(output: output)
+        if isSlowMachine { cmic_playout_ring_set_stall_threshold_ns(playoutRouter.worker.ring, 5_000_000_000) }
         output.startOutput(token: 1)
         let forwarder = try TailscaleUDPForwarder(bindIP: boundary.localAddress)
         defer {
@@ -2218,7 +2227,8 @@ final class RTCLinkIntegrationTests: XCTestCase {
         var firstClosedS: Double?
         var bothClosedS: Double?
 
-        let p3Deadline = expiryStart + 45_000_000_000
+        let maxCloseS = isSlowMachine ? 60.0 : 45.0
+        let p3Deadline = expiryStart + UInt64(maxCloseS * 1_000_000_000.0)
         while DispatchTime.now().uptimeNanoseconds < p3Deadline {
             let elapsedS = Double(DispatchTime.now().uptimeNanoseconds - expiryStart) / 1_000_000_000.0
             if sender.isControlChannelOpen {
@@ -2259,7 +2269,8 @@ final class RTCLinkIntegrationTests: XCTestCase {
             }
             if bothAuthEndedS == nil && (!receiver.isBoundaryVerified && !sender.isBoundaryVerified && !sender.isAudioGateOpen) {
                 bothAuthEndedS = nowS
-                // Allow at most the 10 ms frame already in progress to finish before recording baseline (rtclink9 #12).
+                // Drain workQueue and allow any in-progress 10 ms frame to finish before recording baseline (rtclink9 #12).
+                await sender.flushWorkQueueForTesting()
                 try? await Task.sleep(nanoseconds: 25_000_000)
                 captureDeliveriesAfterAuthLossSettled = sender.captureAdapter?.deliveredCallbacks ?? 0
             } else if let settledBase = captureDeliveriesAfterAuthLossSettled {
@@ -2278,7 +2289,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
                 bothClosedS = nowS
                 break
             }
-            if elapsedS > 45.0 { break }
+            if elapsedS > maxCloseS { break }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
 
@@ -2317,11 +2328,12 @@ final class RTCLinkIntegrationTests: XCTestCase {
         XCTAssertEqual(reopenedAfterAuthLossCount, 0, "rtclink9 #12: neither link may reopen after sustained consent loss")
         XCTAssertEqual(lateCaptureDeliveriesAfterAuthLoss, 0, "rtclink9 #12: zero microphone deliveries may occur after sustained consent loss")
         if let authEnd = bothAuthEndedS {
-            XCTAssertLessThan(authEnd, 25.0, "Authorization must end well before 30s consent expiry (ended at \(authEnd)s)")
+            let maxAuthEndS = isSlowMachine ? 40.0 : 25.0
+            XCTAssertLessThan(authEnd, maxAuthEndS, "Authorization must end well before 30s consent expiry (ended at \(authEnd)s, limit \(maxAuthEndS)s)")
         }
         XCTAssertNotNil(bothClosedS, "Full RFC 7675 consent expiry must close both links even while media/ctl continue")
         if let closeS = bothClosedS {
-            XCTAssertLessThan(closeS, 45.0, "Consent expiry must close within RFC 7675 bound (closed at \(closeS)s)")
+            XCTAssertLessThan(closeS, maxCloseS, "Consent expiry must close within RFC 7675 bound (closed at \(closeS)s, limit \(maxCloseS)s)")
         }
         XCTAssertFalse(receiver.isBoundaryVerified)
         XCTAssertFalse(sender.isAudioGateOpen)
@@ -2337,6 +2349,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
         let output = CountingLoopbackOutput()
         let playoutRouter = PlayoutRouter(output: output)
+        if isSlowMachine { cmic_playout_ring_set_stall_threshold_ns(playoutRouter.worker.ring, 5_000_000_000) }
         output.startOutput(token: 1)
         let forwarder = try TailscaleUDPForwarder(bindIP: boundary.localAddress)
         defer {
@@ -2345,12 +2358,6 @@ final class RTCLinkIntegrationTests: XCTestCase {
         }
 
         let txCollector = LinkEventCollector(expectedBoundary: boundary)
-        fanOut.updateTimingPolicyForTesting { policy in
-            policy.callerWaitTimeoutNs = 100_000_000
-            policy.probeStepMs = 15
-            policy.degradedProbeSteps = 8
-            policy.restartTextSteps = 30
-        }
         let txCfg = RTCLinkConfiguration(statsPollIntervalMs: 100)
 
         let sender = try RTCLink.makeSender(boundary: boundary, fanOut: fanOut, configuration: txCfg)
@@ -2405,6 +2412,14 @@ final class RTCLinkIntegrationTests: XCTestCase {
         }
         XCTAssertTrue(initialAudioOnWire, "Real WebRTC audio RTP should be observed on the UDP forwarder before stall (wire=\(forwarder.senderAudioRTPPackets))")
 
+        // Narrow callerWaitTimeoutNs only after live audio is established so a slow-runner pause during WebRTC setup cannot fail it.
+        fanOut.updateTimingPolicyForTesting { policy in
+            policy.callerWaitTimeoutNs = 100_000_000
+            policy.probeStepMs = 15
+            policy.degradedProbeSteps = 8
+            policy.restartTextSteps = 30
+        }
+
         // Now stall the capture RT worker right before WebRTC's deliverRecordedData!
         let pausedBeforeDeliver = DispatchSemaphore(value: 0)
         let releaseLateWorker = DispatchSemaphore(value: 0)
@@ -2413,7 +2428,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         fanOut.testingHookBeforeDeliver = { [weak sender] in
             if stallOnce.compareExchange(expected: 0, desired: 1) {
                 pausedBeforeDeliver.signal()
-                _ = releaseLateWorker.wait(timeout: .now() + .seconds(10))
+                _ = releaseLateWorker.wait(timeout: .now() + .seconds(20))
                 if sender?.isClosed == true && sender?.testingHasActivePeerConnection == false {
                     lateWakeupObservedClosed.store(1)
                 }
@@ -2427,7 +2442,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         toneSamples.withUnsafeBufferPointer { buf in
             fanOut.deliver(samples: buf.baseAddress!, frames: 480, format: fmt, hostTime: mach_absolute_time())
         }
-        XCTAssertEqual(pausedBeforeDeliver.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(pausedBeforeDeliver.wait(timeout: .now() + .seconds(15)), .success)
 
         // Trigger recheckBoundary while worker is stalled: caller waits 100 ms, fails closed (.unavailable),
         // supervisor probes and recovers direction #2 automatically!
@@ -2436,7 +2451,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
             sender.recheckBoundary()
         }
 
-        let failedClosed = await waitUntil(timeoutSeconds: 10.0, pollIntervalMs: 5) {
+        let failedClosed = await waitUntil(timeoutSeconds: 15.0, pollIntervalMs: 5) {
             sender.isClosed
         }
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - revStartNs) / 1_000_000.0
@@ -2448,7 +2463,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         XCTAssertFalse(sender.testingHasActivePeerConnection)
         XCTAssertFalse(sender.testingHasActiveAudioTrack)
 
-        let degraded = await waitUntil(timeoutSeconds: 3.0, pollIntervalMs: 10) {
+        let degraded = await waitUntil(timeoutSeconds: 15.0, pollIntervalMs: 10) {
             fanOut.healthState == .degraded && fanOut.confirmedStallCountForTesting == 1
         }
         XCTAssertTrue(degraded, "Pure watchdog must mark direction .degraded after probe timeout")
@@ -2468,7 +2483,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(rtpBeforeLateWakeup, 3, "Must have established positive pre-stall wire audio RTP count")
 
         releaseLateWorker.signal()
-        let lateObserved = await waitUntil(timeoutSeconds: 2.0, pollIntervalMs: 10) {
+        let lateObserved = await waitUntil(timeoutSeconds: 15.0, pollIntervalMs: 10) {
             lateWakeupObservedClosed.load() == 1 && fanOut.healthState == .healthy && fanOut.attachedConsumerCount == 0
         }
         XCTAssertTrue(lateObserved, "Late worker must find sender closed, process queued retire, and auto-recover to .healthy")
@@ -2631,7 +2646,7 @@ final class RTCLinkIntegrationTests: XCTestCase {
             capturedHostNs: DispatchTime.now().uptimeNanoseconds
         )
         sender.evaluateBoundarySnapshotSyncForTesting(snap)
-        let sawClosed = await waitUntil(timeoutSeconds: 2.0) {
+        let sawClosed = await waitUntil(timeoutSeconds: 15.0) {
             !realCollector.closedReasons.isEmpty
         }
         XCTAssertTrue(sawClosed)

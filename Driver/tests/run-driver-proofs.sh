@@ -206,14 +206,16 @@ cleanup_sim() {
 trap cleanup_sim EXIT
 
 xcrun simctl boot "$SIM_UDID"
-# Wait briefly for launchd_sim to accept simctl spawn (no need for full LaunchServices Data Migration).
+# Wait until launchd_sim accepts simctl spawn (no need for full LaunchServices Data Migration).
+# A first boot takes a few seconds on a developer Mac and up to several minutes on a hosted CI machine.
 SIM_READY=0
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if perl -e 'alarm 10; exec @ARGV' xcrun simctl spawn "$SIM_UDID" /usr/bin/true >/dev/null 2>&1; then
+SIM_DEADLINE=$((SECONDS + 420))
+while [ "$SECONDS" -lt "$SIM_DEADLINE" ]; do
+    if perl -e 'alarm 45; exec @ARGV' xcrun simctl spawn "$SIM_UDID" /usr/bin/true >/dev/null 2>&1; then
         SIM_READY=1
         break
     fi
-    sleep 1
+    sleep 2
 done
 if [ "$SIM_READY" -ne 1 ]; then
     echo "ERROR: Ephemeral iOS Simulator did not become ready for simctl spawn" >&2

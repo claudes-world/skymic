@@ -1685,6 +1685,12 @@ public final class RTCLink: @unchecked Sendable {
         stateLock.withLock { $0.firstAudioPacketRetryUsed ? 1 : 0 }
     }
 
+    #if DEBUG
+    internal var hasPendingFirstAudioPacketRetryForTesting: Bool {
+        stateLock.withLock { $0.firstAudioPacketRetryTimer != nil }
+    }
+    #endif
+
     internal func injectFirstAudioPacketReceivedForTesting() {
         enqueueFirstAudioPacketReceived()
     }

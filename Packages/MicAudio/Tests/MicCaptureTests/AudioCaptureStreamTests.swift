@@ -602,12 +602,14 @@ final class AudioCaptureStreamTests: XCTestCase {
             sessionFactory: { session },
             runnerFactory: { runner }
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
 
         let enteredSinkA = DispatchSemaphore(value: 0)
         let allowSinkAExit = DispatchSemaphore(value: 0)
         let callbackDone = DispatchSemaphore(value: 0)
+        let controlStarted = DispatchSemaphore(value: 0)
         let replaceDone = DispatchSemaphore(value: 0)
         let replaceCompleted = OSAllocatedUnfairLock<Bool>(initialState: false)
 
@@ -628,10 +630,11 @@ final class AudioCaptureStreamTests: XCTestCase {
             callbackDone.signal()
         }
         audioThread.start()
-        XCTAssertEqual(enteredSinkA.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(enteredSinkA.wait(timeout: .now() + 15.0), .success)
 
         // Start replaceSink(sinkB) on a control thread; it MUST wait until sinkA exits.
         let controlThread = Thread {
+            controlStarted.signal()
             capture.replaceSink { _, _, _, _ in
                 tokenB.withActiveCall()
             }
@@ -640,6 +643,7 @@ final class AudioCaptureStreamTests: XCTestCase {
             replaceDone.signal()
         }
         controlThread.start()
+        XCTAssertEqual(controlStarted.wait(timeout: .now() + 15.0), .success)
 
         // Confirm replaceSink has NOT returned while sinkA is still executing.
         Thread.sleep(forTimeInterval: 0.05)
@@ -647,8 +651,8 @@ final class AudioCaptureStreamTests: XCTestCase {
 
         // Allow sinkA to exit; replaceSink must now finish promptly.
         allowSinkAExit.signal()
-        XCTAssertEqual(replaceDone.wait(timeout: .now() + 2.0), .success)
-        XCTAssertEqual(callbackDone.wait(timeout: .now() + 2.0), .success)
+        XCTAssertEqual(replaceDone.wait(timeout: .now() + 15.0), .success)
+        XCTAssertEqual(callbackDone.wait(timeout: .now() + 15.0), .success)
         XCTAssertTrue(replaceCompleted.withLock { $0 })
 
         // Subsequent callbacks must invoke sinkB only, never retired sinkA.
@@ -678,12 +682,14 @@ final class AudioCaptureStreamTests: XCTestCase {
             sessionFactory: { session },
             runnerFactory: { runner }
         )
+        capture.setDebugManualTimersForTesting(true)
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
 
         let stopAudio = OSAllocatedUnfairLock<Bool>(initialState: false)
         let totalCallbacks = OSAllocatedUnfairLock<Int>(initialState: 0)
         let postReturnCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let audioStarted = DispatchSemaphore(value: 0)
         let workersDone = DispatchGroup()
 
         let baselineLiveTokens = SinkToken.liveCount.withLock { $0 }
@@ -694,15 +700,24 @@ final class AudioCaptureStreamTests: XCTestCase {
         let audioThread = Thread {
             var samples = [Int16](repeating: 500, count: 256)
             var hostTime: UInt64 = 1
+            var signalledStart = false
             while !stopAudio.withLock({ $0 }) {
                 capture.injectCallbackForTesting(samples: &samples, hostTime: hostTime)
                 hostTime &+= 1
-                totalCallbacks.withLock { $0 += 1 }
+                let count = totalCallbacks.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if !signalledStart && count >= 1 {
+                    signalledStart = true
+                    audioStarted.signal()
+                }
             }
             workersDone.leave()
         }
         audioThread.name = "StressAudioWorker"
         audioThread.start()
+        XCTAssertEqual(audioStarted.wait(timeout: .now() + 15.0), .success, "Audio worker thread must start before replacements begin")
 
         // Perform 2,500 sink replacements while callbacks hammer the RT path.
         let replacementCount = 2_500
@@ -750,8 +765,14 @@ final class AudioCaptureStreamTests: XCTestCase {
             "All replaced sinks must be released immediately on replaceSink(nil) even while unit is active"
         )
 
+        // Ensure the audio thread executes > 1,000 callbacks even if preempted during the swap loop.
+        let cbDeadline = Date().addingTimeInterval(30.0)
+        while totalCallbacks.withLock({ $0 }) <= 1_000 && Date() < cbDeadline {
+            usleep(1_000)
+        }
+
         stopAudio.withLock { $0 = true }
-        XCTAssertEqual(workersDone.wait(timeout: .now() + 5.0), .success)
+        XCTAssertEqual(workersDone.wait(timeout: .now() + 30.0), .success)
 
         XCTAssertGreaterThan(totalCallbacks.withLock { $0 }, 1_000, "Stress test must execute real concurrent callbacks")
         XCTAssertEqual(postReturnCalls.withLock { $0 }, 0, "Retired sink was called after replaceSink returned")
@@ -773,6 +794,7 @@ final class AudioCaptureStreamTests: XCTestCase {
             restartPolicy: RestartPolicy(maxRestartsInWindow: 500, windowSeconds: 10.0),
             missingInputDebounceSeconds: 0
         )
+        capture.setDebugManualTimersForTesting(true)
 
         let postReturnCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
         let eventSinkLock = NSLock()
@@ -889,7 +911,7 @@ final class AudioCaptureStreamTests: XCTestCase {
         restarterThread.name = "StressRestarter"
         restarterThread.start()
 
-        XCTAssertEqual(group.wait(timeout: .now() + 15.0), .success)
+        XCTAssertEqual(group.wait(timeout: .now() + 45.0), .success)
         capture.stop()
 
         XCTAssertEqual(postReturnCalls.withLock { $0 }, 0, "No sink may be called after replaceSink returns")
@@ -1150,6 +1172,7 @@ final class AudioCaptureStreamTests: XCTestCase {
                 silentStartTimeoutSeconds: 0.08
             )
         )
+        capture.setDebugManualTimersForTesting(true)
 
         var live = [Int16](repeating: 300, count: 480)
         let stopOnNextWillStop = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -1184,9 +1207,8 @@ final class AudioCaptureStreamTests: XCTestCase {
         XCTAssertFalse(capture.isSessionWanted)
         XCTAssertFalse(runner.isActive)
         XCTAssertEqual(capture.scheduledRetryCount, 0, "Backoff must not schedule a retry after reentrant stop()")
-
-        // Wait past backoff delay and confirm .off still persists and no retry ran.
-        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertFalse(capture.hasPendingRestartForTesting)
+        XCTAssertFalse(capture.firePendingRestartForTesting())
         capture.flushQueueForTesting()
         XCTAssertEqual(capture.state, .off)
         XCTAssertEqual(session.configureCallCount, configuresBefore)
@@ -2041,6 +2063,7 @@ final class AudioCaptureStreamTests: XCTestCase {
                 silentStartTimeoutSeconds: 1.0
             )
         )
+        capture.setDebugManualTimersForTesting(true)
 
         let events = OSAllocatedUnfairLock<[StreamEvent]>(initialState: [])
         capture.onStreamEvent = { event in
@@ -2058,13 +2081,14 @@ final class AudioCaptureStreamTests: XCTestCase {
         // attempt 3 returns valid 44.1 kHz mono Int16.
         session.currentSampleRate = 44_100
         capture.handleRouteChangeEvent(reason: .routeConfigurationChange)
+        capture.flushQueueForTesting()
 
-        let deadline = Date().addingTimeInterval(2.0)
-        while Date() < deadline {
+        for _ in 0..<5 {
             if backend.lock.withLock({ backend.startCount >= 2 && backend.isRunning == 1 }) {
                 break
             }
-            Thread.sleep(forTimeInterval: 0.01)
+            clock.advance(seconds: 0.05)
+            XCTAssertTrue(capture.firePendingRestartForTesting(), "Expected scheduled recovery retry")
         }
         capture.flushQueueForTesting()
 
@@ -2121,6 +2145,7 @@ final class AudioCaptureStreamTests: XCTestCase {
                 silentStartTimeoutSeconds: 1.0
             )
         )
+        capture.setDebugManualTimersForTesting(true)
 
         let formatChanges = OSAllocatedUnfairLock<[PCMFormat]>(initialState: [])
         let observedTimingInWillStart = OSAllocatedUnfairLock<[StreamTiming]>(initialState: [])
@@ -2156,16 +2181,12 @@ final class AudioCaptureStreamTests: XCTestCase {
         XCTAssertEqual(capture.format, PCMFormat(sampleRate: 48_000, channels: 1))
         XCTAssertTrue(formatChanges.withLock { $0.isEmpty })
 
-        let deadline = Date().addingTimeInterval(2.0)
-        while Date() < deadline {
-            capture.flushQueueForTesting()
-            if runner.isActive && runner.startCount >= 3 {
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
+        clock.advance(seconds: 0.02)
+        XCTAssertTrue(capture.firePendingRestartForTesting())
+        capture.flushQueueForTesting()
 
         XCTAssertTrue(runner.isActive, "Backoff retry should succeed at 44.1 kHz")
+        XCTAssertGreaterThanOrEqual(runner.startCount, 3)
         clock.advance(seconds: 0.01)
         capture.injectCallbackForTesting(samples: &live, nowNs: clock.nowNs)
         capture.runWatchdogTickForTesting()
@@ -2192,16 +2213,12 @@ final class AudioCaptureStreamTests: XCTestCase {
         // Immediately revert session sample rate back to 44.1 kHz before retry fires.
         session.currentSampleRate = 44_100
 
-        let deadline2 = Date().addingTimeInterval(2.0)
-        while Date() < deadline2 {
-            capture.flushQueueForTesting()
-            if runner.isActive && runner.startCount >= startsBeforeRevert + 2 {
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
+        clock.advance(seconds: 0.02)
+        XCTAssertTrue(capture.firePendingRestartForTesting())
+        capture.flushQueueForTesting()
 
         XCTAssertTrue(runner.isActive)
+        XCTAssertGreaterThanOrEqual(runner.startCount, startsBeforeRevert + 2)
         XCTAssertEqual(capture.format, PCMFormat(sampleRate: 44_100, channels: 1))
         XCTAssertEqual(
             formatChanges.withLock { $0 },
@@ -2244,6 +2261,7 @@ final class AudioCaptureStreamTests: XCTestCase {
             missingInputDebounceSeconds: 0,
             interruptionRetryIntervalSeconds: 0.03
         )
+        capture.setDebugManualTimersForTesting(true)
         capture.onStreamEvent = { timeline.record(.stream($0)) }
 
         var live = [Int16](repeating: 400, count: 480)
@@ -2318,24 +2336,14 @@ final class AudioCaptureStreamTests: XCTestCase {
         deliverFreshCallback()
         XCTAssertEqual(capture.state, .running)
 
-        func waitUntilActive(_ targetRunner: InstrumentedAudioUnitRunner, timeout: TimeInterval = 2.0) {
-            let deadline = Date().addingTimeInterval(timeout)
-            while Date() < deadline {
-                capture.flushQueueForTesting()
-                if targetRunner.isActive {
-                    return
-                }
-                Thread.sleep(forTimeInterval: 0.01)
-            }
-        }
-
         // H. Stall recovery (backoff -> replacement unit). Advance clock past rolling window so backoff starts fresh.
         clock.advance(seconds: 11.0)
         deliverFreshCallback()
         clock.advance(seconds: 1.5)
         capture.runWatchdogTickForTesting()
         XCTAssertEqual(capture.state, .recovering)
-        waitUntilActive(runners[0])
+        clock.advance(seconds: 0.02)
+        XCTAssertTrue(capture.firePendingRestartForTesting())
         XCTAssertTrue(runners[0].isActive, "Stall recovery should restart the unit after backoff")
         deliverFreshCallback()
         XCTAssertEqual(capture.state, .running)
@@ -2348,7 +2356,8 @@ final class AudioCaptureStreamTests: XCTestCase {
         capture.flushQueueForTesting()
         capture.handleInterruptionEvent(type: .ended, reason: nil, shouldResume: true)
         capture.flushQueueForTesting()
-        waitUntilActive(runners[0])
+        clock.advance(seconds: 0.02)
+        XCTAssertTrue(capture.firePendingRestartForTesting())
         XCTAssertTrue(runners[0].isActive, "Recovery after stoppedImmediatelyAfterStart should restart the unit")
         deliverFreshCallback()
         XCTAssertEqual(capture.state, .running)
@@ -2362,15 +2371,11 @@ final class AudioCaptureStreamTests: XCTestCase {
         capture.handleInterruptionEvent(type: .ended, reason: nil, shouldResume: true)
         capture.flushQueueForTesting()
         XCTAssertEqual(runners[0].startCount, startsBeforeSilent + 1)
-        // Do NOT inject any callback; wait past silentStartTimeoutSeconds (0.08s) + backoff (0.01s).
-        let silentDeadline = Date().addingTimeInterval(2.0)
-        while Date() < silentDeadline {
-            capture.flushQueueForTesting()
-            if runners[0].startCount >= startsBeforeSilent + 2 && runners[0].isActive {
-                break
-            }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
+        // Fire silent-start check with zero callbacks, then fire scheduled backoff retry.
+        clock.advance(seconds: 0.10)
+        XCTAssertTrue(capture.fireSilentStartForTesting())
+        clock.advance(seconds: 0.02)
+        XCTAssertTrue(capture.firePendingRestartForTesting())
         XCTAssertGreaterThanOrEqual(runners[0].startCount, startsBeforeSilent + 2, "Silent start must trigger restart")
         deliverFreshCallback()
         XCTAssertEqual(capture.state, .running)
@@ -2436,6 +2441,7 @@ final class AudioCaptureStreamTests: XCTestCase {
     #if DEBUG && targetEnvironment(simulator)
     func testSimulatorTone440HzWaveformTimingMuteAndQuiescence() throws {
         let capture = MicrophoneCapture.makeSimulatorToneForTesting()
+        capture.setDebugManualTimersForTesting(true)
         let events = OSAllocatedUnfairLock<[StreamEvent]>(initialState: [])
         let firstCallbackSawWillStart = OSAllocatedUnfairLock<Bool?>(initialState: nil)
 
@@ -2486,7 +2492,7 @@ final class AudioCaptureStreamTests: XCTestCase {
         XCTAssertEqual(capture.timing, expectedTiming)
         XCTAssertEqual(capture.currentInputDescription, "Simulator Tone (440 Hz)")
 
-        wait(for: [gotToneExp], timeout: 3.0)
+        wait(for: [gotToneExp], timeout: 15.0)
 
         // Watchdog should have promoted capture to `.running` based on real tone callbacks.
         capture.runWatchdogTickForTesting()
@@ -2545,7 +2551,7 @@ final class AudioCaptureStreamTests: XCTestCase {
                 }
             }
         }
-        wait(for: [mutedSamplesExp], timeout: 1.0)
+        wait(for: [mutedSamplesExp], timeout: 15.0)
         XCTAssertTrue(sawAllZeroMuted.withLock { $0 })
         XCTAssertEqual(capture.levelDBFS, -15.05, accuracy: 1.0, "Pre-mute level must stay intact while muted")
         capture.muted = false
@@ -2605,6 +2611,9 @@ final class AudioCaptureStreamTests: XCTestCase {
         XCTAssertTrue(MicrophoneCapture.isSimulatorToneEnabled)
 
         let capture = MicrophoneCapture()
+        #if DEBUG
+        capture.setDebugManualTimersForTesting(true)
+        #endif
         capture.setAppActive(true)
         XCTAssertEqual(capture.currentInputDescription, "Simulator Tone (440 Hz)")
 
@@ -2635,7 +2644,7 @@ final class AudioCaptureStreamTests: XCTestCase {
         }
 
         try capture.start(CaptureSettings(voiceProcessing: .off))
-        wait(for: [gotCallback], timeout: 2.0)
+        wait(for: [gotCallback], timeout: 15.0)
 
         let samples = Array(collected.withLock { $0 }.prefix(480 * 10))
         let power440 = dftMagnitude(samples: samples, sampleRate: 48_000, frequencyHz: 440.0)

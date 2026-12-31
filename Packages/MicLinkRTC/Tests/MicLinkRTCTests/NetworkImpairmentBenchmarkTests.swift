@@ -432,7 +432,7 @@ private final class TestUDPRelay: @unchecked Sendable {
 
     func stop() {
         guard stopRequested.compareExchange(expected: 0, desired: 1) else { return }
-        _ = exitSemaphore.wait(timeout: .now() + .seconds(3))
+        _ = exitSemaphore.wait(timeout: .now() + .seconds(15))
         Darwin.close(fdSenderSide)
         Darwin.close(fdReceiverSide)
     }

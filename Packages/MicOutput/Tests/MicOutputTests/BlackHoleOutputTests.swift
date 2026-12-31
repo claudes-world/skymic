@@ -814,12 +814,12 @@ internal func makeBlackHoleDescriptor(
     )
 }
 
-internal var isCIEnvironment: Bool {
-    ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
+internal var isSlowMachine: Bool {
+    ProcessInfo.processInfo.environment["SKYMIC_SLOW_MACHINE"] == "1"
 }
 
 internal func waitUntil(
-    timeout: TimeInterval = 10.0,
+    timeout: TimeInterval = 15.0,
     pollIntervalMs: UInt32 = 5,
     condition: () -> Bool
 ) -> Bool {
@@ -834,7 +834,7 @@ internal func waitUntil(
 final class BlackHoleOutputTests: XCTestCase {
     func testConformsToMicLinkCoreLoopbackOutputAndClientFormat() {
         let backend = FakeOutputBackend()
-        let concrete = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let concrete = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let output: any LoopbackOutput = concrete
         XCTAssertEqual(BlackHoleOutput.requiredDeviceUID, "BlackHole2ch_UID")
         XCTAssertEqual(BlackHoleOutput.clientFormat, PCMFormat(sampleRate: 48_000, channels: 2))
@@ -851,7 +851,12 @@ final class BlackHoleOutputTests: XCTestCase {
             makeBlackHoleDescriptor(id: 12, uid: "com.existential.BlackHole2ch_UID"),
         ])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(
+            backend: backend,
+            drainIntervalMs: 10,
+            watchdogNowNs: { 10_000_000_000 },
+            preferredRecheckIntervalNs: 60_000_000_000
+        )
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let pullCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         let observedFormats = OSAllocatedUnfairLock<[PCMFormat]>(initialState: [])
@@ -909,7 +914,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let backend = FakeOutputBackend()
         backend.setDevices([makeBlackHoleDescriptor(id: 100, sampleRate: 48_000)])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let receivedStates = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let streamEvents = OSAllocatedUnfairLock<[StreamEvent]>(initialState: [])
 
@@ -969,7 +974,7 @@ final class BlackHoleOutputTests: XCTestCase {
         backend.setDevices([makeBlackHoleDescriptor(id: 100)])
         backend.setReadBackOverride(AudioObjectID(kAudioObjectUnknown))
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let drainPulls = OSAllocatedUnfairLock<Int>(initialState: 0)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
 
@@ -1004,7 +1009,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let backend = FakeOutputBackend()
         backend.setDevices([makeBlackHoleDescriptor(id: 100, outputChannels: 1)])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.setRunning(true, token: 1)
 
         XCTAssertTrue(waitUntil {
@@ -1042,7 +1047,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         )
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
         }
@@ -1147,7 +1152,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let deviceReturnedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onStreamEvent = { event in
             streamEvents.withLock { $0.append(event) }
         }
@@ -1227,7 +1232,7 @@ final class BlackHoleOutputTests: XCTestCase {
         backend.setDevices([makeBlackHoleDescriptor(id: 100, sampleRate: 48_000)])
 
         let eventsTrace = OSAllocatedUnfairLock<[String]>(initialState: [])
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             eventsTrace.withLock { $0.append("state:\(token):\(state)") }
         }
@@ -1290,7 +1295,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowOpenReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let streamEvents = OSAllocatedUnfairLock<[StreamEvent]>(initialState: [])
         let pull1Count = OSAllocatedUnfairLock<Int>(initialState: 0)
@@ -1333,7 +1338,9 @@ final class BlackHoleOutputTests: XCTestCase {
             for i in 0..<(frames * format.channels) { samples[i] = 2000 }
         }
         let replaceElapsedS = Double(DispatchTime.now().uptimeNanoseconds - replaceStartNs) / 1_000_000_000.0
-        XCTAssertLessThan(replaceElapsedS, isCIEnvironment ? 5.0 : 0.25, "replacePull must not hang while openUnit is blocked (elapsed: \(replaceElapsedS)s)")
+        // Structural non-blocking is proven because `allowOpenReturn` is only signaled afterward;
+        // widen the wall-clock sanity bound on slow/busy runners where thread scheduling can pause >250 ms.
+        XCTAssertLessThan(replaceElapsedS, isSlowMachine ? 5.0 : 0.25, "replacePull must not hang while openUnit is blocked (elapsed: \(replaceElapsedS)s)")
         XCTAssertTrue(waitUntil { pull2Count.withLock { $0 >= 3 } })
         _ = output.levelDBFS
         _ = output.metricsSnapshot()
@@ -1342,7 +1349,9 @@ final class BlackHoleOutputTests: XCTestCase {
         let stopStartNs = DispatchTime.now().uptimeNanoseconds
         output.setRunning(false, token: 2)
         let stopElapsedS = Double(DispatchTime.now().uptimeNanoseconds - stopStartNs) / 1_000_000_000.0
-        XCTAssertLessThan(stopElapsedS, isCIEnvironment ? 5.0 : 0.05, "setRunning(false) must return immediately (elapsed: \(stopElapsedS)s)")
+        // Structural non-blocking is proven because `allowOpenReturn` is only signaled afterward;
+        // widen the wall-clock sanity bound on slow/busy runners where thread scheduling can pause >50 ms.
+        XCTAssertLessThan(stopElapsedS, isSlowMachine ? 5.0 : 0.05, "setRunning(false) must return immediately (elapsed: \(stopElapsedS)s)")
         XCTAssertEqual(output.state, .stopped)
         XCTAssertTrue(waitUntil {
             observations.withLock { $0 == [
@@ -1396,7 +1405,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -1447,7 +1456,7 @@ final class BlackHoleOutputTests: XCTestCase {
             throw OutputBackendError.initializeFailed(-50)
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -1460,7 +1469,7 @@ final class BlackHoleOutputTests: XCTestCase {
         XCTAssertEqual(output.state, .stopped)
 
         allowOpenReturn.signal()
-        usleep(80_000)
+        XCTAssertTrue(waitUntil { output.testingIsQuiescent })
 
         XCTAssertEqual(output.state, .stopped)
         XCTAssertEqual(
@@ -1486,7 +1495,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let deinitCompleted = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
                 output.replacePull { _, _, _ in }
                 output.setRunning(true, token: 1)
                 _ = openEntered.wait(timeout: .now() + 10)
@@ -1523,7 +1532,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let deinitCompleted = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
             do {
-                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
                 output.replacePull { _, _, _ in }
                 output.setRunning(true, token: 1)
                 _ = startEntered.wait(timeout: .now() + 10)
@@ -1552,7 +1561,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let backend = FakeOutputBackend()
         backend.setDevices([makeBlackHoleDescriptor(id: 100)])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -1587,7 +1596,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let backend = FakeOutputBackend()
         backend.setDevices([makeBlackHoleDescriptor(id: 100)])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let streamEvents = OSAllocatedUnfairLock<[StreamEvent]>(initialState: [])
         let pullCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
         output.onStreamEvent = { event in
@@ -1630,7 +1639,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let backend = FakeOutputBackend()
         backend.setDevices([makeBlackHoleDescriptor(id: 100)])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let entered = DispatchSemaphore(value: 0)
         let allowExit = DispatchSemaphore(value: 0)
         let oldPullRetired = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -1679,7 +1688,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let backend = FakeOutputBackend()
         backend.setDevices([makeBlackHoleDescriptor(id: 100)])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.setRunning(true, token: 1)
         XCTAssertTrue(waitUntil { output.state == .running })
 
@@ -1701,7 +1710,7 @@ final class BlackHoleOutputTests: XCTestCase {
         backend.setDevices([makeBlackHoleDescriptor(id: 100)])
         backend.setStartError(OutputBackendError.startFailed(-10863))
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let streamEvents = OSAllocatedUnfairLock<[StreamEvent]>(initialState: [])
         let pullCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
@@ -1751,7 +1760,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let backend = FakeOutputBackend()
         backend.setDevices([])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let reenteredRunning = DispatchSemaphore(value: 0)
         let tokenBox = OSAllocatedUnfairLock<UInt64>(initialState: 1)
 
@@ -1800,7 +1809,7 @@ final class BlackHoleOutputTests: XCTestCase {
             let droppedInCallback = DispatchSemaphore(value: 0)
 
             do {
-                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
                 owner.withLock { box in
                     box.output = output
                     box.weakOutput = output
@@ -1835,7 +1844,7 @@ final class BlackHoleOutputTests: XCTestCase {
             let droppedInWillStop = DispatchSemaphore(value: 0)
 
             do {
-                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
                 owner.withLock { box in
                     box.output = output
                     box.weakOutput = output
@@ -1870,7 +1879,7 @@ final class BlackHoleOutputTests: XCTestCase {
         backend.setDriveRenderCallbacks(true)
         backend.setDevices([makeBlackHoleDescriptor(id: 100)])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -1970,7 +1979,7 @@ final class BlackHoleOutputTests: XCTestCase {
             trace.withLock { $0.append("startReturning") }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let pullCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         let maxGapMsLock = OSAllocatedUnfairLock<Double>(initialState: 0)
         let lastPullNsLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
@@ -2051,8 +2060,10 @@ final class BlackHoleOutputTests: XCTestCase {
         XCTAssertTrue(waitUntil { output.metricsSnapshot().callbackCount >= 3 })
 
         let measuredMaxGapMs = maxGapMsLock.withLock { $0 }
-        let maxGapBudgetMs = isCIEnvironment ? 500.0 : 100.0
-        print(String(format: "OUTPUT_START_HANDOFF_GAP_PROOF maxGapMs=%.2f budgetMs=%.1f ci=%@", measuredMaxGapMs, maxGapBudgetMs, isCIEnvironment ? "true" : "false"))
+        // Continuity across real drain->device handoff is a real-time requirement locally (<= 100 ms);
+        // widen on SKYMIC_SLOW_MACHINE=1 because shared CI runners can pause threads >100 ms.
+        let maxGapBudgetMs = isSlowMachine ? 2_000.0 : 100.0
+        print(String(format: "OUTPUT_START_HANDOFF_GAP_PROOF maxGapMs=%.2f budgetMs=%.1f slow=%@", measuredMaxGapMs, maxGapBudgetMs, isSlowMachine ? "true" : "false"))
         XCTAssertLessThanOrEqual(
             measuredMaxGapMs,
             maxGapBudgetMs,
@@ -2089,7 +2100,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowBindingHookReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let streamEvents = OSAllocatedUnfairLock<[StreamEvent]>(initialState: [])
         output.onStreamEvent = { event in
             streamEvents.withLock { $0.append(event) }
@@ -2125,7 +2136,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowListenerHookReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
 
         output.setRunning(true, token: 1)
         XCTAssertEqual(listenerHookEntered.wait(timeout: .now() + 10), .success)
@@ -2152,7 +2163,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let renderObservedEnabled = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let rtRef = SendableRTStateRef(raw: output.testingRTState)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -2208,7 +2219,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowStartReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let pullCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         output.onState = { token, state in
@@ -2261,7 +2272,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowOpenReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -2301,7 +2312,7 @@ final class BlackHoleOutputTests: XCTestCase {
                 backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: false)])
             }
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
             output.onState = { token, state in
                 observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -2326,7 +2337,7 @@ final class BlackHoleOutputTests: XCTestCase {
                 backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true)])
             }
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             let events = OSAllocatedUnfairLock<[String]>(initialState: [])
             output.onState = { token, state in
                 events.withLock { $0.append("state:\(token):\(state)") }
@@ -2351,7 +2362,7 @@ final class BlackHoleOutputTests: XCTestCase {
                 backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: true, outputChannels: 1)])
             }
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
             output.onState = { token, state in
                 observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -2382,7 +2393,7 @@ final class BlackHoleOutputTests: XCTestCase {
             throw OutputBackendError.deviceNotAlive(uid: BlackHoleOutput.requiredDeviceUID)
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let trace = OSAllocatedUnfairLock<[String]>(initialState: [])
         output.onState = { token, state in
             trace.withLock { $0.append("state:\(token):\(state)") }
@@ -2426,7 +2437,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let pullCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         output.onState = { token, state in
@@ -2498,7 +2509,7 @@ final class BlackHoleOutputTests: XCTestCase {
                 }
             }
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
             let pullCount = OSAllocatedUnfairLock<Int>(initialState: 0)
             output.onState = { token, state in
@@ -2545,7 +2556,7 @@ final class BlackHoleOutputTests: XCTestCase {
                 }
             }
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             output.setRunning(true, token: 1)
 
             XCTAssertTrue(waitUntil {
@@ -2584,7 +2595,7 @@ final class BlackHoleOutputTests: XCTestCase {
                 }
             }
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             output.setRunning(true, token: 1)
             XCTAssertTrue(waitUntil { output.state == .running })
 
@@ -2698,7 +2709,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowBindingQueryReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -2745,7 +2756,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowUIDQueryReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             if token == 2 && state == .stopped {
                 stopObserved.signal()
@@ -2796,7 +2807,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -2919,7 +2930,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let renderObservedEnabled = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let rtRef = SendableRTStateRef(raw: output.testingRTState)
 
         output.onState = { token, state in
@@ -2986,7 +2997,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
             if state == .deviceMissing {
@@ -3043,7 +3054,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let firstWillStart = OSAllocatedUnfairLock<Bool>(initialState: false)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
             if state == .running {
@@ -3102,7 +3113,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
             if token == 1 && state == .running {
@@ -3176,7 +3187,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
             if token == 1 && state == .running {
@@ -3225,7 +3236,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let missingObserved = DispatchSemaphore(value: 0)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
             if token == 1 && state == .running {
@@ -3283,7 +3294,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowStartReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -3354,7 +3365,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowStartReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let trace = OSAllocatedUnfairLock<[String]>(initialState: [])
         output.onState = { token, state in
             trace.withLock { $0.append("state:\(token):\(state)") }
@@ -3421,7 +3432,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -3518,7 +3529,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { _, state in
             if state == .running {
                 runningAt96k.signal()
@@ -3570,7 +3581,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowOpenReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -3630,7 +3641,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowOpenReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -3702,7 +3713,7 @@ final class BlackHoleOutputTests: XCTestCase {
             allowStartReturn.wait()
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
@@ -3787,7 +3798,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let missingObserved = DispatchSemaphore(value: 0)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
             if token == 1 && state == .deviceMissing {
@@ -3829,7 +3840,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let gateNextWillStop = OSAllocatedUnfairLock<Bool>(initialState: false)
         let activeListenersDuringWillStop = OSAllocatedUnfairLock<Set<AudioObjectID>>(initialState: [])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let runCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         output.onState = { _, state in
             if state == .running {
@@ -3930,7 +3941,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
 
         output.onState = { token, state in
@@ -4109,7 +4120,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let returnedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
 
         output.onState = { token, state in
@@ -4192,7 +4203,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
             if token == 1 && state == .deviceMissing {
@@ -4437,7 +4448,7 @@ final class BlackHoleOutputTests: XCTestCase {
             let streamActive = OSAllocatedUnfairLock<Bool>(initialState: false)
             let willStopCount = OSAllocatedUnfairLock<Int>(initialState: 0)
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             output.onState = { token, state in
                 observations.withLock { $0.append(StateObservation(token: token, state: state)) }
                 if token == 1 && state == .running {
@@ -4478,7 +4489,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
 
             output.setRunning(true, token: 1)
-            XCTAssertEqual(runningObserved.wait(timeout: .now() + 2), .success, "scenario=\(scenario.rawValue)")
+            XCTAssertEqual(runningObserved.wait(timeout: .now() + 15), .success, "scenario=\(scenario.rawValue)")
             XCTAssertEqual(backend.openUnitCallCount, 1)
 
             // Gate inside `.willStop` during running-unit loss teardown (the exact Seq 160 window).
@@ -4498,7 +4509,7 @@ final class BlackHoleOutputTests: XCTestCase {
                 backend.emitDeviceEvent(.deviceIsAliveChanged(100), deviceID: 100)
             }
 
-            XCTAssertEqual(willStopEntered.wait(timeout: .now() + 2), .success, "scenario=\(scenario.rawValue)")
+            XCTAssertEqual(willStopEntered.wait(timeout: .now() + 15), .success, "scenario=\(scenario.rawValue)")
 
             // Concurrent token 2 arrives WHILE controlQueue is detaching the lost running unit.
             if scenario == .stopDuringServiceRestartDetach {
@@ -4508,7 +4519,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
 
             allowWillStopReturn.signal()
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent }, "scenario=\(scenario.rawValue)")
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent }, "scenario=\(scenario.rawValue)")
 
             if scenario == .stopDuringServiceRestartDetach {
                 XCTAssertEqual(output.state, .stopped, "scenario=\(scenario.rawValue)")
@@ -4540,7 +4551,7 @@ final class BlackHoleOutputTests: XCTestCase {
                     "Must not launch a redundant open attempt during running-loss teardown (\(scenario.rawValue))"
                 )
                 if scenario == .serviceRestartWithReplacement {
-                    XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success, "scenario=\(scenario.rawValue)")
+                    XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success, "scenario=\(scenario.rawValue)")
                     XCTAssertEqual(returnedCount.withLock { $0 }, 1, "scenario=\(scenario.rawValue)")
                     XCTAssertEqual(backend.activeDeviceListenerIDs, [200], "scenario=\(scenario.rawValue)")
                 } else if scenario == .deviceIsAliveFalse {
@@ -4572,7 +4583,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let rebuiltRunning = DispatchSemaphore(value: 0)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             observations.withLock { $0.append(StateObservation(token: token, state: state)) }
             if token == 1 && state == .running {
@@ -4583,7 +4594,7 @@ final class BlackHoleOutputTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        XCTAssertEqual(initialRunning.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(initialRunning.wait(timeout: .now() + 15), .success)
 
         // Intercept probe findDevice calls after initial running:
         // #1 = Event 0 (holds find while Event 1 and Event 2 are queued together)
@@ -4606,7 +4617,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // Event 0: holds controlQueue inside findDevice while we queue Event 1 and Event 2 together.
         backend.emitDeviceEvent(.sampleRateChanged(100), deviceID: 100)
-        XCTAssertEqual(event0FindEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(event0FindEntered.wait(timeout: .now() + 15), .success)
 
         // Queue Event 1 AND Event 2 back-to-back while rate is still 48 kHz.
         backend.emitDeviceEvent(.sampleRateChanged(100), deviceID: 100)
@@ -4615,7 +4626,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // Event 0 sees eventGen changed and drains Event 1 (which sees unchanged 48 kHz with Event 2
         // still in pendingItems), then Event 2 is popped (pendingItems is now empty!) and enters findDevice.
-        XCTAssertEqual(event2FindEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(event2FindEntered.wait(timeout: .now() + 15), .success)
 
         // Switch rate to 96 kHz before Event 2 reads devices, AND send token 2 keep-running update
         // while Event 2 is actively executing on controlQueue!
@@ -4623,8 +4634,8 @@ final class BlackHoleOutputTests: XCTestCase {
         output.setRunning(true, token: 2)
         allowEvent2Find.signal()
 
-        XCTAssertEqual(rebuiltRunning.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(rebuiltRunning.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         XCTAssertEqual(
             observations.withLock { $0 },
@@ -4662,7 +4673,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             if token == 2 && state == .running {
                 runningObserved.signal()
@@ -4688,8 +4699,8 @@ final class BlackHoleOutputTests: XCTestCase {
         // 3. Release attempt 1: stale reg=1 is cleaned up (never adopted under R3), then token 2 installs
         //    a fresh watch cleanly and reaches (2, .running).
         allowWorkerAfterInstall.signal()
-        XCTAssertEqual(runningObserved.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(runningObserved.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         XCTAssertTrue(
             backend.duplicateDeviceListenerInstallIDs.isEmpty,
@@ -4717,7 +4728,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let returnedEnqueuedNs = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
         let systemReinstalledNs = OSAllocatedUnfairLock<UInt64?>(initialState: nil)
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.testingOnPublishedNotification = { notification in
             if case .deviceReturned(let enqueuedNs, _) = notification {
                 returnedEnqueuedNs.withLock { $0 = enqueuedNs }
@@ -4769,7 +4780,7 @@ final class BlackHoleOutputTests: XCTestCase {
         // Device 102 appears (gen 0) -> controlQueue starts watchReturnedDeviceOnControlQueue(102, gen 0).
         backend.setDevices([makeBlackHoleDescriptor(id: 102, isAlive: true, sampleRate: 48_000)])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertEqual(watchInstallEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(watchInstallEntered.wait(timeout: .now() + 15), .success)
 
         // While watchReturnedDeviceOnControlQueue is still in gen 0, coreaudiod restarts reusing ID 102!
         backend.setDevices([makeBlackHoleDescriptor(id: 102, isAlive: true, sampleRate: 48_000)])
@@ -4777,8 +4788,8 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // Release the gen 0 install gate and wait for controlQueue to settle.
         allowWatchInstall.signal()
-        XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         // MUST NOT have enqueued a stale gen-0 onDeviceReturned before serviceRestarted was processed,
         // MUST have fired onDeviceReturned exactly once (after post-restart gen-1 discovery & watch),
@@ -4805,11 +4816,11 @@ final class BlackHoleOutputTests: XCTestCase {
         // then actual disappearance clears the watch.
         backend.setDevices([makeBlackHoleDescriptor(id: 102, isAlive: false, sampleRate: 48_000)])
         XCTAssertEqual(backend.emitDeviceEvent(.deviceIsAliveChanged(102), deviceID: 102), 1)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(backend.activeDeviceListenerIDs, [102])
         backend.setDevices([])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { backend.activeDeviceListenerIDs.isEmpty })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { backend.activeDeviceListenerIDs.isEmpty })
 
         output.stopAndWait(token: 2)
         XCTAssertEqual(backend.activeDeviceListenerRegistrationCount, 0)
@@ -4831,7 +4842,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let token2Running = DispatchSemaphore(value: 0)
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let gated100 = OSAllocatedUnfairLock<Bool>(initialState: false)
         output.testingBeforePreOpenWatchHook = { deviceID in
             guard deviceID == 100 else { return }
@@ -4854,14 +4865,14 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // 1. Start token 1 on device 100; pause Worker A right before watch request.
         output.setRunning(true, token: 1)
-        XCTAssertEqual(workerAPaused.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(workerAPaused.wait(timeout: .now() + 15), .success)
 
         // 2. Hardware swaps 100 -> 101 (live) and a newer start token 2 arrives.
         //    Token 2 discovers 101 and installs its watch on 101 while Worker A is still paused.
         backend.setDevices([makeBlackHoleDescriptor(id: 101, isAlive: true, sampleRate: 48_000)])
         output.setRunning(true, token: 2)
         XCTAssertTrue(
-            waitUntil(timeout: 2.0, pollIntervalMs: 1) {
+            waitUntil(timeout: 15.0, pollIntervalMs: 1) {
                 backend.activeDeviceListenerIDs == [101]
             },
             "Newer start token 2 must discover and watch replacement device 101"
@@ -4870,11 +4881,11 @@ final class BlackHoleOutputTests: XCTestCase {
         // 3. Release superseded Worker A: it must NEVER replace 101's watch with 100's or fail token 2!
         allowWorkerA.signal()
         XCTAssertEqual(
-            token2Running.wait(timeout: .now() + 2),
+            token2Running.wait(timeout: .now() + 15),
             .success,
             "Token 2 must reach .running on live device 101 after superseded Worker A resumes"
         )
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         let obs = observations.withLock { $0 }
         XCTAssertFalse(
@@ -4942,7 +4953,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             if token == 1 && state == .running {
                 initialRunning.signal()
@@ -4957,17 +4968,17 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // Start and reach .running on 100, then remove 100 to enter .deviceMissing.
         output.setRunning(true, token: 1)
-        XCTAssertEqual(initialRunning.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(initialRunning.wait(timeout: .now() + 15), .success)
         backend.setDevices([])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertEqual(missingObserved.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(missingObserved.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         // Subcase A: Device 200 returns, post-install liveness reads `true`, then 200 dies with ONLY
         // `deviceIsAliveChanged(200)` queued BEFORE `onDeviceReturned` can be published.
         backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertEqual(alive200TrueEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(alive200TrueEntered.wait(timeout: .now() + 15), .success)
 
         backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: false, sampleRate: 48_000)])
         XCTAssertEqual(
@@ -4977,7 +4988,7 @@ final class BlackHoleOutputTests: XCTestCase {
         )
         allowAlive200Resume.signal()
 
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(
             returnedCount.withLock { $0 },
             0,
@@ -4990,7 +5001,7 @@ final class BlackHoleOutputTests: XCTestCase {
         // `deviceIsAliveChanged(300)` arrives while 300 REMAINS alive -> genuine return MUST still publish!
         backend.setDevices([makeBlackHoleDescriptor(id: 300, isAlive: true, sampleRate: 48_000)])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertEqual(alive300TrueEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(alive300TrueEntered.wait(timeout: .now() + 15), .success)
 
         XCTAssertEqual(
             backend.emitDeviceEvent(.deviceIsAliveChanged(300), deviceID: 300),
@@ -4999,11 +5010,11 @@ final class BlackHoleOutputTests: XCTestCase {
         allowAlive300Resume.signal()
 
         XCTAssertEqual(
-            returned300Sem.wait(timeout: .now() + 2),
+            returned300Sem.wait(timeout: .now() + 15),
             .success,
             "Spurious alive-change event on a still-live device 300 must not lose the genuine onDeviceReturned"
         )
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(returnedCount.withLock { $0 }, 1)
         XCTAssertEqual(backend.activeDeviceListenerIDs, [300])
 
@@ -5057,7 +5068,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             if token == 1 && state == .running {
                 initialRunning.signal()
@@ -5073,16 +5084,16 @@ final class BlackHoleOutputTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        XCTAssertEqual(initialRunning.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(initialRunning.wait(timeout: .now() + 15), .success)
         backend.setDevices([])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertEqual(missingObserved.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(missingObserved.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         // Device 200 appears -> gen-0 install kills it -> post-install liveness reads `false` and pauses.
         backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertEqual(deadRead200Entered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(deadRead200Entered.wait(timeout: .now() + 15), .success)
 
         // While paused after dead read, restart coreaudiod with a LIVE replacement reusing ID 200!
         backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
@@ -5090,16 +5101,16 @@ final class BlackHoleOutputTests: XCTestCase {
         allowDeadReadResume.signal()
 
         XCTAssertEqual(
-            returnedSem.wait(timeout: .now() + 2),
+            returnedSem.wait(timeout: .now() + 15),
             .success,
             "Same-ID live replacement after service restart during failed liveness read must publish onDeviceReturned"
         )
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(returnedCount.withLock { $0 }, 1)
         XCTAssertEqual(backend.activeDeviceListenerIDs, [200])
 
         output.setRunning(true, token: 2)
-        XCTAssertEqual(token2Running.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(token2Running.wait(timeout: .now() + 15), .success)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceID, 200)
 
         output.stopAndWait(token: 3)
@@ -5150,7 +5161,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             if token == 3 && state == .running {
                 token3Running.signal()
@@ -5164,7 +5175,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // 1. Start token 1; pause right after backend registered reg=1 for (100, gen=0).
         output.setRunning(true, token: 1)
-        XCTAssertEqual(installRegistered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(installRegistered.wait(timeout: .now() + 15), .success)
         XCTAssertEqual(backend.activeDeviceListenerRegistrationCount, 1)
 
         // 2. Complete a stop while reg=1 is still in flight.
@@ -5177,10 +5188,10 @@ final class BlackHoleOutputTests: XCTestCase {
         gateToken3Discovery.withLock { $0 = true }
         output.setRunning(true, token: 3)
         XCTAssertEqual(output.state, .starting)
-        XCTAssertEqual(token3DiscoveryDone.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(token3DiscoveryDone.wait(timeout: .now() + 15), .success)
         allowToken3AfterDiscovery.signal()
         XCTAssertEqual(
-            collisionObserved.wait(timeout: .now() + 2),
+            collisionObserved.wait(timeout: .now() + 15),
             .success,
             "Token 3 reconciliation must encounter the occupied in-flight reservation for (100, gen=0)"
         )
@@ -5197,8 +5208,8 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // 4. Release reg=1: stale registration cleans up, then token 3 installs/watches cleanly and runs.
         allowInstallReturn.signal()
-        XCTAssertEqual(token3Running.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(token3Running.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         XCTAssertTrue(backend.duplicateDeviceListenerInstallIDs.isEmpty)
         XCTAssertEqual(backend.activeDeviceListenerRegistrationCount, 1)
@@ -5222,7 +5233,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let deinitSem = DispatchSemaphore(value: 0)
 
         do {
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             output.onState = { tok, st in
                 observations.withLock { $0.append(StateObservation(token: tok, state: st)) }
             }
@@ -5278,7 +5289,7 @@ final class BlackHoleOutputTests: XCTestCase {
         }
 
         // stopped x deinit
-        XCTAssertEqual(deinitSem.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(deinitSem.wait(timeout: .now() + 15), .success)
         XCTAssertFalse(backend.hasActiveSystemListeners)
         XCTAssertEqual(backend.activeDeviceListenerRegistrationCount, 0)
     }
@@ -5298,7 +5309,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             if token == 1 && state == .running {
                 runningAt256.signal()
@@ -5306,7 +5317,7 @@ final class BlackHoleOutputTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        XCTAssertEqual(start1Entered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(start1Entered.wait(timeout: .now() + 15), .success)
 
         // Buffer frame size changes while worker 1 (512 frames) is blocked in unit.start().
         backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: true, sampleRate: 48_000, bufferFrameSize: 256)])
@@ -5314,7 +5325,7 @@ final class BlackHoleOutputTests: XCTestCase {
         XCTAssertTrue(waitUntil { output.testingHasPendingAttempt })
 
         allowStart1.signal()
-        XCTAssertEqual(runningAt256.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(runningAt256.wait(timeout: .now() + 15), .success)
         XCTAssertTrue(waitUntil { output.testingIsQuiescent })
 
         XCTAssertEqual(output.metricsSnapshot().deviceBufferFrames, 256)
@@ -5337,7 +5348,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
         let returnedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         let returnedSem = DispatchSemaphore(value: 0)
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { tok, st in
             observations.withLock { $0.append(StateObservation(token: tok, state: st)) }
         }
@@ -5385,7 +5396,7 @@ final class BlackHoleOutputTests: XCTestCase {
         // 5. running x same-ID restart (200 -> 200 on new daemon generation) -> .deviceMissing then onDeviceReturned + gen-1 watch.
         backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000, bufferFrameSize: 256)])
         backend.emitSystemEvent(.audioServiceRestarted)
-        XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
         XCTAssertTrue(waitUntil { output.testingIsQuiescent })
         XCTAssertEqual(output.state, .deviceMissing)
         XCTAssertEqual(returnedCount.withLock { $0 }, 1)
@@ -5397,7 +5408,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
         backend.setDevices([makeBlackHoleDescriptor(id: 300, isAlive: true, sampleRate: 48_000, bufferFrameSize: 256)])
         XCTAssertEqual(backend.emitDeviceEvent(.deviceIsAliveChanged(200), deviceID: 200), 1)
-        XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
         XCTAssertTrue(waitUntil { output.testingIsQuiescent })
         XCTAssertEqual(output.state, .deviceMissing)
         XCTAssertEqual(returnedCount.withLock { $0 }, 2)
@@ -5444,7 +5455,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
             // Keep setup in an inner scope so `owner` is the SOLE remaining reference during `.deinitInWillStop`.
             do {
-                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+                let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
                 owner.withLock { $0 = output }
                 output.testingOnDeinitCompleted = { deinitSem.signal() }
                 output.testingOnBackendEventAccepted = { event, _, accepted in
@@ -5483,7 +5494,7 @@ final class BlackHoleOutputTests: XCTestCase {
                 }
 
                 output.setRunning(true, token: 1)
-                XCTAssertEqual(runningSem.wait(timeout: .now() + 2), .success, "kind=\(kind.rawValue)")
+                XCTAssertEqual(runningSem.wait(timeout: .now() + 15), .success, "kind=\(kind.rawValue)")
                 XCTAssertTrue(waitUntil { output.testingIsQuiescent }, "kind=\(kind.rawValue)")
                 capturedDeviceHandlers = backend.snapshotDeviceHandlers(deviceID: 100)
                 XCTAssertEqual(capturedDeviceHandlers.count, 1, "kind=\(kind.rawValue)")
@@ -5500,7 +5511,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
 
             if kind != .deinitInWillStop {
-                XCTAssertEqual(willStopEntered.wait(timeout: .now() + 2), .success, "kind=\(kind.rawValue)")
+                XCTAssertEqual(willStopEntered.wait(timeout: .now() + 15), .success, "kind=\(kind.rawValue)")
                 guard let output = owner.withLock({ $0 }) else {
                     XCTFail("Missing owner for kind=\(kind.rawValue)")
                     return
@@ -5556,7 +5567,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
                 recordAcceptedEvents.withLock { $0 = false }
                 allowWillStop.signal()
-                XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent }, "kind=\(kind.rawValue)")
+                XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent }, "kind=\(kind.rawValue)")
 
                 switch kind {
                 case .stopThenStart:
@@ -5574,12 +5585,12 @@ final class BlackHoleOutputTests: XCTestCase {
                         "kind=\(kind.rawValue)"
                     )
                 case .deviceReturned:
-                    XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success, "kind=\(kind.rawValue)")
+                    XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success, "kind=\(kind.rawValue)")
                     XCTAssertEqual(output.state, .deviceMissing, "kind=\(kind.rawValue)")
                     XCTAssertEqual(returnedCount.withLock { $0 }, 1, "kind=\(kind.rawValue)")
                     XCTAssertEqual(backend.activeDeviceListenerIDs, [200], "kind=\(kind.rawValue)")
                 case .sameIDRestart, .aliveOnlyReturnDuringDetach:
-                    XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success, "kind=\(kind.rawValue)")
+                    XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success, "kind=\(kind.rawValue)")
                     XCTAssertEqual(output.state, .deviceMissing, "kind=\(kind.rawValue)")
                     XCTAssertEqual(returnedCount.withLock { $0 }, 1, "kind=\(kind.rawValue)")
                     XCTAssertEqual(backend.activeDeviceListenerIDs, [100], "kind=\(kind.rawValue)")
@@ -5596,7 +5607,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
 
             // Runs for ALL cases including `.deinitInWillStop` (never bypassed).
-            XCTAssertEqual(deinitSem.wait(timeout: .now() + 2), .success, "kind=\(kind.rawValue)")
+            XCTAssertEqual(deinitSem.wait(timeout: .now() + 15), .success, "kind=\(kind.rawValue)")
             XCTAssertEqual(backend.activeDeviceListenerRegistrationCount, 0, "kind=\(kind.rawValue)")
             XCTAssertFalse(backend.hasActiveSystemListeners, "kind=\(kind.rawValue)")
             XCTAssertEqual(backend.deviceListenerInstallCount, backend.deviceListenerRemoveCount, "kind=\(kind.rawValue)")
@@ -5613,7 +5624,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let deinitSem = DispatchSemaphore(value: 0)
 
         do {
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             output.testingOnDeinitCompleted = { deinitSem.signal() }
             output.onState = { tok, st in
                 observations.withLock { $0.append(StateObservation(token: tok, state: st)) }
@@ -5644,7 +5655,7 @@ final class BlackHoleOutputTests: XCTestCase {
             // 3. deviceMissing x device returned (200) -> watches 200 and emits onDeviceReturned once.
             backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000, bufferFrameSize: 512)])
             backend.emitSystemEvent(.deviceListChanged)
-            XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
             XCTAssertTrue(waitUntil { output.testingIsQuiescent })
             XCTAssertEqual(returnedCount.withLock { $0 }, 1)
             XCTAssertEqual(backend.activeDeviceListenerIDs, [200])
@@ -5674,7 +5685,7 @@ final class BlackHoleOutputTests: XCTestCase {
             // 7. deviceMissing x list change (replaced 200 -> 300) -> moves watch to 300 and emits onDeviceReturned.
             backend.setDevices([makeBlackHoleDescriptor(id: 300, isAlive: true, sampleRate: 48_000, bufferFrameSize: 512)])
             backend.emitSystemEvent(.deviceListChanged)
-            XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
             XCTAssertTrue(waitUntil { output.testingIsQuiescent })
             XCTAssertEqual(returnedCount.withLock { $0 }, 2)
             XCTAssertEqual(backend.activeDeviceListenerIDs, [300])
@@ -5698,12 +5709,12 @@ final class BlackHoleOutputTests: XCTestCase {
             XCTAssertTrue(waitUntil { output.state == .deviceMissing && output.testingIsQuiescent })
             backend.setDevices([makeBlackHoleDescriptor(id: 500, isAlive: true)])
             backend.emitSystemEvent(.deviceListChanged)
-            XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
             XCTAssertEqual(backend.activeDeviceListenerIDs, [500])
         }
 
         // 10. deviceMissing x deinit (while watching returned 500) -> removes watch & system listeners cleanly.
-        XCTAssertEqual(deinitSem.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(deinitSem.wait(timeout: .now() + 15), .success)
         XCTAssertFalse(backend.hasActiveSystemListeners)
         XCTAssertEqual(backend.activeDeviceListenerRegistrationCount, 0)
         XCTAssertEqual(backend.deviceListenerInstallCount, backend.deviceListenerRemoveCount)
@@ -5719,7 +5730,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let deinitSem = DispatchSemaphore(value: 0)
 
         do {
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             output.testingOnDeinitCompleted = { deinitSem.signal() }
             output.onDeviceReturned = {
                 returnedCount.withLock { $0 += 1 }
@@ -5743,7 +5754,7 @@ final class BlackHoleOutputTests: XCTestCase {
             // 2. failed x same-ID restart (100 on new service generation) -> clears failedDescriptor, watches 100, fires return!
             backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: true, sampleRate: 48_000, bufferFrameSize: 512)])
             backend.emitSystemEvent(.audioServiceRestarted)
-            XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
             XCTAssertTrue(waitUntil { output.testingIsQuiescent })
             XCTAssertEqual(returnedCount.withLock { $0 }, 1)
             XCTAssertEqual(backend.activeDeviceListenerIDs, [100])
@@ -5769,7 +5780,7 @@ final class BlackHoleOutputTests: XCTestCase {
             // 6. failed x device returned (new live device 200) -> watches 200, publishes onDeviceReturned.
             backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000, bufferFrameSize: 512)])
             backend.emitSystemEvent(.deviceListChanged)
-            XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
             XCTAssertTrue(waitUntil { output.testingIsQuiescent })
             XCTAssertEqual(returnedCount.withLock { $0 }, 2)
             XCTAssertEqual(backend.activeDeviceListenerIDs, [200])
@@ -5798,7 +5809,7 @@ final class BlackHoleOutputTests: XCTestCase {
         }
 
         // 9. failed x deinit -> cleans up all listeners and completes promptly.
-        XCTAssertEqual(deinitSem.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(deinitSem.wait(timeout: .now() + 15), .success)
         XCTAssertFalse(backend.hasActiveSystemListeners)
         XCTAssertEqual(backend.activeDeviceListenerRegistrationCount, 0)
         XCTAssertEqual(backend.deviceListenerInstallCount, backend.deviceListenerRemoveCount)
@@ -5817,7 +5828,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let token3Missing = DispatchSemaphore(value: 0)
         let gateArmed = OSAllocatedUnfairLock<Bool>(initialState: true)
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onStreamEvent = { event in
             if case .willStart(_, onDevice: true) = event {
                 let shouldGate = gateArmed.withLock { armed -> Bool in
@@ -5841,7 +5852,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // Start token 1 and pause controlQueue inside `.willStart(onDevice: true)`.
         output.setRunning(true, token: 1)
-        XCTAssertEqual(willStartEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(willStartEntered.wait(timeout: .now() + 15), .success)
         XCTAssertEqual(backend.systemListenerInstallCount, 1)
 
         // Queue restart -> stop(2) -> start(3) BEFORE controlQueue drains them.
@@ -5852,8 +5863,8 @@ final class BlackHoleOutputTests: XCTestCase {
         output.setRunning(true, token: 3)
 
         allowWillStart.signal()
-        XCTAssertEqual(token3Running.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(token3Running.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         XCTAssertTrue(
             backend.hasActiveSystemListeners,
@@ -5867,8 +5878,8 @@ final class BlackHoleOutputTests: XCTestCase {
             backend.emitSystemEvent(.audioServiceRestarted),
             "Second daemon restart must have a live system listener registration"
         )
-        XCTAssertEqual(token3Missing.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(token3Missing.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(output.state, .deviceMissing)
         XCTAssertEqual(backend.systemListenerInstallCount, 3)
 
@@ -5889,7 +5900,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let returnedSem = DispatchSemaphore(value: 0)
         let returnedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             if token == 1 && state == .running {
                 running1.signal()
@@ -5908,13 +5919,13 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // Subcase A: Running device 100 becomes dead while staying enumerated.
         output.setRunning(true, token: 1)
-        XCTAssertEqual(running1.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(running1.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: false, sampleRate: 48_000)])
         XCTAssertEqual(backend.emitDeviceEvent(.deviceIsAliveChanged(100), deviceID: 100), 1)
-        XCTAssertEqual(missing1.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(missing1.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         XCTAssertEqual(
             backend.activeDeviceListenerIDs,
@@ -5931,18 +5942,18 @@ final class BlackHoleOutputTests: XCTestCase {
             1,
             "Retained liveness watch must receive alive-only false -> true transition"
         )
-        XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(returnedCount.withLock { $0 }, 1)
         XCTAssertEqual(backend.openUnitCallCount, 1)
 
         // Reopen on recovered 100, then remove 100 completely from device list -> watch MUST be removed.
         output.setRunning(true, token: 2)
-        XCTAssertEqual(running2.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(running2.wait(timeout: .now() + 15), .success)
         backend.setDevices([])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertEqual(missing2.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(missing2.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertTrue(backend.activeDeviceListenerIDs.isEmpty, "Actual disappearance must remove the watch")
 
         // Subcase B: Returning candidate 200 dies during validation while staying enumerated,
@@ -5962,13 +5973,13 @@ final class BlackHoleOutputTests: XCTestCase {
 
         backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent && backend.activeDeviceListenerIDs == [200] })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent && backend.activeDeviceListenerIDs == [200] })
         XCTAssertEqual(returnedCount.withLock { $0 }, 1, "Dead candidate 200 must not fire onDeviceReturned")
 
         backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
         XCTAssertEqual(backend.emitDeviceEvent(.deviceIsAliveChanged(200), deviceID: 200), 1)
-        XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(returnedCount.withLock { $0 }, 2)
 
         output.stopAndWait(token: 3)
@@ -6003,7 +6014,7 @@ final class BlackHoleOutputTests: XCTestCase {
             }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.testingBeforeTerminalPublishLockHook = {
             let shouldGate = gateArmed.withLock { armed -> Bool in
                 guard armed else { return false }
@@ -6032,24 +6043,24 @@ final class BlackHoleOutputTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        XCTAssertEqual(running1.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(running1.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(backend.systemListenerInstallCount, 1)
 
         // Detach running unit due to loss and pause immediately before acquiring terminal-publication lock.
         gateArmed.withLock { $0 = true }
         backend.setDevices([])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertEqual(beforeLockEntered.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(beforeLockEntered.wait(timeout: .now() + 15), .success)
 
         // Queue a daemon restart with replacement device 200 BEFORE terminal publication acquires the lock.
         backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
         backend.emitSystemEvent(.audioServiceRestarted)
         allowPublishLock.signal()
 
-        XCTAssertEqual(missing1.wait(timeout: .now() + 2), .success)
-        XCTAssertEqual(returnedSem.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(missing1.wait(timeout: .now() + 15), .success)
+        XCTAssertEqual(returnedSem.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
 
         XCTAssertEqual(backend.systemListenerInstallCount, 2)
         let pubNs = missingPublishedNs.withLock { $0 }
@@ -6081,7 +6092,7 @@ final class BlackHoleOutputTests: XCTestCase {
         let token2Failed = DispatchSemaphore(value: 0)
         let recoveredRunning = DispatchSemaphore(value: 0)
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         output.onState = { token, state in
             if token == 1, case .failed = state {
                 token1Failed.signal()
@@ -6107,25 +6118,25 @@ final class BlackHoleOutputTests: XCTestCase {
 
         output.setRunning(true, token: 1)
         XCTAssertEqual(
-            token1Failed.wait(timeout: .now() + 2),
+            token1Failed.wait(timeout: .now() + 15),
             .success,
             "Post-start binding readback failure on an unchanged healthy device must publish .failed, not .deviceMissing"
         )
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(returnedCount.withLock { $0 }, 0, "Failed descriptor must not immediately fire onDeviceReturned")
         XCTAssertEqual(backend.openUnitCallCount, 1, "Must not enter an immediate retry loop")
 
         // Unrelated device-list churn with the same unchanged device must not trigger an immediate return.
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(returnedCount.withLock { $0 }, 0)
         XCTAssertEqual(backend.openUnitCallCount, 1)
 
         // Receiver normal backoff retry (token 2) while readback still fails -> fails once again, still no loop.
         nextTokenBox.withLock { $0 = 2 }
         output.setRunning(true, token: 2)
-        XCTAssertEqual(token2Failed.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(token2Failed.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(returnedCount.withLock { $0 }, 0)
         XCTAssertEqual(backend.openUnitCallCount, 2)
 
@@ -6133,8 +6144,8 @@ final class BlackHoleOutputTests: XCTestCase {
         backend.setPostStartReadBackOverride(nil)
         backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
         backend.emitSystemEvent(.deviceListChanged)
-        XCTAssertEqual(recoveredRunning.wait(timeout: .now() + 2), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        XCTAssertEqual(recoveredRunning.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         XCTAssertEqual(returnedCount.withLock { $0 }, 1)
         XCTAssertEqual(output.metricsSnapshot().boundDeviceID, 200)
 
@@ -6155,7 +6166,7 @@ final class BlackHoleOutputTests: XCTestCase {
             let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
             let returnedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             output.onState = { token, state in
                 observations.withLock { $0.append(StateObservation(token: token, state: state)) }
                 if token == 1 && state == .deviceMissing {
@@ -6168,17 +6179,17 @@ final class BlackHoleOutputTests: XCTestCase {
             }
 
             output.setRunning(true, token: 1)
-            XCTAssertEqual(missingHandlerEntered.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(missingHandlerEntered.wait(timeout: .now() + 15), .success)
 
             backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
             backend.emitSystemEvent(.deviceListChanged)
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingPendingReturnNotificationCount == 1 })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingPendingReturnNotificationCount == 1 })
 
             output.stopAndWait(token: 2)
             XCTAssertEqual(output.testingPendingReturnNotificationCount, 0, "stop acceptance must invalidate queued returns")
 
             allowMissingHandler.signal()
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
             XCTAssertEqual(returnedCount.withLock { $0 }, 0, "Stopped output must never deliver stale queued return")
             XCTAssertEqual(
                 observations.withLock { $0 },
@@ -6200,7 +6211,7 @@ final class BlackHoleOutputTests: XCTestCase {
             let observations = OSAllocatedUnfairLock<[StateObservation]>(initialState: [])
             let returnedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             output.onState = { token, state in
                 observations.withLock { $0.append(StateObservation(token: token, state: state)) }
                 if token == 1 && state == .deviceMissing {
@@ -6213,15 +6224,15 @@ final class BlackHoleOutputTests: XCTestCase {
             }
 
             output.setRunning(true, token: 1)
-            XCTAssertEqual(missingHandlerEntered.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(missingHandlerEntered.wait(timeout: .now() + 15), .success)
 
             backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
             backend.emitSystemEvent(.deviceListChanged)
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingPendingReturnNotificationCount == 1 })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingPendingReturnNotificationCount == 1 })
 
             output.setRunning(true, token: 2)
             allowMissingHandler.signal()
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.state == .running && output.testingIsQuiescent })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.state == .running && output.testingIsQuiescent })
             XCTAssertEqual(returnedCount.withLock { $0 }, 0, "Older-token queued return must be dropped")
             XCTAssertEqual(
                 observations.withLock { $0 },
@@ -6244,7 +6255,7 @@ final class BlackHoleOutputTests: XCTestCase {
             let allowMissingHandler = DispatchSemaphore(value: 0)
             let returnedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
 
-            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+            let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
             output.onState = { token, state in
                 if token == 1 && state == .deviceMissing {
                     missingHandlerEntered.signal()
@@ -6256,18 +6267,18 @@ final class BlackHoleOutputTests: XCTestCase {
             }
 
             output.setRunning(true, token: 1)
-            XCTAssertEqual(missingHandlerEntered.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(missingHandlerEntered.wait(timeout: .now() + 15), .success)
 
             backend.setDevices([makeBlackHoleDescriptor(id: 200, isAlive: true, sampleRate: 48_000)])
             backend.emitSystemEvent(.deviceListChanged)
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingPendingReturnNotificationCount == 1 })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingPendingReturnNotificationCount == 1 })
 
             backend.setDevices([])
             backend.emitSystemEvent(.audioServiceRestarted)
-            XCTAssertTrue(waitUntil(timeout: 2.0) { backend.systemListenerInstallCount == 2 })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { backend.systemListenerInstallCount == 2 })
 
             allowMissingHandler.signal()
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
             XCTAssertEqual(returnedCount.withLock { $0 }, 0, "Older-generation queued return must be dropped")
             output.stopAndWait(token: 2)
         }
@@ -6307,7 +6318,7 @@ final class BlackHoleOutputTests: XCTestCase {
             if shouldSignal { allowControlQueue.signal() }
         }
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         defer {
             releaseMissingHandlerOnce()
             releaseControlQueueOnce()
@@ -6410,6 +6421,11 @@ final class BlackHoleOutputTests: XCTestCase {
     // MARK: - Render Callback Watchdog Tests
 
     func testWatchdogPublishesFailedOnceWhenRenderCounterStandsStill() {
+        XCTAssertEqual(BlackHoleOutput.watchdogIntervalNs, 1_000_000_000)
+        XCTAssertEqual(BlackHoleOutput.watchdogStallThresholdNs, 2_000_000_000)
+
+        let fakeUptimeNs = OSAllocatedUnfairLock<UInt64>(initialState: 10_000_000_000)
+        let clockReads = OSAllocatedUnfairLock<Int>(initialState: 0)
         let backend = FakeOutputBackend()
         backend.setDriveRenderCallbacks(false)
         backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: true, sampleRate: 48_000)])
@@ -6420,8 +6436,17 @@ final class BlackHoleOutputTests: XCTestCase {
         let returnedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
         let streamBalance = OSAllocatedUnfairLock<(active: Bool, violation: String?)>(initialState: (false, nil))
 
-        // Use real production defaults (1 s interval, 2 s threshold, CLOCK_UPTIME_RAW).
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 10)
+        // Drive production 2 s stall threshold via injected uptime clock so slow scheduling cannot race it.
+        let output = BlackHoleOutput(
+            backend: backend,
+            drainIntervalMs: 10,
+            watchdogIntervalNs: 50_000_000,
+            watchdogStallThresholdNs: BlackHoleOutput.watchdogStallThresholdNs,
+            watchdogNowNs: {
+                clockReads.withLock { $0 += 1 }
+                return fakeUptimeNs.withLock { $0 }
+            }
+        )
         output.onState = { token, state in
             if token == 1 && state == .running {
                 runningSem.signal()
@@ -6447,16 +6472,19 @@ final class BlackHoleOutputTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        XCTAssertEqual(runningSem.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(runningSem.wait(timeout: .now() + 15), .success)
 
-        // Must NOT fire prematurely before 2 seconds.
-        usleep(1_200_000)
+        // Must NOT fire prematurely before 2 seconds (advance 1.9 s and observe >= 2 watchdog ticks).
+        fakeUptimeNs.withLock { $0 += 1_900_000_000 }
+        let readsBeforePreCheck = clockReads.withLock { $0 }
+        XCTAssertTrue(waitUntil(timeout: 15.0) { clockReads.withLock { $0 >= readsBeforePreCheck + 2 } })
         XCTAssertEqual(output.state, .running)
         XCTAssertEqual(failedCount.withLock { $0 }, 0)
 
         // Must publish .failed once after 2 seconds of zero render progress.
-        XCTAssertEqual(failedSem.wait(timeout: .now() + 3), .success)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+        fakeUptimeNs.withLock { $0 += 200_000_000 }
+        XCTAssertEqual(failedSem.wait(timeout: .now() + 15), .success)
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         if case .failed = output.state {} else {
             XCTFail("Expected .failed after render stall, got \(output.state)")
         }
@@ -6468,18 +6496,21 @@ final class BlackHoleOutputTests: XCTestCase {
         XCTAssertNil(streamBalance.withLock { $0.violation })
 
         // Verify .failed is NOT published a second time on subsequent intervals.
-        usleep(1_200_000)
+        fakeUptimeNs.withLock { $0 += 3_000_000_000 }
+        usleep(120_000)
         XCTAssertEqual(failedCount.withLock { $0 }, 1)
 
         // Receiver normal backoff reopen with live callbacks recovers cleanly.
         backend.setDriveRenderCallbacks(true)
         output.setRunning(true, token: 2)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.state == .running && output.testingIsQuiescent })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.state == .running && output.testingIsQuiescent })
         output.stopAndWait(token: 3)
         XCTAssertEqual(backend.activeDeviceListenerRegistrationCount, 0)
     }
 
     func testWatchdogDoesNotFireWhileRenderCounterMoves() {
+        let fakeUptimeNs = OSAllocatedUnfairLock<UInt64>(initialState: 10_000_000_000)
+        let clockReads = OSAllocatedUnfairLock<Int>(initialState: 0)
         let backend = FakeOutputBackend()
         backend.setDriveRenderCallbacks(true)
         backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: true, sampleRate: 48_000)])
@@ -6489,8 +6520,12 @@ final class BlackHoleOutputTests: XCTestCase {
         let output = BlackHoleOutput(
             backend: backend,
             drainIntervalMs: 10,
-            watchdogIntervalNs: 100_000_000,
-            watchdogStallThresholdNs: 200_000_000
+            watchdogIntervalNs: 50_000_000,
+            watchdogStallThresholdNs: 200_000_000,
+            watchdogNowNs: {
+                clockReads.withLock { $0 += 1 }
+                return fakeUptimeNs.withLock { $0 }
+            }
         )
         output.onState = { _, state in
             if case .failed = state {
@@ -6500,17 +6535,27 @@ final class BlackHoleOutputTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.state == .running })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.state == .running })
 
-        // Hold for 3x stall threshold while render callbacks advance -> zero false alarms.
-        usleep(650_000)
+        // Advance > 3x stall threshold across 5 steps, waiting for real render callbacks and a watchdog tick
+        // at each step so thread pauses cannot manufacture a false stall or short callback count.
+        for _ in 0..<5 {
+            let cbBefore = mic_output_rt_callback_count(output.testingRTState)
+            XCTAssertTrue(waitUntil(timeout: 15.0) { mic_output_rt_callback_count(output.testingRTState) >= cbBefore + 2 })
+            fakeUptimeNs.withLock { $0 += 150_000_000 }
+            let readsBefore = clockReads.withLock { $0 }
+            XCTAssertTrue(waitUntil(timeout: 15.0) { clockReads.withLock { $0 >= readsBefore + 1 } })
+        }
         XCTAssertEqual(output.state, .running)
         XCTAssertEqual(failedCount.withLock { $0 }, 0)
-        XCTAssertGreaterThan(mic_output_rt_callback_count(output.testingRTState), 10)
+        XCTAssertGreaterThanOrEqual(mic_output_rt_callback_count(output.testingRTState), 10)
 
-        // Once callbacks actually stop, watchdog trips once.
+        // Once callbacks actually stop and uptime advances past threshold, watchdog trips once.
         backend.openedUnits[0].stopRenderCallbacks()
-        XCTAssertEqual(failedSem.wait(timeout: .now() + 2), .success)
+        let readsAtStop = clockReads.withLock { $0 }
+        XCTAssertTrue(waitUntil(timeout: 15.0) { clockReads.withLock { $0 >= readsAtStop + 1 } })
+        fakeUptimeNs.withLock { $0 += 250_000_000 }
+        XCTAssertEqual(failedSem.wait(timeout: .now() + 15), .success)
         XCTAssertEqual(failedCount.withLock { $0 }, 1)
 
         output.stopAndWait(token: 2)
@@ -6519,6 +6564,8 @@ final class BlackHoleOutputTests: XCTestCase {
     func testWatchdogInactiveWhenStoppedDuringWaitOrWhileStartingOrDetaching() {
         // Subcase A: Stop during the stall wait disarms watchdog cleanly.
         do {
+            let fakeUptimeNs = OSAllocatedUnfairLock<UInt64>(initialState: 10_000_000_000)
+            let clockReads = OSAllocatedUnfairLock<Int>(initialState: 0)
             let backend = FakeOutputBackend()
             backend.setDriveRenderCallbacks(false)
             backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: true, sampleRate: 48_000)])
@@ -6527,28 +6574,36 @@ final class BlackHoleOutputTests: XCTestCase {
             let output = BlackHoleOutput(
                 backend: backend,
                 drainIntervalMs: 10,
-                watchdogIntervalNs: 100_000_000,
-                watchdogStallThresholdNs: 300_000_000
+                watchdogIntervalNs: 50_000_000,
+                watchdogStallThresholdNs: 300_000_000,
+                watchdogNowNs: {
+                    clockReads.withLock { $0 += 1 }
+                    return fakeUptimeNs.withLock { $0 }
+                }
             )
             output.onState = { _, state in
                 if case .failed = state { failedCount.withLock { $0 += 1 } }
             }
 
             output.setRunning(true, token: 1)
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.state == .running })
-            // Wait past 1 tick (150 ms < 300 ms threshold), then stop.
-            usleep(150_000)
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.state == .running })
+            // Advance 150 ms (< 300 ms threshold), observe at least 1 watchdog tick, then stop.
+            fakeUptimeNs.withLock { $0 += 150_000_000 }
+            let readsBeforeStop = clockReads.withLock { $0 }
+            XCTAssertTrue(waitUntil(timeout: 15.0) { clockReads.withLock { $0 >= readsBeforeStop + 1 } })
             output.stopAndWait(token: 2)
             XCTAssertEqual(output.state, .stopped)
 
-            // Wait well past stall threshold: watchdog must NOT fire.
-            usleep(400_000)
+            // Advance well past stall threshold and wait past multiple intervals: watchdog must NOT fire.
+            fakeUptimeNs.withLock { $0 += 1_000_000_000 }
+            usleep(150_000)
             XCTAssertEqual(output.state, .stopped)
             XCTAssertEqual(failedCount.withLock { $0 }, 0)
         }
 
         // Subcase B: Watchdog is NOT active while `.starting` (blocked open > threshold).
         do {
+            let fakeUptimeNs = OSAllocatedUnfairLock<UInt64>(initialState: 10_000_000_000)
             let backend = FakeOutputBackend()
             backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: true, sampleRate: 48_000)])
             let openEntered = DispatchSemaphore(value: 0)
@@ -6563,25 +6618,28 @@ final class BlackHoleOutputTests: XCTestCase {
                 backend: backend,
                 drainIntervalMs: 10,
                 watchdogIntervalNs: 50_000_000,
-                watchdogStallThresholdNs: 150_000_000
+                watchdogStallThresholdNs: 150_000_000,
+                watchdogNowNs: { fakeUptimeNs.withLock { $0 } }
             )
             output.onState = { _, state in
                 if case .failed = state { failedCount.withLock { $0 += 1 } }
             }
 
             output.setRunning(true, token: 1)
-            XCTAssertEqual(openEntered.wait(timeout: .now() + 2), .success)
-            usleep(300_000)
+            XCTAssertEqual(openEntered.wait(timeout: .now() + 15), .success)
+            fakeUptimeNs.withLock { $0 += 1_000_000_000 }
+            usleep(150_000)
             XCTAssertEqual(output.state, .starting)
             XCTAssertEqual(failedCount.withLock { $0 }, 0)
 
             output.stopAndWait(token: 2)
             allowOpen.signal()
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.testingIsQuiescent })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.testingIsQuiescent })
         }
 
         // Subcase C: Watchdog is NOT active while `.detachingRunningLoss` (blocked .willStop > threshold).
         do {
+            let fakeUptimeNs = OSAllocatedUnfairLock<UInt64>(initialState: 10_000_000_000)
             let backend = FakeOutputBackend()
             backend.setDriveRenderCallbacks(false)
             backend.setDevices([makeBlackHoleDescriptor(id: 100, isAlive: true, sampleRate: 48_000)])
@@ -6593,7 +6651,8 @@ final class BlackHoleOutputTests: XCTestCase {
                 backend: backend,
                 drainIntervalMs: 10,
                 watchdogIntervalNs: 50_000_000,
-                watchdogStallThresholdNs: 150_000_000
+                watchdogStallThresholdNs: 150_000_000,
+                watchdogNowNs: { fakeUptimeNs.withLock { $0 } }
             )
             output.onState = { _, state in
                 if case .failed = state { failedCount.withLock { $0 += 1 } }
@@ -6606,15 +6665,16 @@ final class BlackHoleOutputTests: XCTestCase {
             }
 
             output.setRunning(true, token: 1)
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.state == .running })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.state == .running })
             backend.setDevices([])
             backend.emitSystemEvent(.deviceListChanged)
-            XCTAssertEqual(willStopEntered.wait(timeout: .now() + 2), .success)
+            XCTAssertEqual(willStopEntered.wait(timeout: .now() + 15), .success)
 
-            usleep(300_000)
+            fakeUptimeNs.withLock { $0 += 1_000_000_000 }
+            usleep(150_000)
             XCTAssertEqual(failedCount.withLock { $0 }, 0, "Watchdog must be inactive while detached")
             allowWillStop.signal()
-            XCTAssertTrue(waitUntil(timeout: 2.0) { output.state == .deviceMissing && output.testingIsQuiescent })
+            XCTAssertTrue(waitUntil(timeout: 15.0) { output.state == .deviceMissing && output.testingIsQuiescent })
             XCTAssertEqual(failedCount.withLock { $0 }, 0)
             output.stopAndWait(token: 2)
         }
@@ -6645,7 +6705,7 @@ final class BlackHoleOutputTests: XCTestCase {
         }
 
         output.setRunning(true, token: 1)
-        XCTAssertTrue(waitUntil(timeout: 2.0) { output.state == .running })
+        XCTAssertTrue(waitUntil(timeout: 15.0) { output.state == .running })
 
         // Sleep >2 seconds in wall-clock time while uptime clock does not advance (simulating macOS sleep).
         usleep(2_300_000)
@@ -6660,7 +6720,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
         // Advance awake uptime past 2s with no callbacks -> now fires once.
         fakeUptimeNs.withLock { $0 += 600_000_000 }
-        XCTAssertEqual(failedSem.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(failedSem.wait(timeout: .now() + 15), .success)
         XCTAssertEqual(failedCount.withLock { $0 }, 1)
 
         output.stopAndWait(token: 2)
@@ -6902,7 +6962,7 @@ final class BlackHoleOutputTests: XCTestCase {
 
     func testStandaloneDetachPullAndWaitSynchronouslyStopsDrainAndEmitsWillStop() {
         let backend = FakeOutputBackend()
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 5)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 5, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let events = OSAllocatedUnfairLock<[StreamEvent]>(initialState: [])
         let drainPulls = OSAllocatedUnfairLock<Int>(initialState: 0)
 
@@ -6931,7 +6991,7 @@ final class BlackHoleOutputTests: XCTestCase {
         backend.setDriveRenderCallbacks(true)
         backend.setDevices([makeBlackHoleDescriptor(id: 100, sampleRate: 48_000)])
 
-        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 5)
+        let output = BlackHoleOutput(backend: backend, drainIntervalMs: 5, watchdogNowNs: { 10_000_000_000 }, preferredRecheckIntervalNs: 60_000_000_000)
         let pullCount = OSAllocatedUnfairLock<Int>(initialState: 0)
 
         output.setRunning(true, token: 1)

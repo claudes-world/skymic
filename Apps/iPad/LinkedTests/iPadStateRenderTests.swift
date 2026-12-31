@@ -242,15 +242,24 @@ final class iPadStateRenderTests: XCTestCase {
         format.scale = 2.0
         format.opaque = true
         let renderer = UIGraphicsImageRenderer(size: spec.size, format: format)
-        let image = renderer.image { _ in
+        let renderDeadline = Date().addingTimeInterval(5.0)
+        var image = renderer.image { _ in
             hosting.view.drawHierarchy(in: CGRect(origin: .zero, size: spec.size), afterScreenUpdates: true)
+        }
+        var pngData = try XCTUnwrap(image.pngData(), "Failed to encode PNG for \(url.lastPathComponent)")
+        while pngData.count <= 4_000 && Date() < renderDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            hosting.view.layoutIfNeeded()
+            image = renderer.image { _ in
+                hosting.view.drawHierarchy(in: CGRect(origin: .zero, size: spec.size), afterScreenUpdates: true)
+            }
+            pngData = try XCTUnwrap(image.pngData(), "Failed to encode PNG for \(url.lastPathComponent)")
         }
 
         hosting.willMove(toParent: nil)
         hosting.view.removeFromSuperview()
         hosting.removeFromParent()
 
-        let pngData = try XCTUnwrap(image.pngData(), "Failed to encode PNG for \(url.lastPathComponent)")
         XCTAssertGreaterThan(pngData.count, 4_000, "PNG unexpectedly small for \(url.lastPathComponent)")
         XCTAssertEqual(Int(image.size.width * image.scale), Int(spec.size.width * 2.0))
         XCTAssertEqual(Int(image.size.height * image.scale), Int(spec.size.height * 2.0))

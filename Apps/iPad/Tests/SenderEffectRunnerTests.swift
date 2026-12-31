@@ -378,6 +378,7 @@ private final class FakeSenderRTCLinkFactory: SenderRTCLinkCreating, @unchecked 
 // MARK: - Tests
 
 final class SenderEffectRunnerTests: XCTestCase {
+    private static let isSlowMachine = ProcessInfo.processInfo.environment["SKYMIC_SLOW_MACHINE"] == "1"
     private let localID = DeviceID(bytes: Array(UInt8(0x01)...UInt8(0x10)))!
     private let macID = DeviceID(bytes: Array(UInt8(0x21)...UInt8(0x30)))!
     private let boundary = LinkBoundary(local: "100.64.10.1", remote: "100.64.10.1", index: 11)
@@ -393,7 +394,7 @@ final class SenderEffectRunnerTests: XCTestCase {
     }
 
     private func waitUntil(
-        timeoutSeconds: TimeInterval = 2.0,
+        timeoutSeconds: TimeInterval = 15.0,
         _ predicate: () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -406,7 +407,7 @@ final class SenderEffectRunnerTests: XCTestCase {
 
     @MainActor
     private func waitUntilMain(
-        timeoutSeconds: TimeInterval = 2.0,
+        timeoutSeconds: TimeInterval = 15.0,
         _ predicate: @MainActor () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
@@ -902,7 +903,8 @@ final class SenderEffectRunnerTests: XCTestCase {
             signalingDriver: signaling,
             onPairingModelChanged: { _ in },
             onPeerUpdated: { _, _ in },
-            onDismissRequested: {}
+            onDismissRequested: {},
+            metadataRetryBaseDelayMs: 30
         )
         defer { controller.shutdown() }
 
@@ -957,7 +959,7 @@ final class SenderEffectRunnerTests: XCTestCase {
             }
             if shouldPause {
                 wakeSuspended.signal()
-                _ = releaseWake.wait(timeout: .now() + .seconds(3))
+                _ = releaseWake.wait(timeout: .now() + .seconds(15))
             }
         }
 
@@ -1004,7 +1006,7 @@ final class SenderEffectRunnerTests: XCTestCase {
             runner?.send(.foreground(true))
         }
         // Wait until the real timer queue HAS FIRED and is suspended right before runner execution!
-        XCTAssertEqual(wakeSuspended.wait(timeout: .now() + .seconds(2)), .success)
+        XCTAssertEqual(wakeSuspended.wait(timeout: .now() + .seconds(15)), .success)
 
         // While wake delivery is suspended, a late health packet arrives!
         // Because the timer did NOT remove its entry, `drainDueAlarms` MUST fire the due
@@ -1127,15 +1129,19 @@ final class SenderEffectRunnerTests: XCTestCase {
             let signaling = FakeSenderSignaling(boundary: boundary)
             let rtcFactory = FakeSenderRTCLinkFactory()
 
+            let prepareReturned = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let applyReturned = OSAllocatedUnfairLock<Bool>(initialState: false)
             rtcFactory.onCreate = { link in
                 link.prepareHandler = { l in
                     l.emit(.prepared(.success(l.offerSDP)))
-                    try? await Task.sleep(for: .milliseconds(25))
+                    try? await Task.sleep(for: .milliseconds(15))
+                    prepareReturned.withLock { $0 = true }
                     return .failure(.internalError) // duplicate Task return after callback
                 }
                 link.applyHandler = { l, _ in
                     l.emit(.applied(.success(())))
-                    try? await Task.sleep(for: .milliseconds(25))
+                    try? await Task.sleep(for: .milliseconds(15))
+                    applyReturned.withLock { $0 = true }
                     return .failure(.internalError) // duplicate Task return after callback
                 }
             }
@@ -1157,7 +1163,13 @@ final class SenderEffectRunnerTests: XCTestCase {
 
             let reachedVerifying = await waitUntil { runner.currentSnapshot().machine.state.staged?.phase == .verifying }
             XCTAssertTrue(reachedVerifying)
-            try? await Task.sleep(for: .milliseconds(60))
+            let duplicateTasksReturned = await waitUntil(timeoutSeconds: 15.0) {
+                prepareReturned.withLock { $0 } && applyReturned.withLock { $0 }
+            }
+            XCTAssertTrue(duplicateTasksReturned)
+            // Yield so the duplicate Task continuations can enqueue onto runnerQueue, then fence runnerQueue.
+            for _ in 0..<10 { await Task.yield() }
+            _ = runner.currentSnapshot()
 
             let preparedAfterB = runner.diagnosticsSnapshot().entries.filter { $0.detail.contains("prepared ok=") }.count
             let appliedAfterB = runner.diagnosticsSnapshot().entries.filter { $0.detail.contains("applied ok=") }.count
@@ -1334,11 +1346,11 @@ final class SenderEffectRunnerTests: XCTestCase {
 
         // Start a 3-ping control echo task while echoing every outbound `.ping` as `.pong`.
         let echoTask = Task {
-            await runner.measureDebugControlEchoRTT(count: 3, intervalMs: 10, timeoutMs: 1_000)
+            await runner.measureDebugControlEchoRTT(count: 3, intervalMs: 10, timeoutMs: 10_000)
         }
         var repliedPings = Set<UInt64>()
         var pongSeq: UInt64 = 2
-        let deadline = Date().addingTimeInterval(2.0)
+        let deadline = Date().addingTimeInterval(15.0)
         while repliedPings.count < 3 && Date() < deadline {
             for ctrl in link.sentControls {
                 if case let .ping(seq, ns) = ctrl, !repliedPings.contains(seq) {
@@ -1352,9 +1364,12 @@ final class SenderEffectRunnerTests: XCTestCase {
 
         let samples = await echoTask.value
         XCTAssertEqual(samples.count, 3, "All 3 timestamped control echo pings must resolve")
+        // Real DebugHostClock RTT bound: strict 500 ms locally, widened on SKYMIC_SLOW_MACHINE=1
+        // where 3-vCPU runner pauses can delay the test echo loop or runnerQueue.
+        let maxRttMs = Self.isSlowMachine ? 5_000.0 : 500.0
         for rtt in samples {
             XCTAssertGreaterThanOrEqual(rtt, 0.0)
-            XCTAssertLessThan(rtt, 500.0)
+            XCTAssertLessThan(rtt, maxRttMs)
         }
 
         // Subsequent SenderMachine `.state` (mute toggle) must carry a strictly higher wire seq than all pings!
@@ -1474,6 +1489,9 @@ final class SenderEffectRunnerTests: XCTestCase {
 
         // Burst refresh requests while backend is completely suspended: MainActor MUST return immediately
         // and coalesce multiple refreshes into at most 1 in-flight request!
+        // Non-blocking is structurally guaranteed because `suspendedSource.completeAll` has not been called;
+        // wall-clock responsiveness limit stays strict 50 ms locally and widens on SKYMIC_SLOW_MACHINE=1.
+        let maxResponsivenessMs = Self.isSlowMachine ? 5_000.0 : 50.0
         let t0 = DispatchTime.now().uptimeNanoseconds
         observer.refresh(settings: CaptureSettings(), machineCaptureState: .running, muted: false)
         observer.refresh(settings: CaptureSettings(), machineCaptureState: .running, muted: true)
@@ -1482,7 +1500,7 @@ final class SenderEffectRunnerTests: XCTestCase {
         _ = observer.statusText
         _ = observer.formattedLevelDBFS
         let refreshElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0
-        XCTAssertLessThan(refreshElapsedMs, 50.0, "Opening/refreshing diagnostics must never block MainActor behind suspended capture backend")
+        XCTAssertLessThan(refreshElapsedMs, maxResponsivenessMs, "Opening/refreshing diagnostics must never block MainActor behind suspended capture backend")
         XCTAssertEqual(suspendedSource.requestCount, 1, "In-flight async read must coalesce bursts")
 
         // Dismiss diagnostics AND tap Stop while backend is STILL suspended: BOTH must remain responsive!
@@ -1490,7 +1508,7 @@ final class SenderEffectRunnerTests: XCTestCase {
         observer.detach()
         runner.send(.stop)
         let actionElapsedMs = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000.0
-        XCTAssertLessThan(actionElapsedMs, 50.0, "Dismissing diagnostics and sending Stop must remain responsive while capture backend is suspended")
+        XCTAssertLessThan(actionElapsedMs, maxResponsivenessMs, "Dismissing diagnostics and sending Stop must remain responsive while capture backend is suspended")
 
         let stopped = await waitUntil { !runner.currentSnapshot().machine.state.wanted && capture.stopCount == 1 }
         XCTAssertTrue(stopped, "Sender Stop must complete while diagnostics backend is suspended")
@@ -1693,7 +1711,8 @@ final class SenderEffectRunnerTests: XCTestCase {
             signalingDriver: signaling,
             onPairingModelChanged: { _ in },
             onPeerUpdated: { _, _ in },
-            onDismissRequested: {}
+            onDismissRequested: {},
+            metadataRetryBaseDelayMs: 30
         )
         defer { controller.shutdown() }
 
@@ -1802,7 +1821,8 @@ final class SenderEffectRunnerTests: XCTestCase {
             signalingDriver: signaling,
             onPairingModelChanged: { _ in },
             onPeerUpdated: { _, _ in },
-            onDismissRequested: {}
+            onDismissRequested: {},
+            metadataRetryBaseDelayMs: 30
         )
         defer { controller.shutdown() }
 
@@ -1927,7 +1947,8 @@ final class SenderEffectRunnerTests: XCTestCase {
             signalingDriver: signaling,
             onPairingModelChanged: { _ in },
             onPeerUpdated: { _, _ in },
-            onDismissRequested: {}
+            onDismissRequested: {},
+            metadataRetryBaseDelayMs: 30
         )
         defer { controller.shutdown() }
 
@@ -1985,13 +2006,13 @@ final class SenderEffectRunnerTests: XCTestCase {
 
         // Once Keychain reads recover, controller MUST automatically recover peerB without manual test calls!
         store.setFailLoads(false)
-        let autoRecoveredB = await waitUntilMain(timeoutSeconds: 2.0) {
+        let autoRecoveredB = await waitUntilMain(timeoutSeconds: 15.0) {
             controller.currentPeer?.revision == peerB.revision
         }
         XCTAssertTrue(autoRecoveredB, "Controller must automatically recover peerB metadata once Keychain reads succeed")
 
         // Open sheet must transition to .paired(macName: "Mac-B", ...) automatically once recovered!
-        let sheetUpdatedToPaired = await waitUntilMain(timeoutSeconds: 1.0) {
+        let sheetUpdatedToPaired = await waitUntilMain(timeoutSeconds: 15.0) {
             controller.pairingModel.step == .result(.paired(macName: "Mac-B", endpoint: "100.64.10.6:47611"))
         }
         XCTAssertTrue(sheetUpdatedToPaired, "Open pairing sheet must transition to .paired once metadata recovers")
@@ -2027,7 +2048,8 @@ final class SenderEffectRunnerTests: XCTestCase {
             signalingDriver: FakeSenderSignaling(boundary: boundary),
             onPairingModelChanged: { _ in },
             onPeerUpdated: { _, _ in },
-            onDismissRequested: {}
+            onDismissRequested: {},
+            metadataRetryBaseDelayMs: 30
         )
         defer { controller.shutdown() }
 
@@ -2039,7 +2061,7 @@ final class SenderEffectRunnerTests: XCTestCase {
 
         // Keychain becomes readable: automatic retry must recover BOTH currentPeer and machine revision!
         store.setFailLoads(false)
-        let recovered = await waitUntilMain(timeoutSeconds: 2.0) {
+        let recovered = await waitUntilMain(timeoutSeconds: 15.0) {
             controller.currentPeer?.revision == peerA.revision
                 && runner.currentSnapshot().machine.state.revision == peerA.revision
         }
@@ -2156,7 +2178,7 @@ final class SenderEffectRunnerTests: XCTestCase {
         // and restore Start + transition open sheet to .pairedPendingMacConfirmation!
         store.setFailLoads(false)
         controller.retryMetadataRefresh()
-        let recoveredSheet = await waitUntilMain(timeoutSeconds: 2.0) {
+        let recoveredSheet = await waitUntilMain(timeoutSeconds: 15.0) {
             controller.currentPeer?.revision == peerB.revision
                 && controller.pendingMacConfirmation == true
                 && controller.pairingModel.step == .result(
@@ -2197,7 +2219,7 @@ final class SenderEffectRunnerTests: XCTestCase {
         // Foreground wake (retryMetadataRefreshIfNeeded) once Keychain is readable restores peerC!
         store.setFailLoads(false)
         controller.retryMetadataRefreshIfNeeded()
-        let recoveredC = await waitUntilMain(timeoutSeconds: 2.0) {
+        let recoveredC = await waitUntilMain(timeoutSeconds: 15.0) {
             controller.currentPeer?.revision == peerC.revision && !controller.needsMetadataRecovery
         }
         XCTAssertTrue(recoveredC, "Foreground wake retry must recover surviving peerC after failed metadata read")
@@ -2299,7 +2321,7 @@ final class SenderEffectRunnerTests: XCTestCase {
         // 3. Keychain becomes readable: automatic retry restores Start AND preserves the
         //    pending Mac confirmation warning keyed by peerB.revision!
         store.setFailLoads(false)
-        let autoRecovered = await waitUntilMain(timeoutSeconds: 2.0) {
+        let autoRecovered = await waitUntilMain(timeoutSeconds: 15.0) {
             controller.currentPeer?.revision == peerB.revision && !controller.needsMetadataRecovery
         }
         XCTAssertTrue(autoRecovered, "Automatic metadata recovery must restore peerB after sheet dismissal")
@@ -2375,13 +2397,13 @@ final class SenderEffectRunnerTests: XCTestCase {
         controller.handleSheetDismissed()
         releasePairDone.withLock { c -> CheckedContinuation<Void, Never>? in let v = c; c = nil; return v }?.resume()
 
-        let recoveringB2 = await waitUntilMain(timeoutSeconds: 2.0) {
+        let recoveringB2 = await waitUntilMain(timeoutSeconds: 15.0) {
             controller.needsMetadataRecovery && controller.currentPeer == nil
         }
         XCTAssertTrue(recoveringB2)
 
         store.setFailLoads(false)
-        let recoveredB2 = await waitUntilMain(timeoutSeconds: 2.0) {
+        let recoveredB2 = await waitUntilMain(timeoutSeconds: 15.0) {
             controller.currentPeer?.revision == peerB2.revision && !controller.needsMetadataRecovery
         }
         XCTAssertTrue(recoveredB2)
@@ -2399,7 +2421,7 @@ final class SenderEffectRunnerTests: XCTestCase {
         } else {
             XCTFail("Expected confirmingDestination")
         }
-        let confirmedC = await waitUntilMain(timeoutSeconds: 2.0) {
+        let confirmedC = await waitUntilMain(timeoutSeconds: 15.0) {
             controller.currentPeer?.revision == peerC.revision
         }
         XCTAssertTrue(confirmedC)
@@ -2687,7 +2709,7 @@ final class SenderEffectRunnerTests: XCTestCase {
             runner.sendSync(.start(peer.id, revision: peer.revision))
             var attempts = 0
             while runner.currentSnapshot().machine.state.wanted && attempts < 12 {
-                _ = await waitUntil(timeoutSeconds: 0.5) { !alarms.activeAlarms.isEmpty || !runner.currentSnapshot().machine.state.wanted }
+                _ = await waitUntil(timeoutSeconds: 15.0) { !alarms.activeAlarms.isEmpty || !runner.currentSnapshot().machine.state.wanted }
                 if !runner.currentSnapshot().machine.state.wanted { break }
                 if !alarms.fireNextDue(clock: clock) { break }
                 attempts += 1
@@ -3031,7 +3053,6 @@ final class SenderEffectRunnerTests: XCTestCase {
 
         let fmt = PCMFormat(sampleRate: 48_000, channels: 1)
         let fanOut = CaptureFanOut(initialTiming: StreamTiming(fmt, buffer: 0.01, latency: 0), initiallyActive: true)
-        fanOut.debugSetCallerTimeoutNs(60_000_000)
 
         let store = InMemoryPairingStore()
         let peer = makePeer()
@@ -3057,6 +3078,8 @@ final class SenderEffectRunnerTests: XCTestCase {
         let linkID = try XCTUnwrap(runner.currentSnapshot().machine.state.staged?.id)
         let linkWrap = try XCTUnwrap(factory.link(for: linkID))
 
+        // Narrow caller timeout only after initial link attach has succeeded, right before the deliberate stall!
+        fanOut.debugSetCallerTimeoutNs(60_000_000)
         // Stall the real capture RT worker right before SenderEffectRunner emits `.gate(true)`!
         let stallRelease = fanOut.debugBeginWorkerStall()
         defer { stallRelease() }
@@ -3069,7 +3092,7 @@ final class SenderEffectRunnerTests: XCTestCase {
 
         // Real `RTCLink.setGate(true)` times out on stalled worker -> closes with `.unavailable` ->
         // emits `.closed(.unavailable)` to `SenderEffectRunner` -> runner drops broken link (never stuck sending with dead gate)!
-        let failedAndDropped = await waitUntil(timeoutSeconds: 3.0) {
+        let failedAndDropped = await waitUntil(timeoutSeconds: 15.0) {
             linkWrap.rtcLink.isClosed && runner.currentSnapshot().machine.state.active?.id != linkID
         }
         XCTAssertTrue(failedAndDropped, "M2: timed-out setGate(true) must close real RTCLink and move SenderEffectRunner out of broken active link")

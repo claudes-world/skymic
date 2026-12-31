@@ -50,12 +50,8 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
     private var idI: DeviceID { Self.idI }
     private var idR: DeviceID { Self.idR }
 
-    private static var isCIEnvironment: Bool {
-        ProcessInfo.processInfo.environment["CI"]?.lowercased() == "true"
-    }
-
     private static func waitUntil(
-        timeoutSeconds: Double = 10.0,
+        timeoutSeconds: Double = 15.0,
         pollIntervalMs: Int64 = 5,
         _ predicate: () async -> Bool
     ) async -> Bool {
@@ -547,11 +543,20 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(5_200))
 
         let clockAfterDelay = ContinuousSignalingClock()
-        let driftMs = abs(Int64(clockAtStart.nowMs()) - Int64(clockAfterDelay.nowMs()))
-        XCTAssertLessThan(
-            driftMs,
-            250,
-            "Default ContinuousSignalingClock instances must share one process-wide origin (drift=\(driftMs) ms)"
+        // Bracket the new clock's reading between two readings of the original clock: proves shared origin
+        // monotonically with zero sensitivity to thread preemption between samples.
+        let beforeMs = clockAtStart.nowMs()
+        let newClockMs = clockAfterDelay.nowMs()
+        let afterMs = clockAtStart.nowMs()
+        XCTAssertGreaterThanOrEqual(
+            newClockMs,
+            beforeMs,
+            "Default ContinuousSignalingClock instances must share one process-wide origin (new=\(newClockMs) < before=\(beforeMs))"
+        )
+        XCTAssertLessThanOrEqual(
+            newClockMs,
+            afterMs,
+            "Default ContinuousSignalingClock instances must share one process-wide origin (new=\(newClockMs) > after=\(afterMs))"
         )
 
         // 1. t=0 listener/executor + t=0 client + t=5.2s client codecs (pairing + session).
@@ -1517,7 +1522,9 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
     // MARK: - 6. Code Cancelled During a Frame Wait
 
     func testEndToEndCodeCancelledDuringFrameWaitClosesLiveExchangeImmediately() async throws {
-        let clock = ContinuousSignalingClock()
+        // Driven on VirtualSignalingClock so code cancellation proves immediate live exchange closure
+        // at unchanged virtual time (zero real-time upper bound race).
+        let clock = VirtualSignalingClock()
         let endpoint = try PairingEndpoint(host: serverIP, port: port)
         let code = try PairingCode.parse("7777-8888-9999")
         let serverStore = InMemoryPairingStore()
@@ -1541,7 +1548,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
         let clientBoundary = LinkBoundary(local: clientIP, remote: serverIP, index: 12)
         let serverBoundary = LinkBoundary(local: serverIP, remote: clientIP, index: 11)
-        let pair = LoopbackConnectionPair(clientBoundary: clientBoundary, serverBoundary: serverBoundary)
+        let pair = LoopbackConnectionPair(clientBoundary: clientBoundary, serverBoundary: serverBoundary, clock: clock)
         mockListener.accept(pair.server)
 
         // Wrap CoreClientPairingCodec so the client pauses right after receiving PairResp
@@ -1576,15 +1583,11 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         await clientGate.waitUntilEntered()
 
         // Cancel the code on the Mac while the server is in its 5 s FrameWait for PairConfirmI!
-        let cancelStart = clock.nowMs()
+        let cancelStartMs = clock.nowMs()
         await executor.cancelPairingCode()
-        while !pair.server.isClosedSnapshot && (clock.nowMs() - cancelStart) < 10_000 {
-            try? await Task.sleep(for: .milliseconds(10))
-        }
-        let closeElapsed = clock.nowMs() - cancelStart
-        XCTAssertTrue(pair.server.isClosedSnapshot, "Server connection must close immediately on code cancellation")
-        let cancelLimitMs: UInt64 = Self.isCIEnvironment ? 3_500 : 500
-        XCTAssertLessThan(closeElapsed, cancelLimitMs, "Must close immediately instead of waiting 5 s frame timeout (elapsed: \(closeElapsed) ms)")
+        let closedImmediately = await Self.waitUntil(timeoutSeconds: 15.0) { pair.server.isClosedSnapshot }
+        XCTAssertTrue(closedImmediately, "Server connection must close immediately on code cancellation")
+        XCTAssertEqual(clock.nowMs(), cancelStartMs, "Must close immediately without advancing toward 5 s frame timeout")
 
         // Release client to attempt sending PairConfirmI -> fails with .cancelled!
         clientGate.release()
@@ -1991,13 +1994,19 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
 
         // Subcase A: Reconstructed CoreCredentialExecutor restores a persisted pending credential from store
         // during init and fires its expiry timer automatically without any external method call.
+        // Uses an injected wallClock so a scheduling pause before init cannot purge the pending entry prematurely.
         do {
             let pendingRev = UUID()
             let pendingRec = PeerRecord(id: idI, revision: pendingRev, name: "iPad-Pending", key: key, endpoint: nil)!
+            let base = Date(timeIntervalSince1970: 1_700_000_000)
+            let wallNow = LockedBox<Date>(base)
+            let wallClockCalls = LockedBox<Int>(0)
+            let expiry = base.addingTimeInterval(0.08)
             let store = InMemoryPairingStore(
                 active: [activeRec],
                 pending: pendingRec,
-                expiry: Date().addingTimeInterval(0.08)
+                expiry: expiry,
+                now: { wallNow.value }
             )
             let expiredExp = expectation(description: "restored pending credential expired automatically")
             let expiredRev = LockedBox<UUID?>(nil)
@@ -2006,6 +2015,10 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 localName: "Mac",
                 store: store,
                 clock: clock,
+                wallClock: {
+                    wallClockCalls.withLock { $0 += 1 }
+                    return wallNow.value
+                },
                 callbacks: CoreServerCallbacks(
                     onPendingExpired: { rev in
                         expiredRev.withLock { $0 = rev }
@@ -2013,7 +2026,10 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                     }
                 )
             )
-            await fulfillment(of: [expiredExp], timeout: 10.0)
+            let armed = await Self.waitUntil(timeoutSeconds: 15.0) { wallClockCalls.value >= 1 }
+            XCTAssertTrue(armed, "Restored pending expiry timer must arm during init")
+            wallNow.withLock { $0 = expiry.addingTimeInterval(0.05) }
+            await fulfillment(of: [expiredExp], timeout: 15.0)
             XCTAssertEqual(expiredRev.value, pendingRev)
             let loaded = try store.load()
             XCTAssertNil(loaded.pending, "Expired persisted pending credential must be purged")
@@ -2043,7 +2059,16 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 store: store,
                 clock: clock,
                 wallClock: {
-                    wallClockCalls.withLock { $0 += 1 }
+                    // Return `base` on call #1 (arming the 60 ms timer) and immediately step backwards so call #2
+                    // is deterministically guaranteed to observe the backwards clock even under thread pauses.
+                    let callNum = wallClockCalls.withLock { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if callNum == 1 {
+                        wallNow.withLock { $0 = base.addingTimeInterval(-0.08) }
+                        return base
+                    }
                     return wallNow.value
                 },
                 callbacks: CoreServerCallbacks(
@@ -2055,22 +2080,16 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
                 )
             )
 
-            // Wait deterministically until the initial 60 ms timer is armed at `base`.
-            let initialArmed = await Self.waitUntil(timeoutSeconds: 10.0) { wallClockCalls.value >= 1 }
-            XCTAssertTrue(initialArmed, "Initial pending expiry timer must arm after init")
-
-            // Move wall clock backwards BEFORE the initial 60 ms timer wakes!
-            wallNow.withLock { $0 = base.addingTimeInterval(-0.08) }
             // Wait deterministically for the initial timer to wake early (call #2 in expirePendingIfMatches)
             // and reschedule (call #3 in armPendingExpiryTimer) without dropping tracking or expiring!
-            let rescheduled = await Self.waitUntil(timeoutSeconds: 10.0) { wallClockCalls.value >= 3 }
+            let rescheduled = await Self.waitUntil(timeoutSeconds: 15.0) { wallClockCalls.value >= 3 }
             XCTAssertTrue(rescheduled, "Early wake under backwards wall clock must wake and reschedule")
             XCTAssertEqual(expiredCount.value, 0, "Early wake under backwards wall clock must not expire pending prematurely")
             XCTAssertEqual(try store.load().pending?.revision, pendingRev)
 
             // Now advance wall clock past expiry -> rescheduled timer fires automatically and expires pending!
             wallNow.withLock { $0 = expiry.addingTimeInterval(0.05) }
-            await fulfillment(of: [expiredExp], timeout: 10.0)
+            await fulfillment(of: [expiredExp], timeout: 15.0)
             XCTAssertEqual(expiredCount.value, 1)
             XCTAssertNil(try store.load().pending)
             _ = await executor.hasActivePairingCode
@@ -3937,6 +3956,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         let repliedExp = expectation(description: "live BSD max SDP answer replied")
 
         let listener = SignalingListener(
+            configuration: SignalingListenerConfiguration(frameWaitTimeoutMs: 15_000, listenerStartupTimeoutMs: 15_000),
             codec: CoreServerSignalingCodec(executor: executor),
             identityProvider: StubIdentityProvider(defaultResponse: .success(testID)),
             clock: clock,
@@ -3958,7 +3978,10 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
         let (state, _) = await listener.reconcile(token: 1, port: livePort)
         XCTAssertEqual(state, .listening(address: liveID.selfAddress, index: iface.index, port: livePort))
 
-        let client = SignalingClient(clock: clock)
+        let client = SignalingClient(
+            configuration: SignalingClientConfiguration(frameWaitTimeoutMs: 15_000, openTimeoutMs: 15_000, negotiationTimeoutMs: 15_000),
+            clock: clock
+        )
         let pairRes = await client.pair(
             host: liveID.selfAddress,
             port: livePort,
@@ -3970,7 +3993,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         XCTAssertEqual(pairBoundary.localInterfaceIndex, iface.index)
-        await fulfillment(of: [promotedExp], timeout: 10.0)
+        await fulfillment(of: [promotedExp], timeout: 15.0)
 
         let pinnedPeer = try XCTUnwrap(try clientStore.load().active.first)
         guard case .success(let channel) = await client.openSession(
@@ -3983,7 +4006,7 @@ final class ProductionSignalingIntegrationTests: XCTestCase {
             return
         }
         let negRes = await channel.negotiate(session: UUID(), offerSDP: maxOfferSDP)
-        await fulfillment(of: [repliedExp], timeout: 10.0)
+        await fulfillment(of: [repliedExp], timeout: 15.0)
         XCTAssertEqual(negRes, .success(maxAnswerSDP))
 
         await listener.stop()

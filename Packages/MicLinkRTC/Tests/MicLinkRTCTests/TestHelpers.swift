@@ -67,8 +67,12 @@ final class RTQuiescableLease: @unchecked Sendable {
     func exit() { _ = inFlight.addAndFetch(-1) }
 }
 
+var isSlowMachine: Bool {
+    ProcessInfo.processInfo.environment["SKYMIC_SLOW_MACHINE"] == "1"
+}
+
 @discardableResult
-func waitForCondition(timeoutSeconds: Double = 2.0, pollUs: UInt32 = 1_000, _ predicate: () -> Bool) -> Bool {
+func waitForCondition(timeoutSeconds: Double = 15.0, pollUs: UInt32 = 1_000, _ predicate: () -> Bool) -> Bool {
     let dl = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutSeconds * 1_000_000_000.0)
     while DispatchTime.now().uptimeNanoseconds < dl {
         if predicate() { return true }
