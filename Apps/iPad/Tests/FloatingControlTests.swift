@@ -510,6 +510,36 @@ private final class ConnectedFloatingHarness {
         XCTAssertTrue(ok, message, file: file, line: line)
     }
 
+    /// Moves the clock past the 1,500 ms post-open guard while audio keeps arriving, as on a live connection.
+    ///
+    /// One 1,600 ms jump would exceed the 1,500 ms audio limit. Whenever the app looked at its state between the jump
+    /// and the next audio report, it correctly treated the audio as lost, disarmed Play and asked for two taps.
+    /// Two short steps never reach the limit; applying the state right after each step forces that worst timing.
+    func advancePastPostOpenGuard(
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        reportAudio: @MainActor () -> Void
+    ) async {
+        for _ in 0..<2 {
+            clock.advanceMs(800)
+            composer.applyRunnerSnapshot(composer.runner.currentSnapshot())
+            reportAudio()
+            await assertFreshAudioApplied(file: file, line: line)
+        }
+    }
+
+    /// Waits until audio reported after the last clock step has reached the app model and the floating window.
+    func assertFreshAudioApplied(file: StaticString = #filePath, line: UInt = #line) async {
+        let jumpMs = clock.nowMs()
+        await assertEventually("Fresh audio report did not reach the app", file: file, line: line) {
+            // Read the state the app has applied: every `runner.currentSnapshot()` call uses up a generation number.
+            guard let lastAudio = self.composer.lastRunnerSnapshot.machine.state.active?.lastAudio else { return false }
+            return lastAudio >= jumpMs
+                && self.composer.model.isAudioPathActiveToMac
+                && self.composer.floatingControl?.displayState != .paused
+        }
+    }
+
     func requireLink(
         selected: Bool = true,
         outputAvailable: Bool = true,
@@ -2083,8 +2113,7 @@ final class FloatingControlTests: XCTestCase {
         assertEverySentenceAtMost12Words(h.composer.floatingControlFooterText, context: "open post-open guard")
 
         // Past 1,500 ms guard, two-tap required -> "Tap Play twice".
-        h.clock.advanceMs(1_600)
-        h.sendFreshHealth(on: link)
+        await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link) }
         await h.assertEventually { h.composer.model.isAudioPathActiveToMac }
         floating.triggerPostOpenGuardExpiredForTesting()
         XCTAssertEqual(floating.playEligibility, .needsTwoTapsToUnmute)
@@ -2128,8 +2157,7 @@ final class FloatingControlTests: XCTestCase {
 
         // Open while unmuted past guard -> includes "Closing the window mutes the microphone.", <= 12 words.
         floating.simulatePiPOpenForTesting(userInitiated: true)
-        h.clock.advanceMs(1_600)
-        h.sendFreshHealth(on: link)
+        await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link) }
         await h.assertEventually { h.composer.model.isAudioPathActiveToMac }
         floating.triggerPostOpenGuardExpiredForTesting()
         XCTAssertTrue(h.composer.floatingControlFooterText.contains("Closing the window mutes the microphone."))
@@ -2707,8 +2735,7 @@ final class FloatingControlTests: XCTestCase {
             let floating = try XCTUnwrap(h.composer.floatingControl)
             weakRetiring1 = floating
             floating.simulatePiPOpenForTesting(userInitiated: true)
-            h.clock.advanceMs(1_600)
-            h.sendFreshHealth(on: link)
+            await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link) }
             await h.assertEventually { floating.displayState == .micOn }
             floating.triggerPostOpenGuardExpiredForTesting()
 
@@ -2744,8 +2771,7 @@ final class FloatingControlTests: XCTestCase {
             let floating = try XCTUnwrap(h.composer.floatingControl)
             weakRetiring2 = floating
             floating.simulatePiPOpenForTesting(userInitiated: true)
-            h.clock.advanceMs(1_600)
-            h.sendFreshHealth(on: link)
+            await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link) }
             await h.assertEventually { floating.displayState == .muted }
             floating.triggerPostOpenGuardExpiredForTesting()
             XCTAssertEqual(floating.playEligibility, .unmuteInOneTap)
@@ -2774,8 +2800,7 @@ final class FloatingControlTests: XCTestCase {
             let floating = try XCTUnwrap(h.composer.floatingControl)
             weakRetiring3 = floating
             floating.simulatePiPOpenForTesting(userInitiated: true)
-            h.clock.advanceMs(1_600)
-            h.sendFreshHealth(on: link)
+            await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link) }
             await h.assertEventually { floating.displayState == .micOn }
 
             h.composer.floatingControlEnabled = false
@@ -2960,8 +2985,7 @@ final class FloatingControlTests: XCTestCase {
         XCTAssertTrue(h.simulatedMacIsReceiving)
 
         floating.simulatePiPOpenForTesting(userInitiated: true)
-        h.clock.advanceMs(1_600)
-        h.deliverSimulatedAudioPacketsToMac(count: 25)
+        await h.advancePastPostOpenGuard { h.deliverSimulatedAudioPacketsToMac(count: 25) }
         await h.assertEventually { floating.displayState == .micOn }
         floating.triggerPostOpenGuardExpiredForTesting()
 
@@ -3010,8 +3034,7 @@ final class FloatingControlTests: XCTestCase {
         }
 
         floating.simulatePiPOpenForTesting(userInitiated: true)
-        h.clock.advanceMs(1_600)
-        h.deliverSimulatedAudioPacketsToMac(count: 25)
+        await h.advancePastPostOpenGuard { h.deliverSimulatedAudioPacketsToMac(count: 25) }
         await h.assertEventually { floating.displayState == .micOn }
         floating.triggerPostOpenGuardExpiredForTesting()
 
@@ -3140,8 +3163,7 @@ final class FloatingControlTests: XCTestCase {
             h.composer.start()
             let link1 = try await h.requireLink()
             floating.simulatePiPOpenForTesting(userInitiated: true)
-            h.clock.advanceMs(1_600)
-            h.sendFreshHealth(on: link1)
+            await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link1) }
             await h.assertEventually { floating.displayState == .micOn }
             floating.triggerPostOpenGuardExpiredForTesting()
 
@@ -3202,8 +3224,7 @@ final class FloatingControlTests: XCTestCase {
         let link1 = try await h.requireLink()
 
         floating.simulatePiPOpenForTesting(userInitiated: true)
-        h.clock.advanceMs(1_600)
-        h.sendFreshHealth(on: link1)
+        await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link1) }
         await h.assertEventually { floating.displayState == .micOn }
         floating.triggerPostOpenGuardExpiredForTesting()
 
@@ -3262,8 +3283,7 @@ final class FloatingControlTests: XCTestCase {
         let link1 = try await h.requireLink()
 
         floating.simulatePiPOpenForTesting(userInitiated: true)
-        h.clock.advanceMs(1_600)
-        h.sendFreshHealth(on: link1)
+        await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link1) }
         await h.assertEventually { floating.displayState == .micOn }
         floating.triggerPostOpenGuardExpiredForTesting()
 
@@ -3605,8 +3625,7 @@ final class FloatingControlTests: XCTestCase {
             h.composer.start()
             _ = try await h.requireLink()
             floating.simulatePiPOpenForTesting(userInitiated: true)
-            h.clock.advanceMs(1_600)
-            h.deliverSimulatedAudioPacketsToMac(count: 25)
+            await h.advancePastPostOpenGuard { h.deliverSimulatedAudioPacketsToMac(count: 25) }
             await h.assertEventually { floating.displayState == .micOn }
             floating.triggerPostOpenGuardExpiredForTesting()
 
@@ -3686,8 +3705,7 @@ final class FloatingControlTests: XCTestCase {
             h.composer.start()
             let link1 = try await h.requireLink()
             floating.simulatePiPOpenForTesting(userInitiated: true)
-            h.clock.advanceMs(1_600)
-            h.sendFreshHealth(on: link1)
+            await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link1) }
             await h.assertEventually { floating.displayState == .micOn }
             floating.triggerPostOpenGuardExpiredForTesting()
 
@@ -3757,8 +3775,7 @@ final class FloatingControlTests: XCTestCase {
         h.composer.start()
         let link1 = try await h.requireLink()
         floating.simulatePiPOpenForTesting(userInitiated: true)
-        h.clock.advanceMs(1_600)
-        h.sendFreshHealth(on: link1)
+        await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link1) }
         await h.assertEventually { floating.displayState == .micOn }
         floating.triggerPostOpenGuardExpiredForTesting()
 
@@ -3928,8 +3945,7 @@ final class FloatingControlTests: XCTestCase {
             let floating = try XCTUnwrap(h.composer.floatingControl)
             XCTAssertTrue(floating.requiresTwoTapUnmute, "Two-tap requirement from cover interruption while PiP off must apply")
             floating.simulatePiPOpenForTesting(userInitiated: true)
-            h.clock.advanceMs(1_600)
-            h.deliverSimulatedAudioPacketsToMac(count: 25)
+            await h.advancePastPostOpenGuard { h.deliverSimulatedAudioPacketsToMac(count: 25) }
             await h.assertEventually { h.composer.model.isAudioPathActiveToMac && floating.displayState == .muted }
             floating.triggerPostOpenGuardExpiredForTesting()
             XCTAssertEqual(floating.playEligibility, .needsTwoTapsToUnmute)
@@ -3979,8 +3995,7 @@ final class FloatingControlTests: XCTestCase {
             h.composer.floatingControlEnabled = true
             let floating = try XCTUnwrap(h.composer.floatingControl)
             floating.simulatePiPOpenForTesting(userInitiated: true)
-            h.clock.advanceMs(1_600)
-            h.sendFreshHealth(on: link)
+            await h.advancePastPostOpenGuard { h.sendFreshHealth(on: link) }
             await h.assertEventually { h.composer.model.isAudioPathActiveToMac }
             floating.triggerPostOpenGuardExpiredForTesting()
 

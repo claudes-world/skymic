@@ -228,7 +228,7 @@ final class iPadAppComposer {
     @ObservationIgnored var currentPeer: PeerRecord?
     @ObservationIgnored private var pendingMacConfirmation: Bool = false
     @ObservationIgnored var settings: CaptureSettings
-    @ObservationIgnored private var lastRunnerSnapshot: SenderRunnerSnapshot
+    @ObservationIgnored private(set) var lastRunnerSnapshot: SenderRunnerSnapshot
     @ObservationIgnored private var lastAppliedSnapshotGeneration: UInt64 = 0
     @ObservationIgnored private var lastConfirmedMuted: Bool
     @ObservationIgnored private var lastConfirmedCapture: CaptureState = .off
